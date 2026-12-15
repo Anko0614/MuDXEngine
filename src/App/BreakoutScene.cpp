@@ -258,7 +258,8 @@ void BreakoutScene::Update(float deltaTime) {
     switch (m_state) {
     case State::Ready:
         ResetBall();
-        if (m_input->IsKeyPressed(Platform::Key::Space) || m_input->IsMouseButtonDown(0)) {
+        // 押した瞬間だけ発射する（メニューのクリックで即発射しないようにする）。
+        if (m_input->IsKeyPressed(Platform::Key::Space) || m_input->IsMouseButtonPressed(0)) {
             LaunchBall();
         }
         break;
