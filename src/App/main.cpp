@@ -1,9 +1,9 @@
 #include "../Core/Log.h"
 #include "../Engine/Engine.h"
-#include "SpriteScene.h"
+#include "CubeScene.h"
 
-// M2: スプライト表示とキーボード入力。
-// 矢印キー / WASD で移動、Q/E で回転、Esc で終了。
+// M3: 回転する立方体と3Dカメラ。
+// WASD で移動、矢印キー / マウスドラッグで視点回転、Q/E で上下移動、Esc で終了。
 int main() {
     MuDX::Engine::EngineConfig config;
     config.title = L"MuDXEngine";
@@ -17,7 +17,7 @@ int main() {
         return 1;
     }
 
-    MuDX::App::SpriteScene scene;
+    MuDX::App::CubeScene scene;
     if (!scene.Initialize(engine.GetGraphics(), engine.GetInput())) {
         MuDX::Core::LogError("Scene initialization failed");
         return 1;
