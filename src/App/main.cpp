@@ -2,7 +2,8 @@
 #include "../Engine/Engine.h"
 #include "Game.h"
 
-// M4: メニューから2つのゲーム（ブロック崩し / コイン集め）を選べる。
+// M5: メニューから2つのゲーム（ブロック崩し / コイン集め）を選べる。
+// 効果音とBGM（コード生成）、FPS表示（F1キー）、ミュート（Mキー）付き。
 int main() {
     MuDX::Engine::EngineConfig config;
     config.title = L"MuDXEngine";

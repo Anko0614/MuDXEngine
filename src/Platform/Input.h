@@ -30,6 +30,8 @@ enum class Key {
     Enter,
     Num1,
     Num2,
+    F1,
+    M,
 };
 
 // キーボードとマウスの入力状態を毎フレーム取り込む。

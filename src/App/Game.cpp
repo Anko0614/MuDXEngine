@@ -1,6 +1,8 @@
 #include "Game.h"
 
+#include <cmath>
 #include <cstdint>
+#include <iterator>
 #include <string>
 
 #include "../Core/Log.h"
@@ -13,6 +15,41 @@ constexpr const char* kOptionLabels[] = {"1 BREAKOUT", "2 COIN COLLECT"};
 constexpr int kOptionCount = 2;
 constexpr float kOptionScale = 4.0f;
 constexpr float kOptionHeight = 48.0f;
+
+// メニューの効果音。
+const Platform::Note kDecideSound[] = {
+    {Platform::MidiToFrequency(72), 0.07f}, {Platform::MidiToFrequency(79), 0.07f},
+    {Platform::MidiToFrequency(84), 0.12f}};
+
+// BGM（コード生成のループ曲）。8分音符単位、4小節で1ループ。
+constexpr float kEighthNote = 0.22f;
+Platform::Note MakeNote(int midiNote) {
+    return {midiNote > 0 ? Platform::MidiToFrequency(midiNote) : 0.0f, kEighthNote};
+}
+const Platform::Note kBgmMelody[] = {
+    // Cメジャー
+    MakeNote(76), MakeNote(79), MakeNote(84), MakeNote(79),
+    MakeNote(76), MakeNote(79), MakeNote(81), MakeNote(79),
+    // Fメジャー
+    MakeNote(77), MakeNote(81), MakeNote(84), MakeNote(81),
+    MakeNote(77), MakeNote(76), MakeNote(74), MakeNote(76),
+    // Gメジャー
+    MakeNote(74), MakeNote(79), MakeNote(83), MakeNote(79),
+    MakeNote(81), MakeNote(83), MakeNote(86), MakeNote(83),
+    // Cメジャー（最後は休符でループへつなぐ）
+    MakeNote(84), MakeNote(81), MakeNote(79), MakeNote(76),
+    MakeNote(74), MakeNote(76), MakeNote(72), MakeNote(0),
+};
+const Platform::Note kBgmBass[] = {
+    MakeNote(48), MakeNote(55), MakeNote(48), MakeNote(55),
+    MakeNote(48), MakeNote(55), MakeNote(48), MakeNote(55),
+    MakeNote(53), MakeNote(60), MakeNote(53), MakeNote(60),
+    MakeNote(53), MakeNote(60), MakeNote(53), MakeNote(60),
+    MakeNote(55), MakeNote(62), MakeNote(55), MakeNote(62),
+    MakeNote(55), MakeNote(62), MakeNote(55), MakeNote(62),
+    MakeNote(48), MakeNote(55), MakeNote(48), MakeNote(55),
+    MakeNote(48), MakeNote(55), MakeNote(43), MakeNote(48),
+};
 
 } // namespace
 
@@ -29,12 +66,16 @@ bool Game::Initialize(Engine::Engine& engine) {
     if (!m_whiteTexture.CreateFromPixels(engine.GetGraphics().GetDevice(), pixel, 1, 1)) {
         return false;
     }
-    if (!m_breakout.Initialize(engine.GetGraphics(), engine.GetInput())) {
+    if (!m_breakout.Initialize(engine.GetGraphics(), engine.GetInput(), engine.GetAudio())) {
         return false;
     }
-    if (!m_coinGame.Initialize(engine.GetGraphics(), engine.GetInput())) {
+    if (!m_coinGame.Initialize(engine.GetGraphics(), engine.GetInput(), engine.GetAudio())) {
         return false;
     }
+
+    // BGMを開始する（メニューとゲームで共通）。
+    engine.GetAudio().StartBgm(kBgmMelody, std::size(kBgmMelody),
+                               kBgmBass, std::size(kBgmBass), 0.16f, 0.20f);
 
     Core::LogInfo("Game initialized");
     return true;
@@ -51,6 +92,8 @@ void Game::OptionRect(int index, float& outX, float& outY, float& outWidth, floa
 }
 
 void Game::StartGame(Screen screen) {
+    m_engine->GetAudio().PlayNotes(kDecideSound, std::size(kDecideSound),
+                                   Platform::Waveform::Square, 0.30f);
     if (screen == Screen::Breakout) {
         m_breakout.Reset();
     } else if (screen == Screen::CoinGame) {
@@ -68,9 +111,11 @@ void Game::UpdateMenu() {
     }
     if (input.IsKeyPressed(Platform::Key::Up) || input.IsKeyPressed(Platform::Key::W)) {
         m_selected = (m_selected + kOptionCount - 1) % kOptionCount;
+        m_engine->GetAudio().PlayTone(880.0f, 0.05f, Platform::Waveform::Square, 0.25f);
     }
     if (input.IsKeyPressed(Platform::Key::Down) || input.IsKeyPressed(Platform::Key::S)) {
         m_selected = (m_selected + 1) % kOptionCount;
+        m_engine->GetAudio().PlayTone(880.0f, 0.05f, Platform::Waveform::Square, 0.25f);
     }
     if (input.IsKeyPressed(Platform::Key::Num1)) {
         StartGame(Screen::Breakout);
@@ -92,6 +137,9 @@ void Game::UpdateMenu() {
         OptionRect(i, x, y, w, h);
         const bool inside = mouse.x >= x && mouse.x <= x + w && mouse.y >= y && mouse.y <= y + h;
         if (inside) {
+            if (m_selected != i) {
+                m_engine->GetAudio().PlayTone(880.0f, 0.05f, Platform::Waveform::Square, 0.25f);
+            }
             m_selected = i;
             if (input.IsMouseButtonPressed(0)) {
                 StartGame(i == 0 ? Screen::Breakout : Screen::CoinGame);
@@ -102,6 +150,16 @@ void Game::UpdateMenu() {
 }
 
 void Game::Update(float deltaTime) {
+    // どの画面でも有効な切り替え: F1でFPS表示、Mでミュート。
+    Platform::Input& input = m_engine->GetInput();
+    if (input.IsKeyPressed(Platform::Key::F1)) {
+        m_showFps = !m_showFps;
+    }
+    if (input.IsKeyPressed(Platform::Key::M)) {
+        Platform::AudioPlayer& audio = m_engine->GetAudio();
+        audio.SetMuted(!audio.IsMuted());
+    }
+
     if (m_screen == Screen::Menu) {
         UpdateMenu();
         return;
@@ -148,7 +206,7 @@ void Game::RenderMenu() {
                                 kOptionScale, titleColor);
     }
 
-    const std::string footer = "UP DOWN + ENTER / CLICK    ESC: EXIT";
+    const std::string footer = "UP DOWN + ENTER / CLICK    ESC: EXIT    F1: FPS  M: MUTE";
     m_textRenderer.DrawText(m_spriteBatch, footer,
                             {(width - m_textRenderer.MeasureText(footer, 2.0f)) * 0.5f, height - 48.0f},
                             2.0f, {0.55f, 0.65f, 0.80f, 1.0f});
@@ -156,9 +214,28 @@ void Game::RenderMenu() {
     m_spriteBatch.End();
 }
 
+void Game::RenderFpsOverlay() {
+    if (!m_showFps) {
+        return;
+    }
+    const float height = static_cast<float>(m_engine->GetGraphics().GetHeight());
+    const int fps = static_cast<int>(std::round(m_engine->GetFps()));
+    const int ms10 = static_cast<int>(std::round(m_engine->GetFrameTimeMs() * 10.0f));
+    std::string text = "FPS " + std::to_string(fps) + "  " +
+                       std::to_string(ms10 / 10) + "." + std::to_string(ms10 % 10) + "MS";
+    if (m_engine->GetAudio().IsMuted()) {
+        text += "  MUTE";
+    }
+    m_spriteBatch.Begin();
+    m_textRenderer.DrawText(m_spriteBatch, text, {16.0f, height - 28.0f}, 2.0f,
+                            {0.55f, 0.65f, 0.80f, 0.9f});
+    m_spriteBatch.End();
+}
+
 void Game::Render() {
     if (m_screen == Screen::Menu) {
         RenderMenu();
+        RenderFpsOverlay();
         return;
     }
 
@@ -177,6 +254,8 @@ void Game::Render() {
                             {width - 16.0f - m_textRenderer.MeasureText(hint, 2.0f), height - 28.0f},
                             2.0f, {0.55f, 0.65f, 0.80f, 0.9f});
     m_spriteBatch.End();
+
+    RenderFpsOverlay();
 }
 
 } // namespace MuDX::App

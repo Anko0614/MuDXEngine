@@ -27,6 +27,16 @@ struct TransformConstants {
     Core::Color tint;
 };
 
+// 効果音（音符の並び）。コイン取得は定番の2音。
+const Platform::Note kCoinPickupSound[] = {
+    {Platform::MidiToFrequency(83), 0.07f}, {Platform::MidiToFrequency(88), 0.30f}};
+const Platform::Note kGameStartSound[] = {
+    {Platform::MidiToFrequency(72), 0.08f}, {Platform::MidiToFrequency(79), 0.08f},
+    {Platform::MidiToFrequency(84), 0.16f}};
+const Platform::Note kTimeUpSound[] = {
+    {Platform::MidiToFrequency(79), 0.12f}, {Platform::MidiToFrequency(76), 0.12f},
+    {Platform::MidiToFrequency(72), 0.12f}, {Platform::MidiToFrequency(67), 0.30f}};
+
 constexpr float kArenaHalfSize = 20.0f;
 constexpr float kPlayerRadius = 0.5f;
 constexpr float kEyeHeight = 1.6f;
@@ -212,9 +222,11 @@ bool CreateWhiteTexture(Graphics::GraphicsDevice& graphics, Graphics::Texture& o
 
 } // namespace
 
-bool CoinScene::Initialize(Graphics::GraphicsDevice& graphics, Platform::Input& input) {
+bool CoinScene::Initialize(Graphics::GraphicsDevice& graphics, Platform::Input& input,
+                           Platform::AudioPlayer& audio) {
     m_graphics = &graphics;
     m_input = &input;
+    m_audio = &audio;
     m_random.seed(std::random_device{}());
 
     ID3D11Device* device = graphics.GetDevice();
@@ -295,6 +307,7 @@ void CoinScene::Reset() {
     m_camera.SetPosition({m_playerPosition.x, kEyeHeight, m_playerPosition.z});
     m_camera.SetYawPitch(0.0f, -0.05f);
     m_timeRemaining = kTimeLimit;
+    m_lastSecond = static_cast<int>(kTimeLimit);
     m_coinsCollected = 0;
     m_elapsed = 0.0f;
     for (int i = 0; i < kCoinCount; ++i) {
@@ -426,6 +439,8 @@ void CoinScene::UpdatePlayer(float deltaTime) {
         if (dx * dx + dz * dz < 1.2f * 1.2f) {
             ++m_coinsCollected;
             SpawnCoin(i);
+            m_audio->PlayNotes(kCoinPickupSound, std::size(kCoinPickupSound),
+                               Platform::Waveform::Square, 0.30f);
         }
     }
 }
@@ -438,13 +453,25 @@ void CoinScene::Update(float deltaTime) {
     case State::Ready:
         if (m_input->IsKeyPressed(Platform::Key::Space)) {
             m_state = State::Playing;
+            m_audio->PlayNotes(kGameStartSound, std::size(kGameStartSound),
+                               Platform::Waveform::Square, 0.35f);
         }
         break;
     case State::Playing:
         m_timeRemaining -= deltaTime;
+        // 残り5秒から1秒ごとにカウント音を鳴らす。
+        if (const int second = static_cast<int>(std::ceil(m_timeRemaining));
+            second != m_lastSecond) {
+            m_lastSecond = second;
+            if (second <= 5 && second > 0) {
+                m_audio->PlayTone(1200.0f, 0.03f, Platform::Waveform::Square, 0.20f);
+            }
+        }
         if (m_timeRemaining <= 0.0f) {
             m_timeRemaining = 0.0f;
             m_state = State::Finished;
+            m_audio->PlayNotes(kTimeUpSound, std::size(kTimeUpSound),
+                               Platform::Waveform::Triangle, 0.40f);
         }
         break;
     case State::Finished:

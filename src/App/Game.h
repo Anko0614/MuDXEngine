@@ -27,6 +27,7 @@ private:
 
     void UpdateMenu();
     void RenderMenu();
+    void RenderFpsOverlay();
     void StartGame(Screen screen);
     // メニューの選択肢の矩形（左上座標と大きさ）を返す。
     void OptionRect(int index, float& outX, float& outY, float& outWidth, float& outHeight) const;
@@ -41,6 +42,7 @@ private:
 
     Screen m_screen = Screen::Menu;
     int m_selected = 0;
+    bool m_showFps = true; // F1キーで切り替える
 };
 
 } // namespace MuDX::App

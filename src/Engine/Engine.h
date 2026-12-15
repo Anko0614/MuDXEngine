@@ -5,6 +5,7 @@
 
 #include "../Core/Math.h"
 #include "../Graphics/GraphicsDevice.h"
+#include "../Platform/Audio.h"
 #include "../Platform/Input.h"
 #include "../Platform/Window.h"
 
@@ -37,13 +38,21 @@ public:
     Graphics::GraphicsDevice& GetGraphics() { return m_graphics; }
     Platform::Window& GetWindow() { return m_window; }
     Platform::Input& GetInput() { return m_input; }
+    Platform::AudioPlayer& GetAudio() { return m_audio; }
+
+    // 直近の描画速度（0.5秒ごとに更新）。FPS表示などに使う。
+    float GetFps() const { return m_fps; }
+    float GetFrameTimeMs() const { return m_frameTimeMs; }
 
 private:
     EngineConfig m_config;
     bool m_exitRequested = false;
     Platform::Window m_window;
     Platform::Input m_input;
+    Platform::AudioPlayer m_audio;
     Graphics::GraphicsDevice m_graphics;
+    float m_fps = 0.0f;
+    float m_frameTimeMs = 0.0f;
 };
 
 } // namespace MuDX::Engine

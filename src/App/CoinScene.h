@@ -12,6 +12,7 @@
 #include "../Graphics/SpriteBatch.h"
 #include "../Graphics/TextRenderer.h"
 #include "../Graphics/Texture.h"
+#include "../Platform/Audio.h"
 #include "../Platform/Input.h"
 
 namespace MuDX::App {
@@ -21,7 +22,8 @@ namespace MuDX::App {
 // WASD で移動、矢印キー / マウスドラッグで視点回転、スペースキーで開始。
 class CoinScene {
 public:
-    bool Initialize(Graphics::GraphicsDevice& graphics, Platform::Input& input);
+    bool Initialize(Graphics::GraphicsDevice& graphics, Platform::Input& input,
+                    Platform::AudioPlayer& audio);
     void Reset();
     void Update(float deltaTime);
     void Render();
@@ -51,6 +53,7 @@ private:
 
     Graphics::GraphicsDevice* m_graphics = nullptr;
     Platform::Input* m_input = nullptr;
+    Platform::AudioPlayer* m_audio = nullptr;
     Engine::Camera m_camera;
 
     Graphics::VertexShader m_vertexShader;
@@ -74,6 +77,7 @@ private:
     State m_state = State::Ready;
     Core::Vec3 m_playerPosition{0.0f, 0.0f, -14.0f};
     float m_timeRemaining = 60.0f;
+    int m_lastSecond = 60; // 残り時間の秒カウント音用
     int m_coinsCollected = 0;
     float m_elapsed = 0.0f;
     Core::Vec2 m_previousMouse{};

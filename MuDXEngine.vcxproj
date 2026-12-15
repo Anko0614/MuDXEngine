@@ -163,6 +163,7 @@
     <ClCompile Include="src\Graphics\SpriteBatch.cpp" />
     <ClCompile Include="src\Graphics\TextRenderer.cpp" />
     <ClCompile Include="src\Graphics\Texture.cpp" />
+    <ClCompile Include="src\Platform\Audio.cpp" />
     <ClCompile Include="src\Platform\Input.cpp" />
     <ClCompile Include="src\Platform\Window.cpp" />
   </ItemGroup>
@@ -183,6 +184,7 @@
     <ClInclude Include="src\Graphics\SpriteBatch.h" />
     <ClInclude Include="src\Graphics\TextRenderer.h" />
     <ClInclude Include="src\Graphics\Texture.h" />
+    <ClInclude Include="src\Platform\Audio.h" />
     <ClInclude Include="src\Platform\Input.h" />
     <ClInclude Include="src\Platform\Window.h" />
   </ItemGroup>
