@@ -1,5 +1,6 @@
 #include "Texture.h"
 
+#include <functional>
 #include <vector>
 
 #include <wincodec.h>
@@ -45,8 +46,12 @@ bool Texture::CreateFromPixels(ID3D11Device* device, const std::uint8_t* rgbaPix
     return true;
 }
 
-bool Texture::LoadFromFile(ID3D11Device* device, const std::wstring& path) {
-    // WIC（Windows Imaging Component）で画像を読み込み、RGBA 32bit へ変換する。
+namespace {
+
+// WICデコーダからRGBAピクセルを取り出してテクスチャを作る共通処理。
+bool DecodeWithWic(ID3D11Device* device, Texture& texture,
+                   const std::function<HRESULT(IWICImagingFactory*, IWICBitmapDecoder**)>&
+                       createDecoder) {
     const HRESULT hrCo = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     const bool needUninitialize = SUCCEEDED(hrCo);
 
@@ -59,10 +64,9 @@ bool Texture::LoadFromFile(ID3D11Device* device, const std::wstring& path) {
             Core::LogError("CoCreateInstance (WIC factory) failed");
         } else {
             Microsoft::WRL::ComPtr<IWICBitmapDecoder> decoder;
-            hr = factory->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ,
-                                                    WICDecodeMetadataCacheOnDemand, &decoder);
+            hr = createDecoder(factory.Get(), &decoder);
             if (FAILED(hr)) {
-                Core::LogError("WIC CreateDecoderFromFilename failed");
+                Core::LogError("WIC decoder creation failed");
             } else {
                 Microsoft::WRL::ComPtr<IWICBitmapFrameDecode> frame;
                 hr = decoder->GetFrame(0, &frame);
@@ -82,7 +86,7 @@ bool Texture::LoadFromFile(ID3D11Device* device, const std::wstring& path) {
                         hr = converter->CopyPixels(nullptr, width * 4,
                                                    static_cast<UINT>(pixels.size()), pixels.data());
                         if (SUCCEEDED(hr)) {
-                            succeeded = CreateFromPixels(device, pixels.data(), width, height);
+                            succeeded = texture.CreateFromPixels(device, pixels.data(), width, height);
                         } else {
                             Core::LogError("WIC CopyPixels failed");
                         }
@@ -100,6 +104,38 @@ bool Texture::LoadFromFile(ID3D11Device* device, const std::wstring& path) {
         CoUninitialize();
     }
     return succeeded;
+}
+
+} // namespace
+
+bool Texture::LoadFromFile(ID3D11Device* device, const std::wstring& path) {
+    return DecodeWithWic(device, *this,
+                         [&path](IWICImagingFactory* factory, IWICBitmapDecoder** decoder) {
+                             return factory->CreateDecoderFromFilename(
+                                 path.c_str(), nullptr, GENERIC_READ,
+                                 WICDecodeMetadataCacheOnDemand, decoder);
+                         });
+}
+
+bool Texture::LoadFromMemory(ID3D11Device* device, const std::uint8_t* data, std::size_t size) {
+    if (data == nullptr || size == 0) {
+        return false;
+    }
+    return DecodeWithWic(device, *this,
+                         [data, size](IWICImagingFactory* factory, IWICBitmapDecoder** decoder) {
+                             Microsoft::WRL::ComPtr<IWICStream> stream;
+                             HRESULT hr = factory->CreateStream(&stream);
+                             if (FAILED(hr)) {
+                                 return hr;
+                             }
+                             hr = stream->InitializeFromMemory(
+                                 const_cast<BYTE*>(data), static_cast<DWORD>(size));
+                             if (FAILED(hr)) {
+                                 return hr;
+                             }
+                             return factory->CreateDecoderFromStream(
+                                 stream.Get(), nullptr, WICDecodeMetadataCacheOnDemand, decoder);
+                         });
 }
 
 } // namespace MuDX::Graphics

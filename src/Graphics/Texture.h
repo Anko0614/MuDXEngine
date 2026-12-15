@@ -12,6 +12,8 @@ namespace MuDX::Graphics {
 class Texture {
 public:
     bool LoadFromFile(ID3D11Device* device, const std::wstring& path);
+    // メモリ上の画像データ（PNG/JPEGなど）から読み込む。FBX埋め込みテクスチャ用。
+    bool LoadFromMemory(ID3D11Device* device, const std::uint8_t* data, std::size_t size);
     bool CreateFromPixels(ID3D11Device* device, const std::uint8_t* rgbaPixels,
                           std::uint32_t width, std::uint32_t height);
 
