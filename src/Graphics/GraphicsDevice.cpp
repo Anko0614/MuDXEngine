@@ -31,6 +31,7 @@ bool GraphicsDevice::Initialize(HWND hwnd, std::uint32_t width, std::uint32_t he
 
     UINT deviceFlags = 0;
 #ifdef _DEBUG
+    // Debug構成ではDirectXのデバッグレイヤーを有効にし、警告を出力ウィンドウで確認できるようにする。
     deviceFlags |= D3D11_CREATE_DEVICE_DEBUG;
 #endif
 
@@ -61,7 +62,7 @@ bool GraphicsDevice::Initialize(HWND hwnd, std::uint32_t width, std::uint32_t he
         return false;
     }
 
-    // Disable Alt+Enter fullscreen toggling for now; the engine owns sizing.
+    // Alt+Enter による全画面切り替えは当面無効化する。サイズ管理はエンジン側で行う。
     Microsoft::WRL::ComPtr<IDXGIFactory> factory;
     if (SUCCEEDED(m_swapChain->GetParent(IID_PPV_ARGS(&factory)))) {
         factory->MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
@@ -84,7 +85,7 @@ bool GraphicsDevice::CreateRenderTargets() {
         return false;
     }
 
-    // Depth buffer for 3D rendering (used from M1 onward).
+    // 3D描画用の深度バッファ（M1以降で使う）。
     D3D11_TEXTURE2D_DESC depthDesc{};
     depthDesc.Width = m_width;
     depthDesc.Height = m_height;
@@ -142,6 +143,7 @@ void GraphicsDevice::Resize(std::uint32_t width, std::uint32_t height) {
     m_width = width;
     m_height = height;
 
+    // バックバッファへの参照をすべて手放してからサイズを変更する。
     ReleaseRenderTargets();
     HRESULT hr = m_swapChain->ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, 0);
     if (FAILED(hr)) {
