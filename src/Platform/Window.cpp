@@ -31,11 +31,11 @@ bool Window::Create(const WindowConfig& config) {
     wc.lpszClassName = kWindowClassName;
 
     if (!RegisterClassExW(&wc)) {
-        Core::LogError("RegisterClassExW failed");
+        Core::LogLastError("RegisterClassExW");
         return false;
     }
 
-    // Adjust the outer size so the client area matches the requested size.
+    // クライアント領域が希望サイズになるよう、外側のサイズを調整する。
     RECT rect{0, 0, static_cast<LONG>(config.width), static_cast<LONG>(config.height)};
     AdjustWindowRect(&rect, WS_OVERLAPPEDWINDOW, FALSE);
 
@@ -49,7 +49,7 @@ bool Window::Create(const WindowConfig& config) {
         nullptr, nullptr, m_instance, this);
 
     if (!m_hwnd) {
-        Core::LogError("CreateWindowExW failed");
+        Core::LogLastError("CreateWindowExW");
         return false;
     }
 
@@ -76,20 +76,22 @@ bool Window::ProcessMessages() {
 LRESULT CALLBACK Window::WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     Window* window = nullptr;
     if (msg == WM_NCCREATE) {
+        // 生成の最初のメッセージ。この時点で HWND と Window オブジェクトを結び付ける。
         auto* createStruct = reinterpret_cast<CREATESTRUCTW*>(lParam);
         window = static_cast<Window*>(createStruct->lpCreateParams);
+        window->m_hwnd = hwnd;
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(window));
     } else {
         window = reinterpret_cast<Window*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
     }
 
     if (window) {
-        return window->HandleMessage(msg, wParam, lParam);
+        return window->HandleMessage(hwnd, msg, wParam, lParam);
     }
     return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
-LRESULT Window::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
+LRESULT Window::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
     case WM_SIZE: {
         m_width = static_cast<std::uint32_t>(LOWORD(lParam));
@@ -104,7 +106,8 @@ LRESULT Window::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         PostQuitMessage(0);
         return 0;
     default:
-        return DefWindowProcW(m_hwnd, msg, wParam, lParam);
+        // m_hwnd ではなく引数の hwnd を渡す。生成途中は m_hwnd が未設定のことがあるため。
+        return DefWindowProcW(hwnd, msg, wParam, lParam);
     }
 }
 
