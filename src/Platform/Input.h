@@ -30,6 +30,7 @@ enum class Key {
     Enter,
     Num1,
     Num2,
+    Num3,
     F1,
     M,
 };

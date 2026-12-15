@@ -6,6 +6,7 @@
 #include "../Graphics/Texture.h"
 #include "BreakoutScene.h"
 #include "CoinScene.h"
+#include "EditorScene.h"
 
 namespace MuDX::App {
 
@@ -23,12 +24,14 @@ private:
         Menu,
         Breakout,
         CoinGame,
+        Editor,
     };
 
     void UpdateMenu();
     void RenderMenu();
     void RenderFpsOverlay();
     void StartGame(Screen screen);
+    void BackToMenu();
     // メニューの選択肢の矩形（左上座標と大きさ）を返す。
     void OptionRect(int index, float& outX, float& outY, float& outWidth, float& outHeight) const;
 
@@ -39,6 +42,7 @@ private:
 
     BreakoutScene m_breakout;
     CoinScene m_coinGame;
+    EditorScene m_editor;
 
     Screen m_screen = Screen::Menu;
     int m_selected = 0;

@@ -25,6 +25,9 @@ struct WindowConfig {
 class Window {
 public:
     using ResizeCallback = std::function<void(std::uint32_t width, std::uint32_t height)>;
+    // メッセージを横取りするフック（エディタのImGui連携用）。
+    // 0以外を返したら処理済みとして、その値をウィンドウプロシージャの戻り値にする。
+    using MessageHook = std::function<LRESULT(HWND, UINT, WPARAM, LPARAM)>;
 
     Window() = default;
     ~Window();
@@ -43,6 +46,7 @@ public:
     bool IsMinimized() const { return m_minimized; }
 
     void SetResizeCallback(ResizeCallback callback) { m_resizeCallback = std::move(callback); }
+    void SetMessageHook(MessageHook hook) { m_messageHook = std::move(hook); }
 
 private:
     static LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
@@ -55,6 +59,7 @@ private:
     std::uint32_t m_height = 0;
     bool m_minimized = false;
     ResizeCallback m_resizeCallback;
+    MessageHook m_messageHook;
 };
 
 } // namespace MuDX::Platform
