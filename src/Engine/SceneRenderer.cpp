@@ -589,9 +589,9 @@ bool SceneRenderer::Initialize(Graphics::GraphicsDevice& graphics) {
             return false;
         }
         // マスク描画で色を書かないためのブレンドステート。
-        D3D11_BLEND_DESC blendDesc{};
-        blendDesc.RenderTarget[0].RenderTargetWriteMask = 0;
-        if (FAILED(device->CreateBlendState(&blendDesc, &m_noColorBlendState))) {
+        D3D11_BLEND_DESC noColorBlendDesc{};
+        noColorBlendDesc.RenderTarget[0].RenderTargetWriteMask = 0;
+        if (FAILED(device->CreateBlendState(&noColorBlendDesc, &m_noColorBlendState))) {
             Core::LogError("CreateBlendState (no color) failed");
             return false;
         }
