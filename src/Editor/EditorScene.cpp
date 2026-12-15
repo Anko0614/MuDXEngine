@@ -742,6 +742,7 @@ void EditorScene::LoadSceneForPlay(const std::string& relativePath) {
 
 void EditorScene::NewScene() {
     m_scene.Clear();
+    m_particleSystem.Reset(); // 前のシーンの粒子状態を持ち越さない。
     m_scene.name = "Untitled";
 
     Engine::Entity& camera = m_scene.CreateEntity("Main Camera");
@@ -784,6 +785,7 @@ void EditorScene::OpenSceneFile(const std::wstring& path) {
     m_scenePath = path;
     m_savedJson = m_scene.Serialize();
     m_selectedId = 0;
+    m_particleSystem.Reset(); // 前のシーンの粒子状態を持ち越さない。
     ResetUndoHistory();
     RefreshAssetBaseDirectory();
     Core::LogInfo("Editor: scene loaded");
@@ -919,6 +921,9 @@ void EditorScene::BuildGame() {
             }
             if (entity.audioSource && !entity.audioSource->clipPath.empty()) {
                 assetPaths.insert(entity.audioSource->clipPath);
+            }
+            if (entity.particleEmitter && !entity.particleEmitter->texturePath.empty()) {
+                assetPaths.insert(entity.particleEmitter->texturePath);
             }
             if (entity.script && !entity.script->scriptPath.empty()) {
                 scriptPaths.push_back(entity.script->scriptPath);
@@ -1084,6 +1089,7 @@ void EditorScene::StopPlay() {
     m_scriptSystem.Stop();
     m_engine->GetAudio().StopAll();
     m_scene.Deserialize(m_playSnapshot);
+    m_particleSystem.Reset(); // Play中の粒子状態を編集プレビューに持ち越さない。
     m_lastEditJson = m_playSnapshot;
     m_playing = false;
     if (m_selectedId != 0 && !m_scene.FindEntity(m_selectedId)) {
@@ -1227,6 +1233,10 @@ void EditorScene::ApplyAssetDrop(const std::string& relativePath, bool createEnt
         if (entity && entity->meshRenderer) {
             entity->meshRenderer->texturePath = relativePath;
             entity->meshRenderer->checkerTexture = false;
+            return;
+        }
+        if (entity && entity->particleEmitter) {
+            entity->particleEmitter->texturePath = relativePath;
             return;
         }
         CreateEntityFromAsset(relativePath);
@@ -2055,6 +2065,12 @@ void EditorScene::DrawInspectorPanel() {
             }
             ImGui::SameLine();
             ImGui::TextUnformatted("Texture");
+            if (!emitter.texturePath.empty()) {
+                ImGui::SameLine();
+                if (ImGui::Button("Clear Texture")) {
+                    emitter.texturePath.clear();
+                }
+            }
             ImGui::DragInt("Max Particles", &emitter.maxParticles, 1.0f, 1, 10000);
             ImGui::DragFloat("Emission Rate", &emitter.emissionRate, 0.5f, 0.0f, 10000.0f);
             ImGui::DragInt("Burst Count", &emitter.burstCount, 1.0f, 0, 10000);

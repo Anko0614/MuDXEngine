@@ -2,12 +2,18 @@
 
 #include <algorithm>
 #include <cmath>
+#include <utility>
 
 namespace MuDX::Engine {
 
 namespace {
 
 float RandomRange(std::mt19937& random, float minValue, float maxValue) {
+    // uniform_real_distribution は min <= max が前提のため、逆転していたら入れ替える
+    // （Inspectorで Min を Max より大きくした場合など）。
+    if (maxValue < minValue) {
+        std::swap(minValue, maxValue);
+    }
     std::uniform_real_distribution<float> distribution(minValue, maxValue);
     return distribution(random);
 }
@@ -155,6 +161,9 @@ void ParticleSystem::Update(const Scene& scene, float deltaTime) {
             // StartScene を経ていない場合（エディタで新規追加直後など）は開始扱いにする。
             state.started = true;
             state.emitting = emitter.playOnStart && emitter.loop;
+            if (emitter.playOnStart && emitter.burstCount > 0) {
+                EmitBurst(scene, entity, state, emitter.burstCount);
+            }
         }
 
         if (state.emitting && emitter.loop) {
