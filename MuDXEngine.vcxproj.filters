@@ -39,6 +39,9 @@
     <ClCompile Include="src\Graphics\GraphicsDevice.cpp">
       <Filter>src\Graphics</Filter>
     </ClCompile>
+    <ClCompile Include="src\App\BreakoutScene.cpp">
+      <Filter>src\App</Filter>
+    </ClCompile>
     <ClCompile Include="src\App\CubeScene.cpp">
       <Filter>src\App</Filter>
     </ClCompile>
@@ -49,6 +52,9 @@
       <Filter>src\Graphics</Filter>
     </ClCompile>
     <ClCompile Include="src\Graphics\SpriteBatch.cpp">
+      <Filter>src\Graphics</Filter>
+    </ClCompile>
+    <ClCompile Include="src\Graphics\TextRenderer.cpp">
       <Filter>src\Graphics</Filter>
     </ClCompile>
     <ClCompile Include="src\Graphics\Texture.cpp">
@@ -83,6 +89,9 @@
     <ClInclude Include="src\Graphics\GraphicsDevice.h">
       <Filter>src\Graphics</Filter>
     </ClInclude>
+    <ClInclude Include="src\App\BreakoutScene.h">
+      <Filter>src\App</Filter>
+    </ClInclude>
     <ClInclude Include="src\App\CubeScene.h">
       <Filter>src\App</Filter>
     </ClInclude>
@@ -93,6 +102,9 @@
       <Filter>src\Graphics</Filter>
     </ClInclude>
     <ClInclude Include="src\Graphics\SpriteBatch.h">
+      <Filter>src\Graphics</Filter>
+    </ClInclude>
+    <ClInclude Include="src\Graphics\TextRenderer.h">
       <Filter>src\Graphics</Filter>
     </ClInclude>
     <ClInclude Include="src\Graphics\Texture.h">
