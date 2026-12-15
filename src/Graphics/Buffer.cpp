@@ -33,6 +33,29 @@ void VertexBuffer::Bind(ID3D11DeviceContext* context) const {
     context->IASetVertexBuffers(0, 1, m_buffer.GetAddressOf(), &stride, &offset);
 }
 
+bool IndexBuffer::Create(ID3D11Device* device, const std::uint32_t* indices, std::uint32_t count) {
+    m_count = count;
+
+    D3D11_BUFFER_DESC desc{};
+    desc.ByteWidth = sizeof(std::uint32_t) * count;
+    desc.Usage = D3D11_USAGE_IMMUTABLE;
+    desc.BindFlags = D3D11_BIND_INDEX_BUFFER;
+
+    D3D11_SUBRESOURCE_DATA initData{};
+    initData.pSysMem = indices;
+
+    HRESULT hr = device->CreateBuffer(&desc, &initData, &m_buffer);
+    if (FAILED(hr)) {
+        Core::LogError("CreateBuffer (index) failed");
+        return false;
+    }
+    return true;
+}
+
+void IndexBuffer::Bind(ID3D11DeviceContext* context) const {
+    context->IASetIndexBuffer(m_buffer.Get(), DXGI_FORMAT_R32_UINT, 0);
+}
+
 bool ConstantBuffer::Create(ID3D11Device* device, std::uint32_t size) {
     // 定数バッファのサイズは16バイト単位に切り上げる必要がある。
     m_size = (size + 15) / 16 * 16;
