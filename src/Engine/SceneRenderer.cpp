@@ -25,12 +25,14 @@ struct Vertex {
 struct SceneConstants {
     Core::Mat4 mvp;
     Core::Mat4 world;
+    Core::Mat4 viewProjection;
     Core::Color tint;
     Core::Color lightDirection; // xyz: 光源への方向、w: 強さ
     Core::Color lightColor;
     float uvRepeat;
     float alphaCutout; // 1でテクスチャのアルファ切り抜き有効
-    float padding[2];
+    float outlineWidth; // >0で法線方向へ膨らませた輪郭描画
+    float padding;
 };
 
 constexpr const char* kShaderSource = R"(
@@ -38,12 +40,14 @@ cbuffer Scene : register(b0)
 {
     row_major float4x4 mvp;
     row_major float4x4 world;
+    row_major float4x4 viewProjection;
     float4 tint;
     float4 lightDirection;
     float4 lightColor;
     float uvRepeat;
     float alphaCutout;
-    float2 padding;
+    float outlineWidth;
+    float padding;
 };
 
 Texture2D meshTexture : register(t0);
@@ -68,8 +72,16 @@ struct VSOutput
 VSOutput VSMain(VSInput input)
 {
     VSOutput output;
-    output.position = mul(float4(input.position, 1.0f), mvp);
-    output.normal = mul(input.normal, (float3x3)world);
+    float3 worldNormal = mul(input.normal, (float3x3)world);
+    if (outlineWidth > 0.0f) {
+        // 輪郭描画: ワールド座標で法線方向へ膨らませる。
+        float4 worldPos = mul(float4(input.position, 1.0f), world);
+        worldPos.xyz += normalize(worldNormal) * outlineWidth;
+        output.position = mul(worldPos, viewProjection);
+    } else {
+        output.position = mul(float4(input.position, 1.0f), mvp);
+    }
+    output.normal = worldNormal;
     output.uv = input.uv * uvRepeat;
     output.color = input.color;
     return output;
@@ -77,6 +89,9 @@ VSOutput VSMain(VSInput input)
 
 float4 PSMain(VSOutput input, bool isFrontFace : SV_IsFrontFace) : SV_TARGET
 {
+    if (outlineWidth > 0.0f) {
+        return float4(tint.rgb, 1.0f); // 輪郭は単色
+    }
     float4 texColor = meshTexture.Sample(meshSampler, input.uv);
     if (alphaCutout > 0.5f && texColor.a < 0.5f) {
         discard;
@@ -539,6 +554,12 @@ bool SceneRenderer::Initialize(Graphics::GraphicsDevice& graphics) {
             Core::LogError("CreateRasterizerState (sprite) failed");
             return false;
         }
+        // 輪郭描画用: 表面をカリングして膨らませた裏面だけを描く。
+        rasterizerDesc.CullMode = D3D11_CULL_FRONT;
+        if (FAILED(device->CreateRasterizerState(&rasterizerDesc, &m_outlineRasterizerState))) {
+            Core::LogError("CreateRasterizerState (outline) failed");
+            return false;
+        }
     }
     if (!CreateCheckerTexture(graphics, m_checkerTexture)) {
         return false;
@@ -607,16 +628,18 @@ int SceneRenderer::SubMeshAlphaMode(Mesh::SubMesh& subMesh, Graphics::Texture& f
 void SceneRenderer::DrawMesh(Mesh& mesh, const Core::Mat4& world, const Core::Mat4& viewProjection,
                              Graphics::Texture& texture, const Core::Color& tint, float uvRepeat,
                              D3D11_PRIMITIVE_TOPOLOGY topology, bool useSubMeshTextures,
-                             bool transparentPass) {
+                             bool transparentPass, float outlineWidth) {
     ID3D11DeviceContext* context = m_graphics->GetContext();
 
     SceneConstants constants;
     constants.world = world;
+    constants.viewProjection = viewProjection;
     constants.mvp = Core::Mat4Multiply(world, viewProjection);
     constants.tint = tint;
     constants.uvRepeat = uvRepeat;
     constants.alphaCutout = 0.0f;
-    constants.padding[0] = constants.padding[1] = 0.0f;
+    constants.outlineWidth = outlineWidth;
+    constants.padding = 0.0f;
     // ライト定数は Render() がシーンから設定した現在値を使う。
     constants.lightDirection = m_lightDirection;
     constants.lightColor = m_lightColor;
@@ -625,6 +648,13 @@ void SceneRenderer::DrawMesh(Mesh& mesh, const Core::Mat4& world, const Core::Ma
     mesh.vertexBuffer.Bind(context);
     mesh.indexBuffer.Bind(context);
     context->IASetPrimitiveTopology(topology);
+    if (outlineWidth > 0.0f) {
+        // 輪郭: 表面を消して膨らませた裏面だけを描く（シルエットに沿った線になる）。
+        context->RSSetState(m_outlineRasterizerState.Get());
+        context->DrawIndexed(mesh.indexBuffer.GetCount(), 0, 0);
+        context->RSSetState(nullptr);
+        return;
+    }
     if (useSubMeshTextures && !mesh.subMeshes.empty()) {
         // サブメッシュごとにテクスチャを切り替えて描く。
         for (Mesh::SubMesh& subMesh : mesh.subMeshes) {
@@ -995,7 +1025,32 @@ void SceneRenderer::Render(const Scene& scene, const Core::Mat4& view,
     if (selectedId != 0) {
         if (const Entity* selected = scene.FindEntity(selectedId)) {
             Core::Mat4 world = scene.GetWorldMatrix(*selected);
-            if (selected->spriteRenderer) {
+            if (selected->meshRenderer) {
+                // メッシュの見た目（シルエット）に沿った輪郭線を描く。
+                Mesh* mesh = &m_cubeMesh;
+                switch (selected->meshRenderer->mesh) {
+                case MeshType::Cube: mesh = &m_cubeMesh; break;
+                case MeshType::Plane: mesh = &m_planeMesh; break;
+                case MeshType::Cylinder: mesh = &m_cylinderMesh; break;
+                case MeshType::Sphere: mesh = &m_sphereMesh; break;
+                case MeshType::Custom:
+                    mesh = &GetModelMesh(selected->meshRenderer->modelPath);
+                    break;
+                }
+                const Core::Vec3 cameraPosition{
+                    -(view.m[3][0] * view.m[0][0] + view.m[3][1] * view.m[1][0] +
+                      view.m[3][2] * view.m[2][0]),
+                    -(view.m[3][0] * view.m[0][1] + view.m[3][1] * view.m[1][1] +
+                      view.m[3][2] * view.m[2][1]),
+                    -(view.m[3][0] * view.m[0][2] + view.m[3][1] * view.m[1][2] +
+                      view.m[3][2] * view.m[2][2])};
+                const Core::Vec3 toEntity = scene.GetWorldPosition(*selected) - cameraPosition;
+                const float distance = std::sqrt(Core::Vec3Dot(toEntity, toEntity));
+                const float outlineWidth = std::max(distance * 0.004f, 0.002f);
+                DrawMesh(*mesh, world, viewProjection, m_whiteTexture,
+                         {1.0f, 0.85f, 0.25f, 1.0f}, 1.0f,
+                         D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST, false, false, outlineWidth);
+            } else if (selected->spriteRenderer) {
                 // スプライトは四角形の大きさに合わせた薄い枠にする。
                 world = Core::Mat4Multiply(
                     Core::Mat4Scaling(selected->spriteRenderer->size.x * 1.08f,
@@ -1004,8 +1059,10 @@ void SceneRenderer::Render(const Scene& scene, const Core::Mat4& view,
             } else {
                 world = Core::Mat4Multiply(Core::Mat4Scaling(1.08f, 1.08f, 1.08f), world);
             }
-            DrawMesh(m_wireCubeMesh, world, viewProjection, m_whiteTexture,
-                     {1.0f, 0.85f, 0.25f, 1.0f}, 1.0f, D3D11_PRIMITIVE_TOPOLOGY_LINELIST);
+            if (!selected->meshRenderer) {
+                DrawMesh(m_wireCubeMesh, world, viewProjection, m_whiteTexture,
+                         {1.0f, 0.85f, 0.25f, 1.0f}, 1.0f, D3D11_PRIMITIVE_TOPOLOGY_LINELIST);
+            }
 
             // 選択中エンティティのコライダ形状（緑、トリガーは水色）。
             // 物理判定（Scene側）と一致させるため、回転を除いた軸平行の形状で描く。
