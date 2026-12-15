@@ -29,6 +29,9 @@ int Input::KeyToVirtualKey(Key key) {
     case Key::E: return 'E';
     case Key::Space: return VK_SPACE;
     case Key::Escape: return VK_ESCAPE;
+    case Key::Enter: return VK_RETURN;
+    case Key::Num1: return '1';
+    case Key::Num2: return '2';
     }
     return 0;
 }
@@ -54,6 +57,11 @@ Core::Vec2 Input::GetMousePosition() const {
 bool Input::IsMouseButtonDown(int button) const {
     const int vk = (button == 0) ? VK_LBUTTON : (button == 1) ? VK_RBUTTON : VK_MBUTTON;
     return m_current[vk];
+}
+
+bool Input::IsMouseButtonPressed(int button) const {
+    const int vk = (button == 0) ? VK_LBUTTON : (button == 1) ? VK_RBUTTON : VK_MBUTTON;
+    return m_current[vk] && !m_previous[vk];
 }
 
 } // namespace MuDX::Platform
