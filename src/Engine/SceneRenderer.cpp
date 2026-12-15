@@ -590,9 +590,24 @@ bool SceneRenderer::Initialize(Graphics::GraphicsDevice& graphics) {
     return true;
 }
 
+int SceneRenderer::SubMeshAlphaMode(Mesh::SubMesh& subMesh, Graphics::Texture& fallbackTexture) {
+    Graphics::Texture* texture = &fallbackTexture;
+    if (subMesh.hasEmbeddedTexture) {
+        texture = &subMesh.embeddedTexture;
+    } else if (!subMesh.texturePath.empty()) {
+        texture = &GetTexture(subMesh.texturePath);
+    }
+    if (!texture->HasAlpha()) {
+        return subMesh.alphaCutout ? 1 : 0;
+    }
+    // 中間アルファが多いテクスチャは半透明ブレンド、ほぼ2値なら切り抜き。
+    return texture->MidAlphaRatio() > 0.02f ? 2 : 1;
+}
+
 void SceneRenderer::DrawMesh(Mesh& mesh, const Core::Mat4& world, const Core::Mat4& viewProjection,
                              Graphics::Texture& texture, const Core::Color& tint, float uvRepeat,
-                             D3D11_PRIMITIVE_TOPOLOGY topology, bool useSubMeshTextures) {
+                             D3D11_PRIMITIVE_TOPOLOGY topology, bool useSubMeshTextures,
+                             bool transparentPass) {
     ID3D11DeviceContext* context = m_graphics->GetContext();
 
     SceneConstants constants;
@@ -613,6 +628,11 @@ void SceneRenderer::DrawMesh(Mesh& mesh, const Core::Mat4& world, const Core::Ma
     if (useSubMeshTextures && !mesh.subMeshes.empty()) {
         // サブメッシュごとにテクスチャを切り替えて描く。
         for (Mesh::SubMesh& subMesh : mesh.subMeshes) {
+            const int alphaMode = SubMeshAlphaMode(subMesh, texture);
+            const bool isTransparent = alphaMode == 2;
+            if (isTransparent != transparentPass) {
+                continue; // 不透明パスと半透明パスで分ける
+            }
             Graphics::Texture* subTexture = &texture;
             if (subMesh.hasEmbeddedTexture) {
                 subTexture = &subMesh.embeddedTexture;
@@ -621,14 +641,17 @@ void SceneRenderer::DrawMesh(Mesh& mesh, const Core::Mat4& world, const Core::Ma
             }
             ID3D11ShaderResourceView* view = subTexture->GetView();
             context->PSSetShaderResources(0, 1, &view);
-            // アルファ切り抜き（髪など）は両面描画＋discardで描く。
-            constants.alphaCutout = subMesh.alphaCutout ? 1.0f : 0.0f;
+            // 切り抜きはdiscard、半透明はブレンド。どちらも両面描画する。
+            constants.alphaCutout = alphaMode == 1 ? 1.0f : 0.0f;
             m_constantBuffer.Update(context, &constants, sizeof(constants));
-            context->RSSetState(subMesh.alphaCutout ? m_spriteRasterizerState.Get() : nullptr);
+            context->RSSetState(alphaMode != 0 ? m_spriteRasterizerState.Get() : nullptr);
             context->DrawIndexed(subMesh.indexCount, subMesh.indexOffset, 0);
         }
         context->RSSetState(nullptr);
         return;
+    }
+    if (transparentPass) {
+        return; // サブメッシュを持たないメッシュは不透明パスでのみ描く
     }
     ID3D11ShaderResourceView* view = texture.GetView();
     context->PSSetShaderResources(0, 1, &view);
@@ -902,6 +925,7 @@ void SceneRenderer::Render(const Scene& scene, const Core::Mat4& view,
                  D3D11_PRIMITIVE_TOPOLOGY_LINELIST);
     }
 
+    std::vector<const Entity*> transparentEntities;
     for (const Entity& entity : scene.GetEntities()) {
         if (!entity.meshRenderer) {
             continue;
@@ -926,7 +950,39 @@ void SceneRenderer::Render(const Scene& scene, const Core::Mat4& view,
         }
         DrawMesh(*mesh, scene.GetWorldMatrix(entity), viewProjection, *texture,
                  entity.meshRenderer->color, entity.meshRenderer->uvRepeat,
-                 D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST, useSubMeshTextures);
+                 D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST, useSubMeshTextures, false);
+        if (useSubMeshTextures && !mesh->subMeshes.empty()) {
+            transparentEntities.push_back(&entity);
+        }
+    }
+
+    // 半透明サブメッシュ（透ける布・髪など）を奥から順に描く。
+    if (!transparentEntities.empty()) {
+        const Core::Vec3 cameraPosition{
+            -(view.m[3][0] * view.m[0][0] + view.m[3][1] * view.m[1][0] +
+              view.m[3][2] * view.m[2][0]),
+            -(view.m[3][0] * view.m[0][1] + view.m[3][1] * view.m[1][1] +
+              view.m[3][2] * view.m[2][1]),
+            -(view.m[3][0] * view.m[0][2] + view.m[3][1] * view.m[1][2] +
+              view.m[3][2] * view.m[2][2])};
+        std::sort(transparentEntities.begin(), transparentEntities.end(),
+                  [&](const Entity* a, const Entity* b) {
+                      const Core::Vec3 pa = scene.GetWorldPosition(*a);
+                      const Core::Vec3 pb = scene.GetWorldPosition(*b);
+                      const float da = Core::Vec3Dot(pa - cameraPosition, pa - cameraPosition);
+                      const float db = Core::Vec3Dot(pb - cameraPosition, pb - cameraPosition);
+                      return da > db;
+                  });
+        context->OMSetBlendState(m_spriteBlendState.Get(), nullptr, 0xFFFFFFFF);
+        context->OMSetDepthStencilState(m_spriteDepthState.Get(), 0);
+        for (const Entity* entity : transparentEntities) {
+            Mesh& mesh = GetModelMesh(entity->meshRenderer->modelPath);
+            DrawMesh(mesh, scene.GetWorldMatrix(*entity), viewProjection, m_whiteTexture,
+                     entity->meshRenderer->color, entity->meshRenderer->uvRepeat,
+                     D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST, true, true);
+        }
+        context->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
+        context->OMSetDepthStencilState(nullptr, 0);
     }
 
     // スプライトは半透明のため、不透明メッシュの後に描く。

@@ -11,10 +11,32 @@
 
 namespace MuDX::Graphics {
 
+void Texture::AnalyzeAlpha(const std::uint8_t* rgbaPixels, std::uint32_t width,
+                           std::uint32_t height) {
+    m_hasAlpha = false;
+    m_midAlphaRatio = 0.0f;
+    if (rgbaPixels == nullptr || width == 0 || height == 0) {
+        return;
+    }
+    const std::size_t count = static_cast<std::size_t>(width) * height;
+    std::size_t midCount = 0;
+    for (std::size_t i = 0; i < count; ++i) {
+        const std::uint8_t alpha = rgbaPixels[i * 4 + 3];
+        if (alpha < 250) {
+            m_hasAlpha = true;
+        }
+        if (alpha > 5 && alpha < 250) {
+            ++midCount;
+        }
+    }
+    m_midAlphaRatio = static_cast<float>(midCount) / static_cast<float>(count);
+}
+
 bool Texture::CreateFromPixels(ID3D11Device* device, const std::uint8_t* rgbaPixels,
                                std::uint32_t width, std::uint32_t height) {
     m_width = width;
     m_height = height;
+    AnalyzeAlpha(rgbaPixels, width, height);
 
     D3D11_TEXTURE2D_DESC desc{};
     desc.Width = width;
