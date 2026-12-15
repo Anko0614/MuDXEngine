@@ -32,6 +32,8 @@ int Input::KeyToVirtualKey(Key key) {
     case Key::Enter: return VK_RETURN;
     case Key::Num1: return '1';
     case Key::Num2: return '2';
+    case Key::F1: return VK_F1;
+    case Key::M: return 'M';
     }
     return 0;
 }

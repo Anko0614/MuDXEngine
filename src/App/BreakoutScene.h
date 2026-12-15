@@ -7,6 +7,7 @@
 #include "../Graphics/SpriteBatch.h"
 #include "../Graphics/TextRenderer.h"
 #include "../Graphics/Texture.h"
+#include "../Platform/Audio.h"
 #include "../Platform/Input.h"
 
 namespace MuDX::App {
@@ -15,7 +16,8 @@ namespace MuDX::App {
 // マウス / 左右キーでパドルを動かし、スペースキーでボールを発射する。
 class BreakoutScene {
 public:
-    bool Initialize(Graphics::GraphicsDevice& graphics, Platform::Input& input);
+    bool Initialize(Graphics::GraphicsDevice& graphics, Platform::Input& input,
+                    Platform::AudioPlayer& audio);
     void Reset();
     void Update(float deltaTime);
     void Render();
@@ -47,6 +49,7 @@ private:
 
     Graphics::GraphicsDevice* m_graphics = nullptr;
     Platform::Input* m_input = nullptr;
+    Platform::AudioPlayer* m_audio = nullptr;
     Graphics::SpriteBatch m_spriteBatch;
     Graphics::TextRenderer m_textRenderer;
     Graphics::Texture m_whiteTexture;

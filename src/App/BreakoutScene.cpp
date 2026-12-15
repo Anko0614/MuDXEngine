@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -31,6 +32,19 @@ constexpr Core::Color kRowColors[] = {
 };
 constexpr int kRowScores[] = {60, 50, 40, 30, 20, 10};
 
+// 効果音（音符の並び）。周波数はMIDIノート番号から変換する。
+const Platform::Note kLaunchSound[] = {
+    {Platform::MidiToFrequency(60), 0.06f}, {Platform::MidiToFrequency(72), 0.10f}};
+const Platform::Note kLoseLifeSound[] = {
+    {Platform::MidiToFrequency(64), 0.12f}, {Platform::MidiToFrequency(60), 0.12f},
+    {Platform::MidiToFrequency(55), 0.20f}};
+const Platform::Note kGameOverSound[] = {
+    {Platform::MidiToFrequency(64), 0.15f}, {Platform::MidiToFrequency(62), 0.15f},
+    {Platform::MidiToFrequency(60), 0.15f}, {Platform::MidiToFrequency(55), 0.40f}};
+const Platform::Note kStageClearSound[] = {
+    {Platform::MidiToFrequency(72), 0.09f}, {Platform::MidiToFrequency(76), 0.09f},
+    {Platform::MidiToFrequency(79), 0.09f}, {Platform::MidiToFrequency(84), 0.25f}};
+
 bool CreateWhiteTexture(Graphics::GraphicsDevice& graphics, Graphics::Texture& outTexture) {
     const std::uint8_t pixel[] = {255, 255, 255, 255};
     return outTexture.CreateFromPixels(graphics.GetDevice(), pixel, 1, 1);
@@ -54,9 +68,11 @@ bool CreateBallTexture(Graphics::GraphicsDevice& graphics, Graphics::Texture& ou
 
 } // namespace
 
-bool BreakoutScene::Initialize(Graphics::GraphicsDevice& graphics, Platform::Input& input) {
+bool BreakoutScene::Initialize(Graphics::GraphicsDevice& graphics, Platform::Input& input,
+                               Platform::AudioPlayer& audio) {
     m_graphics = &graphics;
     m_input = &input;
+    m_audio = &audio;
 
     if (!m_spriteBatch.Initialize(graphics)) {
         return false;
@@ -131,6 +147,7 @@ void BreakoutScene::LaunchBall() {
     const float angle = -0.35f;
     m_ballVelocity = {speed * std::sin(angle), -speed * std::cos(angle)};
     m_state = State::Playing;
+    m_audio->PlayNotes(kLaunchSound, std::size(kLaunchSound), Platform::Waveform::Square, 0.30f);
 }
 
 void BreakoutScene::UpdatePaddle(float deltaTime) {
@@ -161,14 +178,17 @@ void BreakoutScene::UpdateBall(float deltaTime) {
     if (m_ballPosition.x - kBallRadius < PlayfieldLeft()) {
         m_ballPosition.x = PlayfieldLeft() + kBallRadius;
         m_ballVelocity.x = std::abs(m_ballVelocity.x);
+        m_audio->PlayTone(200.0f, 0.04f, Platform::Waveform::Square, 0.25f);
     }
     if (m_ballPosition.x + kBallRadius > PlayfieldRight()) {
         m_ballPosition.x = PlayfieldRight() - kBallRadius;
         m_ballVelocity.x = -std::abs(m_ballVelocity.x);
+        m_audio->PlayTone(200.0f, 0.04f, Platform::Waveform::Square, 0.25f);
     }
     if (m_ballPosition.y - kBallRadius < PlayfieldTop()) {
         m_ballPosition.y = PlayfieldTop() + kBallRadius;
         m_ballVelocity.y = std::abs(m_ballVelocity.y);
+        m_audio->PlayTone(200.0f, 0.04f, Platform::Waveform::Square, 0.25f);
     }
 
     // 下に落ちたら残機を減らす。
@@ -176,9 +196,13 @@ void BreakoutScene::UpdateBall(float deltaTime) {
         --m_lives;
         if (m_lives <= 0) {
             m_state = State::GameOver;
+            m_audio->PlayNotes(kGameOverSound, std::size(kGameOverSound),
+                               Platform::Waveform::Triangle, 0.40f);
         } else {
             ResetBall();
             m_state = State::Ready;
+            m_audio->PlayNotes(kLoseLifeSound, std::size(kLoseLifeSound),
+                               Platform::Waveform::Triangle, 0.40f);
         }
         return;
     }
@@ -197,6 +221,7 @@ void BreakoutScene::UpdateBall(float deltaTime) {
         const float speed = m_ballVelocity.Length();
         m_ballVelocity = {speed * std::sin(angle), -speed * std::cos(angle)};
         m_ballPosition.y = paddleTop - kBallRadius;
+        m_audio->PlayTone(320.0f, 0.05f, Platform::Waveform::Square, 0.30f);
     }
 
     // ブロックとの衝突（円と矩形の最近接点で判定）。
@@ -219,6 +244,9 @@ void BreakoutScene::UpdateBall(float deltaTime) {
 
             m_bricks[index] = false;
             m_score += kRowScores[row];
+            // 上段（高得点）ほど高い音にする。
+            m_audio->PlayTone(Platform::MidiToFrequency(76 + (kBrickRows - 1 - row) * 2),
+                              0.07f, Platform::Waveform::Square, 0.30f);
 
             // 侵入が浅い軸で跳ね返す。
             const float overlapX =
@@ -249,6 +277,8 @@ void BreakoutScene::UpdateBall(float deltaTime) {
     }
     if (!anyLeft) {
         m_state = State::StageClear;
+        m_audio->PlayNotes(kStageClearSound, std::size(kStageClearSound),
+                           Platform::Waveform::Square, 0.35f);
     }
 }
 
