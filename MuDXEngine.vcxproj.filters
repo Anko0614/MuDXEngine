@@ -42,7 +42,13 @@
     <ClCompile Include="src\App\BreakoutScene.cpp">
       <Filter>src\App</Filter>
     </ClCompile>
+    <ClCompile Include="src\App\CoinScene.cpp">
+      <Filter>src\App</Filter>
+    </ClCompile>
     <ClCompile Include="src\App\CubeScene.cpp">
+      <Filter>src\App</Filter>
+    </ClCompile>
+    <ClCompile Include="src\App\Game.cpp">
       <Filter>src\App</Filter>
     </ClCompile>
     <ClCompile Include="src\App\SpriteScene.cpp">
@@ -92,7 +98,13 @@
     <ClInclude Include="src\App\BreakoutScene.h">
       <Filter>src\App</Filter>
     </ClInclude>
+    <ClInclude Include="src\App\CoinScene.h">
+      <Filter>src\App</Filter>
+    </ClInclude>
     <ClInclude Include="src\App\CubeScene.h">
+      <Filter>src\App</Filter>
+    </ClInclude>
+    <ClInclude Include="src\App\Game.h">
       <Filter>src\App</Filter>
     </ClInclude>
     <ClInclude Include="src\App\SpriteScene.h">
