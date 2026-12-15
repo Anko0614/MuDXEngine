@@ -37,16 +37,24 @@ public:
 
 private:
     struct Mesh {
+        // マテリアルごとの描画範囲とテクスチャ（FBXのサブメッシュ）。
+        struct SubMesh {
+            std::uint32_t indexOffset = 0;
+            std::uint32_t indexCount = 0;
+            std::string texturePath;           // アセット基準の相対パス
+            Graphics::Texture embeddedTexture; // FBX埋め込みテクスチャ
+            bool hasEmbeddedTexture = false;
+        };
         Graphics::VertexBuffer vertexBuffer;
         Graphics::IndexBuffer indexBuffer;
-        std::string texturePath;           // モデル側のテクスチャ（アセット基準の相対パス）
-        Graphics::Texture embeddedTexture; // FBX埋め込みテクスチャ
-        bool hasEmbeddedTexture = false;
+        std::vector<SubMesh> subMeshes;
     };
 
+    // useSubMeshTextures が true の場合、サブメッシュごとのテクスチャで描く
+    // （texture はテクスチャ未設定サブメッシュの代替として使う）。
     void DrawMesh(Mesh& mesh, const Core::Mat4& world, const Core::Mat4& viewProjection,
                   Graphics::Texture& texture, const Core::Color& tint, float uvRepeat,
-                  D3D11_PRIMITIVE_TOPOLOGY topology);
+                  D3D11_PRIMITIVE_TOPOLOGY topology, bool useSubMeshTextures = false);
     // スプライトとテキスト（半透明）を奥から順に描く。不透明メッシュの後に呼ぶ。
     void DrawSprites(const Scene& scene, const Core::Mat4& view,
                      const Core::Mat4& viewProjection);

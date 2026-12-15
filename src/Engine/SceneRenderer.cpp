@@ -584,7 +584,7 @@ bool SceneRenderer::Initialize(Graphics::GraphicsDevice& graphics) {
 
 void SceneRenderer::DrawMesh(Mesh& mesh, const Core::Mat4& world, const Core::Mat4& viewProjection,
                              Graphics::Texture& texture, const Core::Color& tint, float uvRepeat,
-                             D3D11_PRIMITIVE_TOPOLOGY topology) {
+                             D3D11_PRIMITIVE_TOPOLOGY topology, bool useSubMeshTextures) {
     ID3D11DeviceContext* context = m_graphics->GetContext();
 
     SceneConstants constants;
@@ -600,9 +600,24 @@ void SceneRenderer::DrawMesh(Mesh& mesh, const Core::Mat4& world, const Core::Ma
 
     mesh.vertexBuffer.Bind(context);
     mesh.indexBuffer.Bind(context);
+    context->IASetPrimitiveTopology(topology);
+    if (useSubMeshTextures && !mesh.subMeshes.empty()) {
+        // サブメッシュごとにテクスチャを切り替えて描く。
+        for (Mesh::SubMesh& subMesh : mesh.subMeshes) {
+            Graphics::Texture* subTexture = &texture;
+            if (subMesh.hasEmbeddedTexture) {
+                subTexture = &subMesh.embeddedTexture;
+            } else if (!subMesh.texturePath.empty()) {
+                subTexture = &GetTexture(subMesh.texturePath);
+            }
+            ID3D11ShaderResourceView* view = subTexture->GetView();
+            context->PSSetShaderResources(0, 1, &view);
+            context->DrawIndexed(subMesh.indexCount, subMesh.indexOffset, 0);
+        }
+        return;
+    }
     ID3D11ShaderResourceView* view = texture.GetView();
     context->PSSetShaderResources(0, 1, &view);
-    context->IASetPrimitiveTopology(topology);
     context->DrawIndexed(mesh.indexBuffer.GetCount(), 0, 0);
 }
 
@@ -886,18 +901,18 @@ void SceneRenderer::Render(const Scene& scene, const Core::Mat4& view,
         case MeshType::Custom: mesh = &GetModelMesh(entity.meshRenderer->modelPath); break;
         }
         Graphics::Texture* texture = &m_whiteTexture;
+        bool useSubMeshTextures = false;
         if (entity.meshRenderer->checkerTexture) {
             texture = &m_checkerTexture;
         } else if (!entity.meshRenderer->texturePath.empty()) {
             texture = &GetTexture(entity.meshRenderer->texturePath);
-        } else if (mesh->hasEmbeddedTexture) {
-            texture = &mesh->embeddedTexture;
-        } else if (!mesh->texturePath.empty()) {
-            texture = &GetTexture(mesh->texturePath);
+        } else {
+            // テクスチャ未指定時はモデル側のサブメッシュ毎テクスチャを使う。
+            useSubMeshTextures = true;
         }
         DrawMesh(*mesh, scene.GetWorldMatrix(entity), viewProjection, *texture,
                  entity.meshRenderer->color, entity.meshRenderer->uvRepeat,
-                 D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                 D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST, useSubMeshTextures);
     }
 
     // スプライトは半透明のため、不透明メッシュの後に描く。
@@ -1040,12 +1055,13 @@ SceneRenderer::Mesh& SceneRenderer::GetModelMesh(const std::string& relativePath
     }
     std::vector<ModelVertex> modelVertices;
     std::vector<std::uint32_t> indices;
-    ModelTextureInfo modelTexture;
+    std::vector<ModelSubMesh> modelSubMeshes;
     const std::string extension =
         std::filesystem::path(relativePath).extension().string();
     const bool isFbx = extension == ".fbx" || extension == ".FBX";
     const bool loaded =
-        isFbx ? LoadFbxModel(ResolveAssetPath(relativePath), modelVertices, indices, modelTexture)
+        isFbx ? LoadFbxModel(ResolveAssetPath(relativePath), modelVertices, indices,
+                             modelSubMeshes)
               : LoadObjModel(ResolveAssetPath(relativePath), modelVertices, indices);
     if (!loaded) {
         Core::LogError("Model load failed: " + relativePath);
@@ -1055,7 +1071,7 @@ SceneRenderer::Mesh& SceneRenderer::GetModelMesh(const std::string& relativePath
     std::vector<Vertex> vertices;
     vertices.reserve(modelVertices.size());
     for (const ModelVertex& v : modelVertices) {
-        vertices.push_back({v.position, v.normal, v.uv, kWhite});
+        vertices.push_back({v.position, v.normal, v.uv, v.color});
     }
     Mesh mesh;
     if (!CreateMesh(*m_graphics, vertices, indices, mesh.vertexBuffer, mesh.indexBuffer)) {
@@ -1063,29 +1079,35 @@ SceneRenderer::Mesh& SceneRenderer::GetModelMesh(const std::string& relativePath
         m_failedAssets.insert(relativePath);
         return m_cubeMesh;
     }
-    // モデル側のテクスチャを解決する（埋め込み優先、次にモデルと同じフォルダのファイル）。
-    if (!modelTexture.embedded.empty()) {
-        if (mesh.embeddedTexture.LoadFromMemory(m_graphics->GetDevice(),
-                                                modelTexture.embedded.data(),
-                                                modelTexture.embedded.size())) {
-            mesh.hasEmbeddedTexture = true;
+    // サブメッシュごとにテクスチャを解決する（埋め込み優先、次にモデルと同じフォルダのファイル）。
+    for (const ModelSubMesh& modelSubMesh : modelSubMeshes) {
+        Mesh::SubMesh subMesh;
+        subMesh.indexOffset = modelSubMesh.indexOffset;
+        subMesh.indexCount = modelSubMesh.indexCount;
+        if (!modelSubMesh.texture.embedded.empty()) {
+            if (subMesh.embeddedTexture.LoadFromMemory(m_graphics->GetDevice(),
+                                                       modelSubMesh.texture.embedded.data(),
+                                                       modelSubMesh.texture.embedded.size())) {
+                subMesh.hasEmbeddedTexture = true;
+            }
         }
-    }
-    if (!mesh.hasEmbeddedTexture && !modelTexture.fileName.empty()) {
-        std::string normalized = modelTexture.fileName;
-        std::replace(normalized.begin(), normalized.end(), '\\', '/');
-        const std::filesystem::path modelDir =
-            std::filesystem::path(relativePath).parent_path();
-        const std::string candidate = (modelDir / normalized).generic_string();
-        const std::string candidateByName =
-            (modelDir / std::filesystem::path(normalized).filename()).generic_string();
-        if (std::filesystem::exists(ResolveAssetPath(candidate))) {
-            mesh.texturePath = candidate;
-        } else if (std::filesystem::exists(ResolveAssetPath(candidateByName))) {
-            mesh.texturePath = candidateByName;
-        } else {
-            Core::LogInfo("Model texture not found: " + modelTexture.fileName);
+        if (!subMesh.hasEmbeddedTexture && !modelSubMesh.texture.fileName.empty()) {
+            std::string normalized = modelSubMesh.texture.fileName;
+            std::replace(normalized.begin(), normalized.end(), '\\', '/');
+            const std::filesystem::path modelDir =
+                std::filesystem::path(relativePath).parent_path();
+            const std::string candidate = (modelDir / normalized).generic_string();
+            const std::string candidateByName =
+                (modelDir / std::filesystem::path(normalized).filename()).generic_string();
+            if (std::filesystem::exists(ResolveAssetPath(candidate))) {
+                subMesh.texturePath = candidate;
+            } else if (std::filesystem::exists(ResolveAssetPath(candidateByName))) {
+                subMesh.texturePath = candidateByName;
+            } else {
+                Core::LogInfo("Model texture not found: " + modelSubMesh.texture.fileName);
+            }
         }
+        mesh.subMeshes.push_back(std::move(subMesh));
     }
     return m_modelCache.emplace(relativePath, std::move(mesh)).first->second;
 }
