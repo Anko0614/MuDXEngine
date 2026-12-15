@@ -92,6 +92,14 @@ LRESULT CALLBACK Window::WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
 }
 
 LRESULT Window::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    // エディタ連携用フックが処理済みを返したら、通常処理を省略する。
+    if (m_messageHook) {
+        const LRESULT handled = m_messageHook(hwnd, msg, wParam, lParam);
+        if (handled != 0) {
+            return handled;
+        }
+    }
+
     switch (msg) {
     case WM_SIZE: {
         m_width = static_cast<std::uint32_t>(LOWORD(lParam));

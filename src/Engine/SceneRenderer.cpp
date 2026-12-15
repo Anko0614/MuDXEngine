@@ -1,0 +1,455 @@
+#include "SceneRenderer.h"
+
+#include <cmath>
+#include <cstdint>
+#include <iterator>
+#include <vector>
+
+#include "../Core/Log.h"
+#include "../Core/Math.h"
+
+namespace MuDX::Engine {
+
+namespace {
+
+struct Vertex {
+    Core::Vec3 position;
+    Core::Vec3 normal;
+    Core::Vec2 uv;
+    Core::Color color;
+};
+
+struct SceneConstants {
+    Core::Mat4 mvp;
+    Core::Mat4 world;
+    Core::Color tint;
+    Core::Color lightDirection; // xyz: 光源への方向、w: 強さ
+    Core::Color lightColor;
+    float uvRepeat;
+    float padding[3];
+};
+
+constexpr const char* kShaderSource = R"(
+cbuffer Scene : register(b0)
+{
+    row_major float4x4 mvp;
+    row_major float4x4 world;
+    float4 tint;
+    float4 lightDirection;
+    float4 lightColor;
+    float uvRepeat;
+    float3 padding;
+};
+
+Texture2D meshTexture : register(t0);
+SamplerState meshSampler : register(s0);
+
+struct VSInput
+{
+    float3 position : POSITION;
+    float3 normal : NORMAL;
+    float2 uv : TEXCOORD;
+    float4 color : COLOR;
+};
+
+struct VSOutput
+{
+    float4 position : SV_POSITION;
+    float3 normal : NORMAL;
+    float2 uv : TEXCOORD;
+    float4 color : COLOR;
+};
+
+VSOutput VSMain(VSInput input)
+{
+    VSOutput output;
+    output.position = mul(float4(input.position, 1.0f), mvp);
+    output.normal = mul(input.normal, (float3x3)world);
+    output.uv = input.uv * uvRepeat;
+    output.color = input.color;
+    return output;
+}
+
+float4 PSMain(VSOutput input) : SV_TARGET
+{
+    float3 normal = normalize(input.normal);
+    float diffuse = max(dot(normal, normalize(lightDirection.xyz)), 0.0f);
+    float3 lighting = 0.35f + lightColor.rgb * diffuse * lightDirection.w * 0.65f;
+    float4 texColor = meshTexture.Sample(meshSampler, input.uv);
+    return float4(texColor.rgb * input.color.rgb * tint.rgb * lighting,
+                  texColor.a * input.color.a * tint.a);
+}
+)";
+
+bool CreateMesh(Graphics::GraphicsDevice& graphics, const std::vector<Vertex>& vertices,
+                const std::vector<std::uint32_t>& indices,
+                Graphics::VertexBuffer& outVertexBuffer, Graphics::IndexBuffer& outIndexBuffer) {
+    ID3D11Device* device = graphics.GetDevice();
+    if (!outVertexBuffer.Create(device, vertices.data(), sizeof(Vertex),
+                                static_cast<std::uint32_t>(vertices.size()))) {
+        return false;
+    }
+    return outIndexBuffer.Create(device, indices.data(),
+                                 static_cast<std::uint32_t>(indices.size()));
+}
+
+const Core::Color kWhite{1.0f, 1.0f, 1.0f, 1.0f};
+
+// 単位立方体（面ごとに法線とUVを持つ）。
+bool CreateCubeMesh(Graphics::GraphicsDevice& graphics,
+                    Graphics::VertexBuffer& vb, Graphics::IndexBuffer& ib) {
+    struct Face {
+        Core::Vec3 normal;
+        Core::Vec3 corners[4];
+    };
+    const float h = 0.5f;
+    const Face faces[] = {
+        {{0.0f, 0.0f, -1.0f}, {{-h, h, -h}, {h, h, -h}, {h, -h, -h}, {-h, -h, -h}}},
+        {{0.0f, 0.0f, 1.0f}, {{h, h, h}, {-h, h, h}, {-h, -h, h}, {h, -h, h}}},
+        {{1.0f, 0.0f, 0.0f}, {{h, h, -h}, {h, h, h}, {h, -h, h}, {h, -h, -h}}},
+        {{-1.0f, 0.0f, 0.0f}, {{-h, h, h}, {-h, h, -h}, {-h, -h, -h}, {-h, -h, h}}},
+        {{0.0f, 1.0f, 0.0f}, {{-h, h, h}, {h, h, h}, {h, h, -h}, {-h, h, -h}}},
+        {{0.0f, -1.0f, 0.0f}, {{-h, -h, -h}, {h, -h, -h}, {h, -h, h}, {-h, -h, h}}},
+    };
+    const Core::Vec2 uvs[4] = {{0.0f, 0.0f}, {1.0f, 0.0f}, {1.0f, 1.0f}, {0.0f, 1.0f}};
+
+    std::vector<Vertex> vertices;
+    std::vector<std::uint32_t> indices;
+    for (const Face& face : faces) {
+        const std::uint32_t base = static_cast<std::uint32_t>(vertices.size());
+        for (int i = 0; i < 4; ++i) {
+            vertices.push_back({face.corners[i], face.normal, uvs[i], kWhite});
+        }
+        indices.insert(indices.end(), {base, base + 1, base + 2, base, base + 2, base + 3});
+    }
+    return CreateMesh(graphics, vertices, indices, vb, ib);
+}
+
+// XZ平面の1x1四角形（上向き）。
+bool CreatePlaneMesh(Graphics::GraphicsDevice& graphics,
+                     Graphics::VertexBuffer& vb, Graphics::IndexBuffer& ib) {
+    const float h = 0.5f;
+    const std::vector<Vertex> vertices = {
+        {{-h, 0.0f, h}, {0.0f, 1.0f, 0.0f}, {0.0f, 1.0f}, kWhite},
+        {{h, 0.0f, h}, {0.0f, 1.0f, 0.0f}, {1.0f, 1.0f}, kWhite},
+        {{h, 0.0f, -h}, {0.0f, 1.0f, 0.0f}, {1.0f, 0.0f}, kWhite},
+        {{-h, 0.0f, -h}, {0.0f, 1.0f, 0.0f}, {0.0f, 0.0f}, kWhite},
+    };
+    const std::vector<std::uint32_t> indices = {0, 1, 2, 0, 2, 3};
+    return CreateMesh(graphics, vertices, indices, vb, ib);
+}
+
+// 円柱（半径0.5、高さ1、Y軸方向）。
+bool CreateCylinderMesh(Graphics::GraphicsDevice& graphics,
+                        Graphics::VertexBuffer& vb, Graphics::IndexBuffer& ib) {
+    constexpr int kSegments = 20;
+    constexpr float kRadius = 0.5f;
+    constexpr float kHalfHeight = 0.5f;
+
+    std::vector<Vertex> vertices;
+    std::vector<std::uint32_t> indices;
+    const auto point = [](float angle, float y) {
+        return Core::Vec3{kRadius * std::cos(angle), y, kRadius * std::sin(angle)};
+    };
+
+    for (int i = 0; i < kSegments; ++i) {
+        const float a0 = static_cast<float>(i) / kSegments * 6.2831853f;
+        const float a1 = static_cast<float>(i + 1) / kSegments * 6.2831853f;
+        const Core::Vec3 n0{std::cos(a0), 0.0f, std::sin(a0)};
+        const Core::Vec3 n1{std::cos(a1), 0.0f, std::sin(a1)};
+
+        const std::uint32_t sideBase = static_cast<std::uint32_t>(vertices.size());
+        vertices.push_back({point(a0, kHalfHeight), n0, {0.0f, 0.0f}, kWhite});
+        vertices.push_back({point(a1, kHalfHeight), n1, {1.0f, 0.0f}, kWhite});
+        vertices.push_back({point(a1, -kHalfHeight), n1, {1.0f, 1.0f}, kWhite});
+        vertices.push_back({point(a0, -kHalfHeight), n0, {0.0f, 1.0f}, kWhite});
+        indices.insert(indices.end(),
+                       {sideBase, sideBase + 1, sideBase + 2, sideBase, sideBase + 2, sideBase + 3});
+
+        const std::uint32_t topBase = static_cast<std::uint32_t>(vertices.size());
+        vertices.push_back({{0.0f, kHalfHeight, 0.0f}, {0.0f, 1.0f, 0.0f}, {0.5f, 0.5f}, kWhite});
+        vertices.push_back({point(a1, kHalfHeight), {0.0f, 1.0f, 0.0f}, {0.5f, 0.0f}, kWhite});
+        vertices.push_back({point(a0, kHalfHeight), {0.0f, 1.0f, 0.0f}, {0.0f, 0.5f}, kWhite});
+        indices.insert(indices.end(), {topBase, topBase + 1, topBase + 2});
+
+        const std::uint32_t bottomBase = static_cast<std::uint32_t>(vertices.size());
+        vertices.push_back({{0.0f, -kHalfHeight, 0.0f}, {0.0f, -1.0f, 0.0f}, {0.5f, 0.5f}, kWhite});
+        vertices.push_back({point(a0, -kHalfHeight), {0.0f, -1.0f, 0.0f}, {0.0f, 0.5f}, kWhite});
+        vertices.push_back({point(a1, -kHalfHeight), {0.0f, -1.0f, 0.0f}, {0.5f, 0.0f}, kWhite});
+        indices.insert(indices.end(), {bottomBase, bottomBase + 1, bottomBase + 2});
+    }
+    return CreateMesh(graphics, vertices, indices, vb, ib);
+}
+
+// 球（半径0.5）。巻き方向は投影計算で前面になることを確認済み。
+bool CreateSphereMesh(Graphics::GraphicsDevice& graphics,
+                      Graphics::VertexBuffer& vb, Graphics::IndexBuffer& ib) {
+    constexpr int kLatSegments = 12;
+    constexpr int kLonSegments = 16;
+    constexpr float kRadius = 0.5f;
+    constexpr float kPi = 3.14159265f;
+
+    const auto point = [](float lat, float lon) {
+        return Core::Vec3{kRadius * std::cos(lat) * std::cos(lon),
+                          kRadius * std::sin(lat),
+                          kRadius * std::cos(lat) * std::sin(lon)};
+    };
+
+    std::vector<Vertex> vertices;
+    std::vector<std::uint32_t> indices;
+    for (int latIndex = 0; latIndex < kLatSegments; ++latIndex) {
+        const float lat0 = -kPi * 0.5f + kPi * latIndex / kLatSegments;
+        const float lat1 = -kPi * 0.5f + kPi * (latIndex + 1) / kLatSegments;
+        for (int lonIndex = 0; lonIndex < kLonSegments; ++lonIndex) {
+            const float lon0 = 2.0f * kPi * lonIndex / kLonSegments;
+            const float lon1 = 2.0f * kPi * (lonIndex + 1) / kLonSegments;
+            const Core::Vec3 a = point(lat0, lon0);
+            const Core::Vec3 b = point(lat0, lon1);
+            const Core::Vec3 c = point(lat1, lon1);
+            const Core::Vec3 d = point(lat1, lon0);
+            const std::uint32_t base = static_cast<std::uint32_t>(vertices.size());
+            vertices.push_back({a, a.Normalized(), {0.0f, 1.0f}, kWhite});
+            vertices.push_back({b, b.Normalized(), {1.0f, 1.0f}, kWhite});
+            vertices.push_back({c, c.Normalized(), {1.0f, 0.0f}, kWhite});
+            vertices.push_back({d, d.Normalized(), {0.0f, 0.0f}, kWhite});
+            indices.insert(indices.end(), {base, base + 1, base + 2, base, base + 2, base + 3});
+        }
+    }
+    return CreateMesh(graphics, vertices, indices, vb, ib);
+}
+
+// 選択枠用のワイヤーフレーム立方体（線リスト用）。
+bool CreateWireCubeMesh(Graphics::GraphicsDevice& graphics,
+                        Graphics::VertexBuffer& vb, Graphics::IndexBuffer& ib) {
+    const float h = 0.5f;
+    const Core::Vec3 corners[8] = {
+        {-h, -h, -h}, {h, -h, -h}, {h, h, -h}, {-h, h, -h},
+        {-h, -h, h},  {h, -h, h},  {h, h, h},  {-h, h, h},
+    };
+    std::vector<Vertex> vertices;
+    for (const Core::Vec3& corner : corners) {
+        vertices.push_back({corner, {0.0f, 1.0f, 0.0f}, {0.0f, 0.0f}, kWhite});
+    }
+    const std::vector<std::uint32_t> indices = {
+        0, 1, 1, 2, 2, 3, 3, 0, // 前面
+        4, 5, 5, 6, 6, 7, 7, 4, // 背面
+        0, 4, 1, 5, 2, 6, 3, 7, // 接続辺
+    };
+    return CreateMesh(graphics, vertices, indices, vb, ib);
+}
+
+// 地面グリッド（±10、1間隔の線）。
+bool CreateGridMesh(Graphics::GraphicsDevice& graphics,
+                    Graphics::VertexBuffer& vb, Graphics::IndexBuffer& ib) {
+    std::vector<Vertex> vertices;
+    std::vector<std::uint32_t> indices;
+    const auto addLine = [&vertices, &indices](Core::Vec3 a, Core::Vec3 b) {
+        const std::uint32_t base = static_cast<std::uint32_t>(vertices.size());
+        vertices.push_back({a, {0.0f, 1.0f, 0.0f}, {0.0f, 0.0f}, kWhite});
+        vertices.push_back({b, {0.0f, 1.0f, 0.0f}, {0.0f, 0.0f}, kWhite});
+        indices.push_back(base);
+        indices.push_back(base + 1);
+    };
+    for (int i = -10; i <= 10; ++i) {
+        const float f = static_cast<float>(i);
+        addLine({f, 0.0f, -10.0f}, {f, 0.0f, 10.0f});
+        addLine({-10.0f, 0.0f, f}, {10.0f, 0.0f, f});
+    }
+    return CreateMesh(graphics, vertices, indices, vb, ib);
+}
+
+bool CreateCheckerTexture(Graphics::GraphicsDevice& graphics, Graphics::Texture& outTexture) {
+    constexpr std::uint32_t kSize = 128;
+    constexpr std::uint32_t kCell = 64;
+    std::vector<std::uint8_t> pixels(kSize * kSize * 4);
+    for (std::uint32_t y = 0; y < kSize; ++y) {
+        for (std::uint32_t x = 0; x < kSize; ++x) {
+            const bool isLight = ((x / kCell) + (y / kCell)) % 2 == 0;
+            const std::uint8_t value = isLight ? 120 : 85;
+            std::uint8_t* pixel = &pixels[(y * kSize + x) * 4];
+            pixel[0] = value;
+            pixel[1] = value + 15;
+            pixel[2] = value + 35;
+            pixel[3] = 255;
+        }
+    }
+    return outTexture.CreateFromPixels(graphics.GetDevice(), pixels.data(), kSize, kSize);
+}
+
+bool CreateWhiteTexture(Graphics::GraphicsDevice& graphics, Graphics::Texture& outTexture) {
+    const std::uint8_t pixel[] = {255, 255, 255, 255};
+    return outTexture.CreateFromPixels(graphics.GetDevice(), pixel, 1, 1);
+}
+
+} // namespace
+
+bool SceneRenderer::Initialize(Graphics::GraphicsDevice& graphics) {
+    m_graphics = &graphics;
+    ID3D11Device* device = graphics.GetDevice();
+
+    const D3D11_INPUT_ELEMENT_DESC layout[] = {
+        {"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0},
+        {"NORMAL", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 12, D3D11_INPUT_PER_VERTEX_DATA, 0},
+        {"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 24, D3D11_INPUT_PER_VERTEX_DATA, 0},
+        {"COLOR", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 32, D3D11_INPUT_PER_VERTEX_DATA, 0},
+    };
+
+    if (!m_vertexShader.Create(device, kShaderSource, "VSMain", layout,
+                               static_cast<UINT>(std::size(layout)))) {
+        return false;
+    }
+    if (!m_pixelShader.Create(device, kShaderSource, "PSMain")) {
+        return false;
+    }
+    if (!m_constantBuffer.Create(device, sizeof(SceneConstants))) {
+        return false;
+    }
+    if (!CreateCubeMesh(graphics, m_cubeMesh.vertexBuffer, m_cubeMesh.indexBuffer)) {
+        return false;
+    }
+    if (!CreatePlaneMesh(graphics, m_planeMesh.vertexBuffer, m_planeMesh.indexBuffer)) {
+        return false;
+    }
+    if (!CreateCylinderMesh(graphics, m_cylinderMesh.vertexBuffer, m_cylinderMesh.indexBuffer)) {
+        return false;
+    }
+    if (!CreateSphereMesh(graphics, m_sphereMesh.vertexBuffer, m_sphereMesh.indexBuffer)) {
+        return false;
+    }
+    if (!CreateWireCubeMesh(graphics, m_wireCubeMesh.vertexBuffer, m_wireCubeMesh.indexBuffer)) {
+        return false;
+    }
+    if (!CreateGridMesh(graphics, m_gridMesh.vertexBuffer, m_gridMesh.indexBuffer)) {
+        return false;
+    }
+    if (!CreateCheckerTexture(graphics, m_checkerTexture)) {
+        return false;
+    }
+    if (!CreateWhiteTexture(graphics, m_whiteTexture)) {
+        return false;
+    }
+
+    D3D11_SAMPLER_DESC samplerDesc{};
+    samplerDesc.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+    samplerDesc.AddressU = D3D11_TEXTURE_ADDRESS_WRAP;
+    samplerDesc.AddressV = D3D11_TEXTURE_ADDRESS_WRAP;
+    samplerDesc.AddressW = D3D11_TEXTURE_ADDRESS_WRAP;
+    samplerDesc.ComparisonFunc = D3D11_COMPARISON_NEVER;
+    samplerDesc.MaxLOD = D3D11_FLOAT32_MAX;
+
+    const HRESULT hr = device->CreateSamplerState(&samplerDesc, &m_samplerState);
+    if (FAILED(hr)) {
+        Core::LogError("CreateSamplerState (scene) failed");
+        return false;
+    }
+
+    Core::LogInfo("SceneRenderer initialized");
+    return true;
+}
+
+void SceneRenderer::DrawMesh(Mesh& mesh, const Core::Mat4& world, const Core::Mat4& viewProjection,
+                             Graphics::Texture& texture, const Core::Color& tint, float uvRepeat,
+                             D3D11_PRIMITIVE_TOPOLOGY topology) {
+    ID3D11DeviceContext* context = m_graphics->GetContext();
+
+    SceneConstants constants;
+    constants.world = world;
+    constants.mvp = Core::Mat4Multiply(world, viewProjection);
+    constants.tint = tint;
+    constants.uvRepeat = uvRepeat;
+    constants.padding[0] = constants.padding[1] = constants.padding[2] = 0.0f;
+    // ライト定数は Render() がシーンから設定した現在値を使う。
+    constants.lightDirection = m_lightDirection;
+    constants.lightColor = m_lightColor;
+    m_constantBuffer.Update(context, &constants, sizeof(constants));
+
+    mesh.vertexBuffer.Bind(context);
+    mesh.indexBuffer.Bind(context);
+    ID3D11ShaderResourceView* view = texture.GetView();
+    context->PSSetShaderResources(0, 1, &view);
+    context->IASetPrimitiveTopology(topology);
+    context->DrawIndexed(mesh.indexBuffer.GetCount(), 0, 0);
+}
+
+void SceneRenderer::Render(const Scene& scene, const Camera& editorCamera,
+                           std::uint32_t selectedId, bool drawGrid) {
+    ID3D11DeviceContext* context = m_graphics->GetContext();
+
+    const float aspect = static_cast<float>(m_graphics->GetWidth()) /
+                         static_cast<float>(m_graphics->GetHeight());
+
+    // カメラ: メインカメラがあればそのワールド変換から、なければエディタカメラを使う。
+    Core::Mat4 view;
+    float fovY = 1.0471975f;
+    if (const Entity* mainCamera = scene.FindMainCamera()) {
+        const Core::Mat4 world = scene.GetWorldMatrix(*mainCamera);
+        const Core::Vec3 position{world.m[3][0], world.m[3][1], world.m[3][2]};
+        const Core::Vec3 forward =
+            Core::Mat4TransformDirection(world, {0.0f, 0.0f, 1.0f}).Normalized();
+        const Core::Vec3 up =
+            Core::Mat4TransformDirection(world, {0.0f, 1.0f, 0.0f}).Normalized();
+        view = Core::Mat4LookAtLH(position, position + forward, up);
+        fovY = mainCamera->camera->fovY;
+    } else {
+        view = editorCamera.GetViewMatrix();
+    }
+    const Core::Mat4 projection = Core::Mat4PerspectiveFovLH(fovY, aspect, 0.1f, 200.0f);
+    const Core::Mat4 viewProjection = Core::Mat4Multiply(view, projection);
+
+    // ライト: ライトエンティティの前方を光の進行方向とし、逆向きを「光源への方向」にする。
+    if (const Entity* light = scene.FindLight()) {
+        const Core::Mat4 world = scene.GetWorldMatrix(*light);
+        const Core::Vec3 forward =
+            Core::Mat4TransformDirection(world, {0.0f, 0.0f, 1.0f}).Normalized();
+        m_lightDirection = {-forward.x, -forward.y, -forward.z, light->light->intensity};
+        m_lightColor = light->light->color;
+    } else {
+        m_lightDirection = {0.4f, 0.8f, -0.3f, 1.0f};
+        m_lightColor = kWhite;
+    }
+
+    context->OMSetDepthStencilState(nullptr, 0);
+    context->RSSetState(nullptr);
+    context->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
+
+    m_vertexShader.Bind(context);
+    m_pixelShader.Bind(context);
+    m_constantBuffer.BindVertexShader(context, 0);
+    m_constantBuffer.BindPixelShader(context, 0);
+    context->PSSetSamplers(0, 1, m_samplerState.GetAddressOf());
+
+    if (drawGrid) {
+        DrawMesh(m_gridMesh, Core::Mat4Identity(), viewProjection, m_whiteTexture,
+                 {0.35f, 0.40f, 0.50f, 1.0f}, 1.0f, D3D11_PRIMITIVE_TOPOLOGY_LINELIST);
+    }
+
+    for (const Entity& entity : scene.GetEntities()) {
+        if (!entity.meshRenderer) {
+            continue;
+        }
+        Mesh* mesh = &m_cubeMesh;
+        switch (entity.meshRenderer->mesh) {
+        case MeshType::Cube: mesh = &m_cubeMesh; break;
+        case MeshType::Plane: mesh = &m_planeMesh; break;
+        case MeshType::Cylinder: mesh = &m_cylinderMesh; break;
+        case MeshType::Sphere: mesh = &m_sphereMesh; break;
+        }
+        Graphics::Texture& texture =
+            entity.meshRenderer->checkerTexture ? m_checkerTexture : m_whiteTexture;
+        DrawMesh(*mesh, scene.GetWorldMatrix(entity), viewProjection, texture,
+                 entity.meshRenderer->color, entity.meshRenderer->uvRepeat,
+                 D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    }
+
+    // 選択中エンティティの枠。
+    if (selectedId != 0) {
+        if (const Entity* selected = scene.FindEntity(selectedId)) {
+            const Core::Mat4 world = Core::Mat4Multiply(
+                Core::Mat4Scaling(1.08f, 1.08f, 1.08f), scene.GetWorldMatrix(*selected));
+            DrawMesh(m_wireCubeMesh, world, viewProjection, m_whiteTexture,
+                     {1.0f, 0.85f, 0.25f, 1.0f}, 1.0f, D3D11_PRIMITIVE_TOPOLOGY_LINELIST);
+        }
+    }
+}
+
+} // namespace MuDX::Engine

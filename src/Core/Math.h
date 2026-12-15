@@ -168,6 +168,43 @@ inline Mat4 Mat4LookAtLH(Vec3 eye, Vec3 target, Vec3 up) {
     return result;
 }
 
+// Z軸まわりの回転行列。角度はラジアン。
+inline Mat4 Mat4RotationZ(float radians) {
+    const float c = std::cos(radians);
+    const float s = std::sin(radians);
+    Mat4 result{};
+    result.m[0][0] = c;
+    result.m[0][1] = s;
+    result.m[1][0] = -s;
+    result.m[1][1] = c;
+    return result;
+}
+
+// 位置・回転（Euler角、ラジアン）・拡大からワールド行列を作る。
+// 適用順は 拡大 → X回転 → Y回転 → Z回転 → 平行移動。
+inline Mat4 Mat4ComposeTRS(Vec3 position, Vec3 rotationEuler, Vec3 scale) {
+    Mat4 result = Mat4Scaling(scale.x, scale.y, scale.z);
+    result = Mat4Multiply(result, Mat4RotationX(rotationEuler.x));
+    result = Mat4Multiply(result, Mat4RotationY(rotationEuler.y));
+    result = Mat4Multiply(result, Mat4RotationZ(rotationEuler.z));
+    result = Mat4Multiply(result, Mat4Translation(position.x, position.y, position.z));
+    return result;
+}
+
+// 点を行列で変換する（平行移動を含む）。
+inline Vec3 Mat4TransformPoint(const Mat4& m, Vec3 v) {
+    return {v.x * m.m[0][0] + v.y * m.m[1][0] + v.z * m.m[2][0] + m.m[3][0],
+            v.x * m.m[0][1] + v.y * m.m[1][1] + v.z * m.m[2][1] + m.m[3][1],
+            v.x * m.m[0][2] + v.y * m.m[1][2] + v.z * m.m[2][2] + m.m[3][2]};
+}
+
+// 方向ベクトルを行列で変換する（平行移動を含まない）。
+inline Vec3 Mat4TransformDirection(const Mat4& m, Vec3 v) {
+    return {v.x * m.m[0][0] + v.y * m.m[1][0] + v.z * m.m[2][0],
+            v.x * m.m[0][1] + v.y * m.m[1][1] + v.z * m.m[2][1],
+            v.x * m.m[0][2] + v.y * m.m[1][2] + v.z * m.m[2][2]};
+}
+
 // 任意範囲の平行投影行列（左手座標系）。
 // 画面ピクセル座標（左上原点、y下向き）には left=0, right=幅, top=0, bottom=高さ を渡す。
 inline Mat4 Mat4OrthographicOffCenterLH(float left, float right, float top, float bottom,

@@ -11,8 +11,8 @@ namespace MuDX::App {
 
 namespace {
 
-constexpr const char* kOptionLabels[] = {"1 BREAKOUT", "2 COIN COLLECT"};
-constexpr int kOptionCount = 2;
+constexpr const char* kOptionLabels[] = {"1 BREAKOUT", "2 COIN COLLECT", "3 EDITOR"};
+constexpr int kOptionCount = 3;
 constexpr float kOptionScale = 4.0f;
 constexpr float kOptionHeight = 48.0f;
 
@@ -72,6 +72,9 @@ bool Game::Initialize(Engine::Engine& engine) {
     if (!m_coinGame.Initialize(engine.GetGraphics(), engine.GetInput(), engine.GetAudio())) {
         return false;
     }
+    if (!m_editor.Initialize(engine)) {
+        return false;
+    }
 
     // BGMを開始する（メニューとゲームで共通）。
     engine.GetAudio().StartBgm(kBgmMelody, std::size(kBgmMelody),
@@ -98,8 +101,17 @@ void Game::StartGame(Screen screen) {
         m_breakout.Reset();
     } else if (screen == Screen::CoinGame) {
         m_coinGame.Reset();
+    } else if (screen == Screen::Editor) {
+        m_editor.SetActive(true);
     }
     m_screen = screen;
+}
+
+void Game::BackToMenu() {
+    if (m_screen == Screen::Editor) {
+        m_editor.SetActive(false);
+    }
+    m_screen = Screen::Menu;
 }
 
 void Game::UpdateMenu() {
@@ -125,8 +137,13 @@ void Game::UpdateMenu() {
         StartGame(Screen::CoinGame);
         return;
     }
+    if (input.IsKeyPressed(Platform::Key::Num3)) {
+        StartGame(Screen::Editor);
+        return;
+    }
     if (input.IsKeyPressed(Platform::Key::Enter) || input.IsKeyPressed(Platform::Key::Space)) {
-        StartGame(m_selected == 0 ? Screen::Breakout : Screen::CoinGame);
+        StartGame(m_selected == 0 ? Screen::Breakout
+                                  : (m_selected == 1 ? Screen::CoinGame : Screen::Editor));
         return;
     }
 
@@ -142,7 +159,8 @@ void Game::UpdateMenu() {
             }
             m_selected = i;
             if (input.IsMouseButtonPressed(0)) {
-                StartGame(i == 0 ? Screen::Breakout : Screen::CoinGame);
+                StartGame(i == 0 ? Screen::Breakout
+                                 : (i == 1 ? Screen::CoinGame : Screen::Editor));
                 return;
             }
         }
@@ -151,11 +169,13 @@ void Game::UpdateMenu() {
 
 void Game::Update(float deltaTime) {
     // どの画面でも有効な切り替え: F1でFPS表示、Mでミュート。
+    // エディタで文字入力中は、入力文字と競合しないよう切り替えを止める。
     Platform::Input& input = m_engine->GetInput();
-    if (input.IsKeyPressed(Platform::Key::F1)) {
+    const bool editorTyping = m_screen == Screen::Editor && m_editor.WantsKeyboardCapture();
+    if (!editorTyping && input.IsKeyPressed(Platform::Key::F1)) {
         m_showFps = !m_showFps;
     }
-    if (input.IsKeyPressed(Platform::Key::M)) {
+    if (!editorTyping && input.IsKeyPressed(Platform::Key::M)) {
         Platform::AudioPlayer& audio = m_engine->GetAudio();
         audio.SetMuted(!audio.IsMuted());
     }
@@ -165,8 +185,20 @@ void Game::Update(float deltaTime) {
         return;
     }
 
+    if (m_screen == Screen::Editor) {
+        // エディタで文字入力中はEscで戻らない（入力のキャンセルに使う）。
+        if (m_editor.ConsumeBackToMenuRequest() ||
+            (m_engine->GetInput().IsKeyPressed(Platform::Key::Escape) &&
+             !m_editor.WantsKeyboardCapture())) {
+            BackToMenu();
+            return;
+        }
+        m_editor.Update(deltaTime);
+        return;
+    }
+
     if (m_engine->GetInput().IsKeyPressed(Platform::Key::Escape)) {
-        m_screen = Screen::Menu;
+        BackToMenu();
         return;
     }
 
@@ -236,6 +268,11 @@ void Game::Render() {
     if (m_screen == Screen::Menu) {
         RenderMenu();
         RenderFpsOverlay();
+        return;
+    }
+
+    if (m_screen == Screen::Editor) {
+        m_editor.Render();
         return;
     }
 
