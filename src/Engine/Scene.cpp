@@ -690,7 +690,7 @@ void Scene::StepPhysicsSubstep(
 
 std::string Scene::Serialize() const {
     Json root;
-    root["version"] = 4;
+    root["version"] = 5;
     root["name"] = name;
     root["entities"] = Json::array();
 
@@ -720,6 +720,16 @@ std::string Scene::Serialize() const {
                 {"flipX", entity.spriteRenderer->flipX},
                 {"flipY", entity.spriteRenderer->flipY},
                 {"sortingOrder", entity.spriteRenderer->sortingOrder},
+            };
+        }
+        if (entity.textRenderer) {
+            item["text"] = {
+                {"text", entity.textRenderer->text},
+                {"font", entity.textRenderer->fontPath},
+                {"size", entity.textRenderer->size},
+                {"color", ColorToJson(entity.textRenderer->color)},
+                {"alignment", static_cast<int>(entity.textRenderer->alignment)},
+                {"sortingOrder", entity.textRenderer->sortingOrder},
             };
         }
         if (entity.light) {
@@ -808,6 +818,19 @@ bool Scene::Deserialize(const std::string& jsonText) {
                     sprite.flipY = item["sprite"].value("flipY", false);
                     sprite.sortingOrder = item["sprite"].value("sortingOrder", 0);
                     entity.spriteRenderer = sprite;
+                }
+                if (item.contains("text")) {
+                    TextRendererComponent text;
+                    text.text = item["text"].value("text", std::string{"Text"});
+                    text.fontPath = item["text"].value("font", std::string{});
+                    text.size = std::clamp(item["text"].value("size", 0.5f), 0.01f, 100.0f);
+                    text.color = ColorFromJson(item["text"].value("color", Json()), {1.0f, 1.0f, 1.0f, 1.0f});
+                    const int alignment = item["text"].value("alignment", 0);
+                    text.alignment = alignment == 1 ? TextAlignment::Center
+                                     : alignment == 2 ? TextAlignment::Right
+                                                      : TextAlignment::Left;
+                    text.sortingOrder = item["text"].value("sortingOrder", 0);
+                    entity.textRenderer = text;
                 }
                 if (item.contains("light")) {
                     LightComponent light;
@@ -968,6 +991,15 @@ void Scene::CreateDefaultScene() {
     coinCollider.radius = 0.6f;
     coinCollider.isTrigger = true;
     coin.collider = coinCollider;
+
+    // テキスト描画のサンプル。
+    Entity& titleText = CreateEntity("Title Text");
+    titleText.transform.position = {-2.5f, 2.2f, 0.0f};
+    TextRendererComponent title;
+    title.text = "MuDX Engine";
+    title.size = 0.6f;
+    title.color = {1.0f, 1.0f, 1.0f, 1.0f};
+    titleText.textRenderer = title;
 
     // 物理のサンプル: Playすると落下して跳ねるボール。
     Entity& ball = CreateEntity("Ball");

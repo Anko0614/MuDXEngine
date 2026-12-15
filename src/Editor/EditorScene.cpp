@@ -116,6 +116,7 @@ enum class DialogKind {
     Asset,
     Folder,
     Project,
+    Font,
 };
 
 std::wstring ShowFileDialog(HWND owner, bool saveDialog, DialogKind kind,
@@ -164,6 +165,12 @@ std::wstring ShowFileDialog(HWND owner, bool saveDialog, DialogKind kind,
     } else if (kind == DialogKind::Project) {
         const COMDLG_FILTERSPEC filters[] = {
             {L"MuDX Project (project.json)", L"project.json"},
+            {L"All Files (*.*)", L"*.*"},
+        };
+        dialog->SetFileTypes(static_cast<UINT>(std::size(filters)), filters);
+    } else if (kind == DialogKind::Font) {
+        const COMDLG_FILTERSPEC filters[] = {
+            {L"Fonts (*.ttf;*.ttc;*.otf)", L"*.ttf;*.ttc;*.otf"},
             {L"All Files (*.*)", L"*.*"},
         };
         dialog->SetFileTypes(static_cast<UINT>(std::size(filters)), filters);
@@ -251,6 +258,11 @@ bool IsModelPath(const std::string& path) {
 
 bool IsScriptPath(const std::string& path) {
     return HasExtension(path, ".cs");
+}
+
+bool IsFontPath(const std::string& path) {
+    return HasExtension(path, ".ttf") || HasExtension(path, ".ttc") ||
+           HasExtension(path, ".otf");
 }
 
 bool IsScenePath(const std::string& path) {
@@ -884,6 +896,9 @@ void EditorScene::BuildGame() {
             if (entity.spriteRenderer && !entity.spriteRenderer->texturePath.empty()) {
                 assetPaths.insert(entity.spriteRenderer->texturePath);
             }
+            if (entity.textRenderer && !entity.textRenderer->fontPath.empty()) {
+                assetPaths.insert(entity.textRenderer->fontPath);
+            }
             if (entity.script && !entity.script->scriptPath.empty()) {
                 scriptPaths.push_back(entity.script->scriptPath);
             }
@@ -1155,6 +1170,17 @@ void EditorScene::ApplyAssetDrop(const std::string& relativePath, bool createEnt
         return;
     }
     Engine::Entity* entity = m_scene.FindEntity(m_selectedId);
+    if (IsFontPath(relativePath)) {
+        if (entity && entity->textRenderer) {
+            entity->textRenderer->fontPath = relativePath;
+            return;
+        }
+        Engine::Entity& created = m_scene.CreateEntity("Text");
+        created.textRenderer = Engine::TextRendererComponent{};
+        created.textRenderer->fontPath = relativePath;
+        m_selectedId = created.id;
+        return;
+    }
     if (IsTexturePath(relativePath)) {
         if (entity && entity->spriteRenderer) {
             entity->spriteRenderer->texturePath = relativePath;
@@ -1449,6 +1475,12 @@ void EditorScene::DrawMenuBar() {
                 entity.spriteRenderer = Engine::SpriteRendererComponent{};
                 m_selectedId = entity.id;
             }
+            if (ImGui::MenuItem("Create Text")) {
+                Engine::Entity& entity = m_scene.CreateEntity("Text");
+                entity.transform.position = {0.0f, 0.5f, 0.0f};
+                entity.textRenderer = Engine::TextRendererComponent{};
+                m_selectedId = entity.id;
+            }
             if (ImGui::MenuItem("Create Camera")) {
                 Engine::Entity& entity = m_scene.CreateEntity("Camera");
                 entity.camera = Engine::CameraComponent{};
@@ -1627,7 +1659,8 @@ void EditorScene::DrawProjectPanel() {
         }
         const std::string relative =
             WideToUtf8(fs::relative(entry.path(), sceneDir).generic_wstring());
-        if (!IsTexturePath(relative) && !IsModelPath(relative) && !IsScriptPath(relative)) {
+        if (!IsTexturePath(relative) && !IsModelPath(relative) && !IsScriptPath(relative) &&
+            !IsFontPath(relative)) {
             continue;
         }
         ImGui::PushID(relative.c_str());
@@ -1829,6 +1862,65 @@ void EditorScene::DrawInspectorPanel() {
         }
     } else if (ImGui::Button("Add Sprite Renderer")) {
         entity->spriteRenderer = Engine::SpriteRendererComponent{};
+    }
+    ImGui::PopID();
+
+    // TextRenderer。
+    ImGui::PushID("TextRenderer");
+    if (entity->textRenderer) {
+        if (ImGui::CollapsingHeader("Text Renderer", ImGuiTreeNodeFlags_DefaultOpen)) {
+            char textBuffer[512];
+            CopyUtf8Truncated(textBuffer, sizeof(textBuffer), entity->textRenderer->text);
+            if (ImGui::InputTextMultiline("Text", textBuffer, sizeof(textBuffer),
+                                          ImVec2(-1.0f, 60.0f))) {
+                entity->textRenderer->text = textBuffer;
+            }
+            const std::string fontLabel = entity->textRenderer->fontPath.empty()
+                                              ? "(Default font / Click to select)"
+                                              : entity->textRenderer->fontPath;
+            if (ImGui::Button(fontLabel.c_str())) {
+                const std::wstring path = ShowFileDialog(
+                    m_engine->GetWindow().GetHandle(), false, DialogKind::Font, L"");
+                if (!path.empty()) {
+                    const std::string relative = ImportAssetFile(path);
+                    if (!relative.empty()) {
+                        entity->textRenderer->fontPath = relative;
+                    }
+                }
+            }
+            if (ImGui::BeginDragDropTarget()) {
+                if (const ImGuiPayload* payload = ImGui::AcceptDragDropPayload("MUDX_ASSET")) {
+                    const std::string dropped(static_cast<const char*>(payload->Data),
+                                              static_cast<std::size_t>(payload->DataSize - 1));
+                    if (IsFontPath(dropped)) {
+                        entity->textRenderer->fontPath = dropped;
+                    }
+                }
+                ImGui::EndDragDropTarget();
+            }
+            ImGui::SameLine();
+            ImGui::TextUnformatted("Font");
+            if (!entity->textRenderer->fontPath.empty()) {
+                ImGui::SameLine();
+                if (ImGui::Button("Clear Font")) {
+                    entity->textRenderer->fontPath.clear();
+                }
+            }
+            ImGui::DragFloat("Size", &entity->textRenderer->size, 0.02f, 0.01f, 100.0f);
+            ImGui::ColorEdit4("Color", &entity->textRenderer->color.r);
+            const char* alignments[] = {"Left", "Center", "Right"};
+            int alignmentIndex = static_cast<int>(entity->textRenderer->alignment);
+            if (ImGui::Combo("Alignment", &alignmentIndex, alignments, 3)) {
+                entity->textRenderer->alignment =
+                    static_cast<Engine::TextAlignment>(alignmentIndex);
+            }
+            ImGui::DragInt("Sorting Order", &entity->textRenderer->sortingOrder, 1.0f, -100, 100);
+            if (ImGui::Button("Remove Text Renderer")) {
+                entity->textRenderer.reset();
+            }
+        }
+    } else if (ImGui::Button("Add Text Renderer")) {
+        entity->textRenderer = Engine::TextRendererComponent{};
     }
     ImGui::PopID();
 

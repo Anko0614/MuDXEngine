@@ -64,6 +64,8 @@ struct NativeApiTable {
     int (MUDX_CDECL* IsKeyPressed)(int);
     int (MUDX_CDECL* IsMouseDown)(int);
     void (MUDX_CDECL* LoadScene)(const char*);
+    void (MUDX_CDECL* SetText)(std::uint32_t, const char*);
+    const char* (MUDX_CDECL* GetText)(std::uint32_t);
 };
 
 // ネイティブAPIが参照する実行中コンテキスト（単一スレッドのゲームループ前提）。
@@ -243,6 +245,28 @@ int MUDX_CDECL NativeIsKeyPressed(int code) {
     return QueryKey(code, true) ? 1 : 0;
 }
 
+void MUDX_CDECL NativeSetText(std::uint32_t id, const char* text) {
+    Entity* entity = ResolveEntity(id);
+    if (!entity) {
+        return;
+    }
+    if (!entity->textRenderer) {
+        entity->textRenderer = TextRendererComponent{};
+    }
+    entity->textRenderer->text = text ? text : "";
+}
+
+const char* MUDX_CDECL NativeGetText(std::uint32_t id) {
+    Entity* entity = ResolveEntity(id);
+    if (!entity || !entity->textRenderer) {
+        return "";
+    }
+    // 呼び出し側が即座にコピーする前提で、スレッドローカルなバッファを返す。
+    thread_local std::string buffer;
+    buffer = entity->textRenderer->text;
+    return buffer.c_str();
+}
+
 void MUDX_CDECL NativeLoadScene(const char* path) {
     if (g_context.pendingSceneLoad && g_context.hasPendingSceneLoad) {
         *g_context.pendingSceneLoad = path ? path : "";
@@ -283,6 +307,8 @@ NativeApiTable MakeNativeApiTable() {
     table.IsKeyPressed = &NativeIsKeyPressed;
     table.IsMouseDown = &NativeIsMouseDown;
     table.LoadScene = &NativeLoadScene;
+    table.SetText = &NativeSetText;
+    table.GetText = &NativeGetText;
     return table;
 }
 

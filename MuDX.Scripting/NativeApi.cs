@@ -41,6 +41,8 @@ internal unsafe struct NativeApiTable
     public delegate* unmanaged[Cdecl]<int, int> IsMouseDown;
     // シーン遷移要求（空文字列は現在のシーンの再読み込み）。
     public delegate* unmanaged[Cdecl]<byte*, void> LoadScene;
+    public delegate* unmanaged[Cdecl]<uint, byte*, void> SetText;
+    public delegate* unmanaged[Cdecl]<uint, byte*> GetText;
 }
 
 /// <summary>ネイティブAPIへのアクセス口。Host.Initialize でテーブルを受け取る。</summary>
@@ -139,6 +141,23 @@ internal static unsafe class Native
         {
             _api->LoadScene(p);
         }
+    }
+
+    public static void SetText(uint id, string text)
+    {
+        if (_api == null) return;
+        byte[] buffer = Encoding.UTF8.GetBytes(text + "\0");
+        fixed (byte* p = buffer)
+        {
+            _api->SetText(id, p);
+        }
+    }
+
+    public static string GetText(uint id)
+    {
+        if (_api == null) return string.Empty;
+        byte* p = _api->GetText(id);
+        return p == null ? string.Empty : Marshal.PtrToStringUTF8((IntPtr)p) ?? string.Empty;
     }
 
     public static string FromUtf8(byte* text)

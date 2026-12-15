@@ -13,6 +13,7 @@
 #include "../Graphics/Shader.h"
 #include "../Graphics/Texture.h"
 #include "Camera.h"
+#include "Font.h"
 #include "Scene.h"
 
 namespace MuDX::Engine {
@@ -41,9 +42,17 @@ private:
     void DrawMesh(Mesh& mesh, const Core::Mat4& world, const Core::Mat4& viewProjection,
                   Graphics::Texture& texture, const Core::Color& tint, float uvRepeat,
                   D3D11_PRIMITIVE_TOPOLOGY topology);
-    // スプライト（半透明）を奥から順に描く。不透明メッシュの後に呼ぶ。
+    // スプライトとテキスト（半透明）を奥から順に描く。不透明メッシュの後に呼ぶ。
     void DrawSprites(const Scene& scene, const Core::Mat4& view,
                      const Core::Mat4& viewProjection);
+
+    struct FontEntry {
+        Font font;
+        Graphics::Texture atlasTexture;
+        bool loadFailed = false;
+    };
+    // フォントを取得する（空パスはOS標準フォント。キャッシュ付き）。
+    FontEntry& GetFont(const std::string& relativePath);
 
     // 相対パスのテクスチャを取得する（キャッシュ付き）。失敗時は白テクスチャ。
     Graphics::Texture& GetTexture(const std::string& relativePath);
@@ -82,6 +91,7 @@ private:
     Core::Color m_lightColor{1.0f, 1.0f, 1.0f, 1.0f};
 
     std::wstring m_assetBaseDirectory;
+    std::map<std::string, FontEntry> m_fontCache;
     std::map<std::string, Graphics::Texture> m_textureCache;
     std::map<std::string, Mesh> m_modelCache;
     std::set<std::string> m_failedAssets; // 読み込み失敗済み（再試行とログ連発を防ぐ）

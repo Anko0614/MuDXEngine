@@ -550,27 +550,35 @@ void SceneRenderer::DrawMesh(Mesh& mesh, const Core::Mat4& world, const Core::Ma
 
 void SceneRenderer::DrawSprites(const Scene& scene, const Core::Mat4& view,
                                 const Core::Mat4& viewProjection) {
-    struct SpriteDraw {
+    struct Draw {
         const Entity* entity;
         Core::Mat4 world;
         float viewZ;
         int sortingOrder;
+        bool isText;
     };
-    std::vector<SpriteDraw> draws;
+    std::vector<Draw> draws;
     for (const Entity& entity : scene.GetEntities()) {
-        if (!entity.spriteRenderer) {
+        if (!entity.spriteRenderer && !entity.textRenderer) {
             continue;
         }
         const Core::Mat4 world = scene.GetWorldMatrix(entity);
         const Core::Vec3 worldPosition{world.m[3][0], world.m[3][1], world.m[3][2]};
         const Core::Vec3 viewPosition = Core::Mat4TransformPoint(view, worldPosition);
-        draws.push_back({&entity, world, viewPosition.z, entity.spriteRenderer->sortingOrder});
+        if (entity.spriteRenderer) {
+            draws.push_back({&entity, world, viewPosition.z,
+                             entity.spriteRenderer->sortingOrder, false});
+        }
+        if (entity.textRenderer) {
+            draws.push_back({&entity, world, viewPosition.z,
+                             entity.textRenderer->sortingOrder, true});
+        }
     }
     if (draws.empty()) {
         return;
     }
     // sortingOrder の小さい順、同順位は奥（viewZが大きい）から描く。
-    std::sort(draws.begin(), draws.end(), [](const SpriteDraw& a, const SpriteDraw& b) {
+    std::sort(draws.begin(), draws.end(), [](const Draw& a, const Draw& b) {
         if (a.sortingOrder != b.sortingOrder) {
             return a.sortingOrder < b.sortingOrder;
         }
@@ -590,25 +598,69 @@ void SceneRenderer::DrawSprites(const Scene& scene, const Core::Mat4& view,
     m_spriteQuadMesh.indexBuffer.Bind(context);
     context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 
-    for (const SpriteDraw& draw : draws) {
-        const SpriteRendererComponent& sprite = *draw.entity->spriteRenderer;
-        const Core::Mat4 model = Core::Mat4Multiply(
-            Core::Mat4Scaling(sprite.size.x, sprite.size.y, 1.0f), draw.world);
+    const auto drawQuad = [this, context](const Core::Mat4& model,
+                                          const Core::Mat4& viewProjection,
+                                          const Core::Color& tint, float uvScaleX, float uvScaleY,
+                                          float uvOffsetX, float uvOffsetY,
+                                          ID3D11ShaderResourceView* view) {
         SpriteConstants constants;
         constants.mvp = Core::Mat4Multiply(model, viewProjection);
-        constants.tint = sprite.color;
-        constants.uvScaleX = sprite.flipX ? -1.0f : 1.0f;
-        constants.uvScaleY = sprite.flipY ? -1.0f : 1.0f;
-        constants.uvOffsetX = sprite.flipX ? 1.0f : 0.0f;
-        constants.uvOffsetY = sprite.flipY ? 1.0f : 0.0f;
+        constants.tint = tint;
+        constants.uvScaleX = uvScaleX;
+        constants.uvScaleY = uvScaleY;
+        constants.uvOffsetX = uvOffsetX;
+        constants.uvOffsetY = uvOffsetY;
         m_spriteConstantBuffer.Update(context, &constants, sizeof(constants));
-
-        Graphics::Texture& texture = sprite.texturePath.empty()
-                                         ? m_whiteTexture
-                                         : GetTexture(sprite.texturePath);
-        ID3D11ShaderResourceView* view = texture.GetView();
         context->PSSetShaderResources(0, 1, &view);
         context->DrawIndexed(m_spriteQuadMesh.indexBuffer.GetCount(), 0, 0);
+    };
+
+    for (const Draw& draw : draws) {
+        if (!draw.isText) {
+            const SpriteRendererComponent& sprite = *draw.entity->spriteRenderer;
+            const Core::Mat4 model = Core::Mat4Multiply(
+                Core::Mat4Scaling(sprite.size.x, sprite.size.y, 1.0f), draw.world);
+            Graphics::Texture& texture = sprite.texturePath.empty()
+                                             ? m_whiteTexture
+                                             : GetTexture(sprite.texturePath);
+            drawQuad(model, viewProjection, sprite.color, sprite.flipX ? -1.0f : 1.0f,
+                     sprite.flipY ? -1.0f : 1.0f, sprite.flipX ? 1.0f : 0.0f,
+                     sprite.flipY ? 1.0f : 0.0f, texture.GetView());
+            continue;
+        }
+
+        // テキスト: グリフごとにアトラスの部分矩形を描く。
+        const TextRendererComponent& text = *draw.entity->textRenderer;
+        FontEntry& fontEntry = GetFont(text.fontPath);
+        if (fontEntry.loadFailed) {
+            continue;
+        }
+        const auto alignment = text.alignment == TextAlignment::Center
+                                   ? Font::Alignment::Center
+                                   : text.alignment == TextAlignment::Right
+                                         ? Font::Alignment::Right
+                                         : Font::Alignment::Left;
+        const std::vector<Font::Quad> quads =
+            fontEntry.font.LayoutText(text.text, text.size, alignment);
+        if (quads.empty()) {
+            continue;
+        }
+        if (fontEntry.font.ConsumeAtlasDirty()) {
+            fontEntry.atlasTexture.CreateFromPixels(
+                m_graphics->GetDevice(), fontEntry.font.GetAtlasPixels().data(),
+                Font::kAtlasSize, Font::kAtlasSize);
+        }
+        for (const Font::Quad& quad : quads) {
+            const float width = quad.x1 - quad.x0;
+            const float height = quad.y1 - quad.y0;
+            const Core::Mat4 model = Core::Mat4Multiply(
+                Core::Mat4Multiply(Core::Mat4Scaling(width, height, 1.0f),
+                                   Core::Mat4Translation((quad.x0 + quad.x1) * 0.5f,
+                                                         (quad.y0 + quad.y1) * 0.5f, 0.0f)),
+                draw.world);
+            drawQuad(model, viewProjection, text.color, quad.u1 - quad.u0, quad.v1 - quad.v0,
+                     quad.u0, quad.v0, fontEntry.atlasTexture.GetView());
+        }
     }
 
     // 後続の描画（選択枠など）のために既定状態へ戻す。
@@ -765,6 +817,27 @@ std::wstring SceneRenderer::ResolveAssetPath(const std::string& relativePath) co
         return relative.wstring();
     }
     return (std::filesystem::path(m_assetBaseDirectory) / relative).wstring();
+}
+
+SceneRenderer::FontEntry& SceneRenderer::GetFont(const std::string& relativePath) {
+    const auto it = m_fontCache.find(relativePath);
+    if (it != m_fontCache.end()) {
+        return it->second;
+    }
+    FontEntry& entry = m_fontCache[relativePath];
+    bool loaded = false;
+    if (relativePath.empty()) {
+        loaded = entry.font.LoadDefault();
+    } else {
+        loaded = entry.font.LoadFromFile(
+            std::filesystem::path(ResolveAssetPath(relativePath)));
+        if (!loaded) {
+            Core::LogError("Font load failed: " + relativePath + " (using default font)");
+            loaded = entry.font.LoadDefault();
+        }
+    }
+    entry.loadFailed = !loaded;
+    return entry;
 }
 
 Graphics::Texture& SceneRenderer::GetTexture(const std::string& relativePath) {
