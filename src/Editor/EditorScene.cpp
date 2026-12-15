@@ -1489,71 +1489,6 @@ void EditorScene::DrawMenuBar() {
             ImGui::EndDisabled();
             ImGui::EndMenu();
         }
-        if (ImGui::BeginMenu("GameObject")) {
-            ImGui::BeginDisabled(m_playing);
-            if (ImGui::MenuItem("Create Empty")) {
-                m_selectedId = m_scene.CreateEntity("Entity").id;
-            }
-            if (ImGui::MenuItem("Create Cube")) {
-                Engine::Entity& entity = m_scene.CreateEntity("Cube");
-                entity.meshRenderer = Engine::MeshRendererComponent{};
-                m_selectedId = entity.id;
-            }
-            if (ImGui::MenuItem("Create Sphere")) {
-                Engine::Entity& entity = m_scene.CreateEntity("Sphere");
-                entity.meshRenderer = Engine::MeshRendererComponent{
-                    Engine::MeshType::Sphere, {1.0f, 1.0f, 1.0f, 1.0f}, false, 1.0f};
-                m_selectedId = entity.id;
-            }
-            if (ImGui::MenuItem("Create Cylinder")) {
-                Engine::Entity& entity = m_scene.CreateEntity("Cylinder");
-                entity.meshRenderer = Engine::MeshRendererComponent{
-                    Engine::MeshType::Cylinder, {1.0f, 1.0f, 1.0f, 1.0f}, false, 1.0f};
-                m_selectedId = entity.id;
-            }
-            if (ImGui::MenuItem("Create Plane")) {
-                Engine::Entity& entity = m_scene.CreateEntity("Plane");
-                entity.meshRenderer = Engine::MeshRendererComponent{
-                    Engine::MeshType::Plane, {1.0f, 1.0f, 1.0f, 1.0f}, false, 1.0f};
-                m_selectedId = entity.id;
-            }
-            if (ImGui::MenuItem("Create Sprite")) {
-                Engine::Entity& entity = m_scene.CreateEntity("Sprite");
-                entity.transform.position = {0.0f, 0.5f, 0.0f};
-                entity.spriteRenderer = Engine::SpriteRendererComponent{};
-                m_selectedId = entity.id;
-            }
-            if (ImGui::MenuItem("Create Particle System")) {
-                Engine::Entity& entity = m_scene.CreateEntity("Particle System");
-                entity.transform.position = {0.0f, 0.5f, 0.0f};
-                entity.particleEmitter = Engine::ParticleEmitterComponent{};
-                m_selectedId = entity.id;
-            }
-            if (ImGui::MenuItem("Create Audio Source")) {
-                Engine::Entity& entity = m_scene.CreateEntity("Audio Source");
-                entity.audioSource = Engine::AudioSourceComponent{};
-                m_selectedId = entity.id;
-            }
-            if (ImGui::MenuItem("Create Text")) {
-                Engine::Entity& entity = m_scene.CreateEntity("Text");
-                entity.transform.position = {0.0f, 0.5f, 0.0f};
-                entity.textRenderer = Engine::TextRendererComponent{};
-                m_selectedId = entity.id;
-            }
-            if (ImGui::MenuItem("Create Camera")) {
-                Engine::Entity& entity = m_scene.CreateEntity("Camera");
-                entity.camera = Engine::CameraComponent{};
-                m_selectedId = entity.id;
-            }
-            if (ImGui::MenuItem("Create Light")) {
-                Engine::Entity& entity = m_scene.CreateEntity("Light");
-                entity.light = Engine::LightComponent{};
-                m_selectedId = entity.id;
-            }
-            ImGui::EndDisabled();
-            ImGui::EndMenu();
-        }
-
         ImGui::Separator();
         if (m_playing) {
             if (ImGui::Button("Stop")) {
@@ -1608,6 +1543,22 @@ void EditorScene::DrawHierarchyNode(Engine::Entity& entity) {
     if (ImGui::IsItemClicked()) {
         m_selectedId = entity.id;
     }
+    if (ImGui::BeginPopupContextItem("EntityContext")) {
+        m_selectedId = entity.id;
+        ImGui::BeginDisabled(m_playing);
+        if (ImGui::BeginMenu("Create Child")) {
+            DrawCreateEntityMenuItems(entity.id);
+            ImGui::EndMenu();
+        }
+        if (ImGui::MenuItem("Duplicate")) {
+            m_pendingDuplicateId = entity.id;
+        }
+        if (ImGui::MenuItem("Delete")) {
+            m_pendingDeleteId = entity.id;
+        }
+        ImGui::EndDisabled();
+        ImGui::EndPopup();
+    }
     if (open) {
         for (Engine::Entity& child : m_scene.GetEntities()) {
             if (child.parentId == entity.id) {
@@ -1650,6 +1601,15 @@ void EditorScene::DrawHierarchyPanel() {
     ImVec2 dropArea = ImGui::GetContentRegionAvail();
     dropArea.y = dropArea.y < 24.0f ? 24.0f : dropArea.y;
     ImGui::Dummy(dropArea);
+    // 空き領域の右クリックで作成メニューを出す。
+    if (ImGui::BeginPopupContextWindow("HierarchyContext",
+                                       ImGuiPopupFlags_MouseButtonRight |
+                                           ImGuiPopupFlags_NoOpenOverItems)) {
+        ImGui::BeginDisabled(m_playing);
+        DrawCreateEntityMenuItems(0);
+        ImGui::EndDisabled();
+        ImGui::EndPopup();
+    }
     if (ImGui::BeginDragDropTarget()) {
         if (const ImGuiPayload* payload = ImGui::AcceptDragDropPayload("MUDX_ASSET")) {
             const std::string dropped(static_cast<const char*>(payload->Data),
@@ -1658,7 +1618,101 @@ void EditorScene::DrawHierarchyPanel() {
         }
         ImGui::EndDragDropTarget();
     }
+    ExecutePendingHierarchyAction();
     ImGui::End();
+}
+
+void EditorScene::DrawCreateEntityMenuItems(std::uint32_t parentId) {
+    const auto request = [&](int kind) {
+        m_pendingCreateKind = kind;
+        m_pendingCreateParent = parentId;
+    };
+    if (ImGui::MenuItem("Create Empty")) request(0);
+    if (ImGui::MenuItem("Create Cube")) request(1);
+    if (ImGui::MenuItem("Create Sphere")) request(2);
+    if (ImGui::MenuItem("Create Cylinder")) request(3);
+    if (ImGui::MenuItem("Create Plane")) request(4);
+    if (ImGui::MenuItem("Create Sprite")) request(5);
+    if (ImGui::MenuItem("Create Particle System")) request(6);
+    if (ImGui::MenuItem("Create Audio Source")) request(7);
+    if (ImGui::MenuItem("Create Text")) request(8);
+    if (ImGui::MenuItem("Create Camera")) request(9);
+    if (ImGui::MenuItem("Create Light")) request(10);
+}
+
+void EditorScene::ExecutePendingHierarchyAction() {
+    if (m_pendingDeleteId != 0) {
+        m_scene.DestroyEntity(m_pendingDeleteId);
+        if (m_selectedId == m_pendingDeleteId) {
+            m_selectedId = 0;
+        }
+        m_pendingDeleteId = 0;
+    }
+    if (m_pendingDuplicateId != 0) {
+        m_selectedId = m_scene.DuplicateEntity(m_pendingDuplicateId);
+        m_pendingDuplicateId = 0;
+    }
+    if (m_pendingCreateKind < 0) {
+        return;
+    }
+    const int kind = m_pendingCreateKind;
+    const std::uint32_t parentId = m_pendingCreateParent;
+    m_pendingCreateKind = -1;
+    m_pendingCreateParent = 0;
+
+    Engine::Entity* entity = nullptr;
+    switch (kind) {
+    case 0: entity = &m_scene.CreateEntity("Entity"); break;
+    case 1:
+        entity = &m_scene.CreateEntity("Cube");
+        entity->meshRenderer = Engine::MeshRendererComponent{};
+        break;
+    case 2:
+        entity = &m_scene.CreateEntity("Sphere");
+        entity->meshRenderer = Engine::MeshRendererComponent{
+            Engine::MeshType::Sphere, {1.0f, 1.0f, 1.0f, 1.0f}, false, 1.0f};
+        break;
+    case 3:
+        entity = &m_scene.CreateEntity("Cylinder");
+        entity->meshRenderer = Engine::MeshRendererComponent{
+            Engine::MeshType::Cylinder, {1.0f, 1.0f, 1.0f, 1.0f}, false, 1.0f};
+        break;
+    case 4:
+        entity = &m_scene.CreateEntity("Plane");
+        entity->meshRenderer = Engine::MeshRendererComponent{
+            Engine::MeshType::Plane, {1.0f, 1.0f, 1.0f, 1.0f}, false, 1.0f};
+        break;
+    case 5:
+        entity = &m_scene.CreateEntity("Sprite");
+        entity->transform.position = {0.0f, 0.5f, 0.0f};
+        entity->spriteRenderer = Engine::SpriteRendererComponent{};
+        break;
+    case 6:
+        entity = &m_scene.CreateEntity("Particle System");
+        entity->transform.position = {0.0f, 0.5f, 0.0f};
+        entity->particleEmitter = Engine::ParticleEmitterComponent{};
+        break;
+    case 7:
+        entity = &m_scene.CreateEntity("Audio Source");
+        entity->audioSource = Engine::AudioSourceComponent{};
+        break;
+    case 8:
+        entity = &m_scene.CreateEntity("Text");
+        entity->transform.position = {0.0f, 0.5f, 0.0f};
+        entity->textRenderer = Engine::TextRendererComponent{};
+        break;
+    case 9:
+        entity = &m_scene.CreateEntity("Camera");
+        entity->camera = Engine::CameraComponent{};
+        break;
+    case 10:
+        entity = &m_scene.CreateEntity("Light");
+        entity->light = Engine::LightComponent{};
+        break;
+    default: return;
+    }
+    entity->parentId = parentId;
+    m_selectedId = entity->id;
 }
 
 void EditorScene::DrawProjectPanel() {
