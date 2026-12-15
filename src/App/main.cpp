@@ -1,8 +1,8 @@
 #include "../Core/Log.h"
 #include "../Engine/Engine.h"
+#include "TriangleScene.h"
 
-// M0: ウィンドウを開き、毎フレーム画面をクリアする。
-// 更新と描画の中身は M1（三角形）と M2（スプライト）で追加する。
+// M1: 回転する三角形を描画する。
 int main() {
     MuDX::Engine::EngineConfig config;
     config.title = L"MuDXEngine";
@@ -16,11 +16,13 @@ int main() {
         return 1;
     }
 
+    MuDX::App::TriangleScene scene;
+    if (!scene.Initialize(engine.GetGraphics())) {
+        MuDX::Core::LogError("Scene initialization failed");
+        return 1;
+    }
+
     return engine.Run(
-        [](float /*deltaTime*/) {
-            // 固定タイムステップ（60Hz）の更新処理。ゲームロジックは M2 以降で書く。
-        },
-        []() {
-            // 描画処理は M1 以降で書く。M0 では画面クリアのみ。
-        });
+        [&scene](float deltaTime) { scene.Update(deltaTime); },
+        [&scene]() { scene.Render(); });
 }
