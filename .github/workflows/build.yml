@@ -1,0 +1,58 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Windows ${{ matrix.configuration }}
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        configuration: [Debug, Release]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 8
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+
+      - name: Setup MSBuild
+        uses: microsoft/setup-msbuild@v2
+
+      # プロジェクトの既定ツールセット（v145）でビルドする。
+      - name: Build (default toolset)
+        id: build-default
+        continue-on-error: true
+        run: >
+          msbuild MuDXEngine.slnx /restore /m
+          /p:Configuration=${{ matrix.configuration }}
+          /p:Platform=x64
+
+      # ランナーに v145 が無い場合は v143 で再試行する。
+      - name: Build (fallback toolset v143)
+        if: steps.build-default.outcome == 'failure'
+        run: >
+          msbuild MuDXEngine.slnx /restore /m
+          /p:Configuration=${{ matrix.configuration }}
+          /p:Platform=x64
+          /p:PlatformToolset=v143
+
+      - name: Upload build artifacts
+        if: matrix.configuration == 'Release'
+        uses: actions/upload-artifact@v4
+        with:
+          name: MuDXEngine-Release
+          path: x64/Release/
+          if-no-files-found: warn
