@@ -20,11 +20,19 @@ public:
     ID3D11ShaderResourceView* GetView() const { return m_view.Get(); }
     std::uint32_t GetWidth() const { return m_width; }
     std::uint32_t GetHeight() const { return m_height; }
+    // アルファ情報（読み込み時に集計）。半透明・切り抜き判定に使う。
+    bool HasAlpha() const { return m_hasAlpha; }          // 透明・半透明ピクセルがある
+    float MidAlphaRatio() const { return m_midAlphaRatio; } // 中間アルファ（0/255以外）の割合
+
+private:
+    void AnalyzeAlpha(const std::uint8_t* rgbaPixels, std::uint32_t width, std::uint32_t height);
 
 private:
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> m_view;
     std::uint32_t m_width = 0;
     std::uint32_t m_height = 0;
+    bool m_hasAlpha = false;
+    float m_midAlphaRatio = 0.0f;
 };
 
 } // namespace MuDX::Graphics

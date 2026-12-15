@@ -53,9 +53,14 @@ private:
 
     // useSubMeshTextures が true の場合、サブメッシュごとのテクスチャで描く
     // （texture はテクスチャ未設定サブメッシュの代替として使う）。
+    // transparentPass が true の場合は半透明サブメッシュだけを描く（false はそれ以外）。
     void DrawMesh(Mesh& mesh, const Core::Mat4& world, const Core::Mat4& viewProjection,
                   Graphics::Texture& texture, const Core::Color& tint, float uvRepeat,
-                  D3D11_PRIMITIVE_TOPOLOGY topology, bool useSubMeshTextures = false);
+                  D3D11_PRIMITIVE_TOPOLOGY topology, bool useSubMeshTextures = false,
+                  bool transparentPass = false);
+    // サブメッシュのアルファ描画方式をテクスチャのアルファ統計から決める。
+    // 0: 不透明、1: 切り抜き、2: 半透明ブレンド。
+    int SubMeshAlphaMode(Mesh::SubMesh& subMesh, Graphics::Texture& fallbackTexture);
     // スプライトとテキスト（半透明）を奥から順に描く。不透明メッシュの後に呼ぶ。
     void DrawSprites(const Scene& scene, const Core::Mat4& view,
                      const Core::Mat4& viewProjection);
