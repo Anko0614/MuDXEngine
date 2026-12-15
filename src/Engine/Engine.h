@@ -19,6 +19,9 @@ struct EngineConfig {
     float fixedDeltaTime = 1.0f / 60.0f;
     // Escキーで自動終了するか。メニューへ戻るなどEscを自前で使いたい場合は false にする。
     bool exitOnEscape = true;
+    // 垂直同期。フリップモデル＋最大フレーム遅延1と組み合わせることで、
+    // 同期を保ちながら入力から表示までの遅れを小さくする。
+    bool vsync = true;
 };
 
 // ウィンドウとグラフィックスデバイスを所有し、ゲームループを回す。
@@ -27,9 +30,15 @@ class Engine {
 public:
     using UpdateCallback = std::function<void(float deltaTime)>;
     using RenderCallback = std::function<void()>;
+    // 描画フレームごとにちょうど1回呼ばれる処理。入力の確定直後に実行されるため、
+    // カメラ操作やUIなど「今フレームの入力」に反応する処理はこちらに書く。
+    // 固定タイムステップの Update は、フレームにより0回または複数回呼ばれるため、
+    // クリックやマウス移動量のようなフレーム単位の入力を扱う場所には向かない。
+    using FrameUpdateCallback = std::function<void(float frameDeltaTime)>;
 
     bool Initialize(const EngineConfig& config);
-    int Run(const UpdateCallback& update, const RenderCallback& render);
+    int Run(const UpdateCallback& update, const RenderCallback& render,
+            const FrameUpdateCallback& frameUpdate = nullptr);
 
     // 次のフレームでゲームループを終了するよう要求する。
     void RequestExit() { m_exitRequested = true; }
@@ -41,6 +50,8 @@ public:
     // 直近の描画速度（0.5秒ごとに更新）。FPS表示などに使う。
     float GetFps() const { return m_fps; }
     float GetFrameTimeMs() const { return m_frameTimeMs; }
+    // 今フレームの実経過時間（秒）。フレーム単位の処理で使う。
+    float GetFrameDeltaTime() const { return m_frameDeltaTime; }
 
 private:
     EngineConfig m_config;
@@ -50,6 +61,7 @@ private:
     Graphics::GraphicsDevice m_graphics;
     float m_fps = 0.0f;
     float m_frameTimeMs = 0.0f;
+    float m_frameDeltaTime = 0.0f;
 };
 
 } // namespace MuDX::Engine

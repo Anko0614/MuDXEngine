@@ -12,8 +12,10 @@ namespace MuDX::Editor {
 
 // MuDXエディタ本体。Dear ImGui で Hierarchy / Inspector / Console パネルを表示し、
 // シーンを編集・保存・再生・ビルドできる。
-// 操作: 右マウスドラッグで視点回転（WASD/QEで移動）、ホイールで前後移動、
-// 左クリックでエンティティ選択。
+// 操作: 右マウスドラッグで視点回転（WASD/QEで移動、Shiftで高速）、
+// 中マウスドラッグで平行移動、ホイールで前後移動、左クリックでエンティティ選択。
+// 入力処理は FrameUpdate（描画フレームごとに1回）で行い、Update は
+// Play中のシーンシミュレーション（固定タイムステップ）専用にする。
 class EditorScene {
 public:
     EditorScene() = default;
@@ -23,6 +25,9 @@ public:
     EditorScene& operator=(const EditorScene&) = delete;
 
     bool Initialize(Engine::Engine& engine);
+    // フレーム単位の処理。ImGuiフレーム開始と入力処理（カメラ・選択・キー）を行う。
+    void FrameUpdate(float deltaTime);
+    // 固定タイムステップの処理。Play中のシーン更新だけを行う。
     void Update(float deltaTime);
     void Render();
 

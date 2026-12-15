@@ -40,7 +40,8 @@ int main() {
 
     const int result = engine.Run(
         [&editor](float deltaTime) { editor.Update(deltaTime); },
-        [&editor]() { editor.Render(); });
+        [&editor]() { editor.Render(); },
+        [&editor](float deltaTime) { editor.FrameUpdate(deltaTime); });
 
     CoUninitialize();
     return result;

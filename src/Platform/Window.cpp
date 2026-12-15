@@ -1,6 +1,7 @@
 #include "Window.h"
 
 #include "../Core/Log.h"
+#include "Input.h"
 
 namespace MuDX::Platform {
 
@@ -92,6 +93,12 @@ LRESULT CALLBACK Window::WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
 }
 
 LRESULT Window::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    // 入力状態はフックの処理結果にかかわらず必ず更新する。
+    // WM_INPUT は後段の DefWindowProcW でも処理され、システム側の後始末が行われる。
+    if (m_input) {
+        m_input->HandleMessage(hwnd, msg, wParam, lParam);
+    }
+
     // エディタ連携用フックが処理済みを返したら、通常処理を省略する。
     if (m_messageHook) {
         const LRESULT handled = m_messageHook(hwnd, msg, wParam, lParam);
