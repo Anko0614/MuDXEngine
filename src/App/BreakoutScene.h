@@ -16,6 +16,7 @@ namespace MuDX::App {
 class BreakoutScene {
 public:
     bool Initialize(Graphics::GraphicsDevice& graphics, Platform::Input& input);
+    void Reset();
     void Update(float deltaTime);
     void Render();
 
