@@ -67,6 +67,13 @@ public sealed class Entity : IEquatable<Entity>
     /// <summary>メッシュ/スプライトの色を設定する（各成分0〜1、aは透明度）。</summary>
     public void SetColor(float r, float g, float b, float a) => Native.SetColor(Id, r, g, b, a);
 
+    /// <summary>テキスト表示の文字列（TextRenderer）。コンポーネントが無ければ追加される。</summary>
+    public string Text
+    {
+        get => Native.GetText(Id);
+        set => Native.SetText(Id, value);
+    }
+
     /// <summary>Rigidbodyの速度に加算する。</summary>
     public void AddVelocity(Vector3 delta) => Velocity += delta;
 

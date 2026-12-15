@@ -64,8 +64,74 @@
         "sortingOrder": 0,
         "texture": ""
       }
+    },
+    {
+      "id": 3,
+      "name": "Clear Text",
+      "parent": 0,
+      "position": [
+        0.0,
+        0.800000011920929,
+        0.0
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "scale": [
+        1.0,
+        1.0,
+        1.0
+      ],
+      "text": {
+        "alignment": 1,
+        "color": [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "font": "",
+        "size": 0.800000011920929,
+        "sortingOrder": 0,
+        "text": "Clear!"
+      }
+    },
+    {
+      "id": 4,
+      "name": "Back Text",
+      "parent": 0,
+      "position": [
+        0.0,
+        -0.30000001192092896,
+        0.0
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "scale": [
+        1.0,
+        1.0,
+        1.0
+      ],
+      "text": {
+        "alignment": 1,
+        "color": [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "font": "",
+        "size": 0.4000000059604645,
+        "sortingOrder": 0,
+        "text": "Press Space"
+      }
     }
   ],
   "name": "Clear",
-  "version": 4
+  "version": 5
 }

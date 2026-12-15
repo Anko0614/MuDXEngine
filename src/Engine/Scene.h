@@ -62,6 +62,23 @@ struct SpriteRendererComponent {
     int sortingOrder = 0; // 小さいほど先（奥）に描く
 };
 
+enum class TextAlignment {
+    Left = 0,
+    Center = 1,
+    Right = 2,
+};
+
+// テキスト描画。エンティティのXY平面に文字列を描く（スプライトと同じ扱い）。
+// 1行目の上端がエンティティ原点で、下方向へ行が積まれる。
+struct TextRendererComponent {
+    std::string text = "Text";  // 表示文字列（UTF-8、改行可）
+    std::string fontPath;       // フォントファイルの相対パス（空ならOS標準フォント）
+    float size = 0.5f;          // 文字の大きさ（ワールド単位）
+    Core::Color color{1.0f, 1.0f, 1.0f, 1.0f};
+    TextAlignment alignment = TextAlignment::Left;
+    int sortingOrder = 0; // 小さいほど先（奥）に描く
+};
+
 // ゲーム実行中（Play / Player）にエンティティを回し続けるコンポーネント。
 struct RotatorComponent {
     Core::Vec3 degreesPerSecond{0.0f, 90.0f, 0.0f};
@@ -108,6 +125,7 @@ struct Entity {
     TransformComponent transform;
     std::optional<MeshRendererComponent> meshRenderer;
     std::optional<SpriteRendererComponent> spriteRenderer;
+    std::optional<TextRendererComponent> textRenderer;
     std::optional<LightComponent> light;
     std::optional<CameraComponent> camera;
     std::optional<RotatorComponent> rotator;
