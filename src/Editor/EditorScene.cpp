@@ -1146,7 +1146,7 @@ void EditorScene::ApplyAssetDrop(const std::string& relativePath, bool createEnt
             const fs::path sceneFile =
                 fs::path(GetProjectDirectory()) /
                 fs::path(std::u8string(relativePath.begin(), relativePath.end()));
-            OpenSceneFile(sceneFile.wstring());
+            RequestAction(PendingAction::OpenSceneFile, sceneFile.wstring());
         }
         return;
     }
@@ -1340,17 +1340,24 @@ void EditorScene::DrawMenuBar() {
             // Play中の編集・保存はStopで破棄されるため、ファイル操作を無効化する。
             ImGui::BeginDisabled(m_playing);
             if (ImGui::MenuItem("New Project...")) {
-                NewProject();
+                RequestAction(PendingAction::NewProject);
             }
             if (ImGui::MenuItem("Open Project...")) {
-                OpenProject();
+                RequestAction(PendingAction::OpenProject);
+            }
+            if (!m_projectPath.empty() && ImGui::MenuItem("Project Settings...")) {
+                m_settingsName = m_projectSettings.name;
+                m_settingsWidth = m_projectSettings.windowWidth;
+                m_settingsHeight = m_projectSettings.windowHeight;
+                m_settingsStartScene = m_projectSettings.startScene;
+                m_projectSettingsRequested = true;
             }
             ImGui::Separator();
             if (ImGui::MenuItem("New Scene")) {
-                NewScene();
+                RequestAction(PendingAction::NewScene);
             }
             if (ImGui::MenuItem("Open Scene...")) {
-                OpenScene();
+                RequestAction(PendingAction::OpenSceneDialog);
             }
             if (ImGui::MenuItem("Save Scene")) {
                 SaveScene(false);
@@ -1600,7 +1607,7 @@ void EditorScene::DrawProjectPanel() {
             ImGui::Selectable(label.c_str());
             if (!m_playing && ImGui::IsItemHovered() &&
                 ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
-                OpenSceneFile(entry.path().wstring());
+                RequestAction(PendingAction::OpenSceneFile, entry.path().wstring());
             }
             ImGui::PopID();
         }
@@ -1997,6 +2004,132 @@ void EditorScene::DrawConsolePanel() {
     ImGui::End();
 }
 
+bool EditorScene::IsSceneDirty() const {
+    return !m_playing && m_scene.Serialize() != m_savedJson;
+}
+
+void EditorScene::RequestAction(PendingAction action, const std::wstring& scenePath) {
+    m_pendingAction = action;
+    m_pendingScenePath = scenePath;
+    if (IsSceneDirty()) {
+        m_unsavedPopupRequested = true;
+    } else {
+        ExecutePendingAction();
+    }
+}
+
+void EditorScene::ExecutePendingAction() {
+    const PendingAction action = m_pendingAction;
+    const std::wstring scenePath = m_pendingScenePath;
+    m_pendingAction = PendingAction::None;
+    m_pendingScenePath.clear();
+    switch (action) {
+    case PendingAction::NewScene:
+        NewScene();
+        break;
+    case PendingAction::NewProject:
+        NewProject();
+        break;
+    case PendingAction::OpenProject:
+        OpenProject();
+        break;
+    case PendingAction::OpenSceneDialog:
+        OpenScene();
+        break;
+    case PendingAction::OpenSceneFile:
+        OpenSceneFile(scenePath);
+        break;
+    case PendingAction::None:
+        break;
+    }
+}
+
+void EditorScene::DrawUnsavedChangesPopup() {
+    if (m_unsavedPopupRequested) {
+        ImGui::OpenPopup("UnsavedChanges");
+        m_unsavedPopupRequested = false;
+    }
+    if (ImGui::BeginPopupModal("UnsavedChanges", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::TextUnformatted("The current scene has unsaved changes.");
+        ImGui::TextUnformatted("Save them before continuing?");
+        ImGui::Separator();
+        if (ImGui::Button("Save", {100.0f, 0.0f})) {
+            SaveScene(false);
+            if (!IsSceneDirty()) {
+                ExecutePendingAction();
+                ImGui::CloseCurrentPopup();
+            }
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Discard", {100.0f, 0.0f})) {
+            ExecutePendingAction();
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel", {100.0f, 0.0f})) {
+            m_pendingAction = PendingAction::None;
+            m_pendingScenePath.clear();
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
+    }
+}
+
+void EditorScene::DrawProjectSettingsPopup() {
+    namespace fs = std::filesystem;
+    if (m_projectSettingsRequested) {
+        ImGui::OpenPopup("ProjectSettings");
+        m_projectSettingsRequested = false;
+    }
+    if (ImGui::BeginPopupModal("ProjectSettings", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        char nameBuffer[128];
+        CopyUtf8Truncated(nameBuffer, sizeof(nameBuffer), m_settingsName);
+        if (ImGui::InputText("Project Name", nameBuffer, sizeof(nameBuffer))) {
+            m_settingsName = nameBuffer;
+        }
+        ImGui::InputInt("Window Width", &m_settingsWidth);
+        ImGui::InputInt("Window Height", &m_settingsHeight);
+        m_settingsWidth = std::clamp(m_settingsWidth, 320, 7680);
+        m_settingsHeight = std::clamp(m_settingsHeight, 320, 7680);
+
+        // 開始シーンは scenes/ 配下の一覧から選ぶ。
+        if (ImGui::BeginCombo("Start Scene", m_settingsStartScene.c_str())) {
+            std::error_code error;
+            const fs::path scenesDir = fs::path(GetProjectDirectory()) / L"scenes";
+            for (const fs::directory_entry& entry : fs::directory_iterator(scenesDir, error)) {
+                if (!entry.is_regular_file() || entry.path().extension() != L".json") {
+                    continue;
+                }
+                const std::string relative = WideToUtf8(
+                    fs::relative(entry.path(), fs::path(GetProjectDirectory()))
+                        .generic_wstring());
+                if (ImGui::Selectable(relative.c_str(), relative == m_settingsStartScene)) {
+                    m_settingsStartScene = relative;
+                }
+            }
+            ImGui::EndCombo();
+        }
+        ImGui::Separator();
+        if (ImGui::Button("Save", {100.0f, 0.0f})) {
+            m_projectSettings.name = m_settingsName.empty() ? "MyGame" : m_settingsName;
+            m_projectSettings.windowWidth = m_settingsWidth;
+            m_projectSettings.windowHeight = m_settingsHeight;
+            m_projectSettings.startScene = m_settingsStartScene;
+            if (Engine::SaveProjectSettings(fs::path(m_projectPath), m_projectSettings)) {
+                Core::LogInfo("Editor: project settings saved");
+            } else {
+                ShowResult("Save Failed", "Could not write project.json.");
+            }
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel", {100.0f, 0.0f})) {
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
+    }
+}
+
 void EditorScene::DrawResultPopup() {
     if (m_popupRequested) {
         ImGui::OpenPopup("EditorResult");
@@ -2015,7 +2148,7 @@ void EditorScene::DrawResultPopup() {
 
 void EditorScene::UpdateWindowTitle() {
     // Play中は回転などで常に変化するため、未保存判定はしない。
-    const bool dirty = !m_playing && m_scene.Serialize() != m_savedJson;
+    const bool dirty = IsSceneDirty();
     std::string title = "MuDX Editor - ";
     if (!m_projectPath.empty()) {
         title += m_projectSettings.name + " / ";
@@ -2123,6 +2256,8 @@ void EditorScene::Render() {
     DrawViewportPanel();
     DrawConsolePanel();
     DrawResultPopup();
+    DrawUnsavedChangesPopup();
+    DrawProjectSettingsPopup();
 
     CommitUndoIfChanged();
     UpdateWindowTitle();

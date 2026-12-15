@@ -30,7 +30,7 @@ UnityやUnrealのように、エディタでシーンを作り、ゲームとし
 - **Project**: プロジェクト（またはシーンフォルダ）の `assets/` にあるテクスチャ、OBJモデル、C#スクリプトを一覧表示。ドラッグ＆ドロップで配置・適用、ダブルクリックでも適用。プロジェクトを開いている場合は `scenes/` のシーン一覧も表示され、ダブルクリックで開ける
 - **Console**: エンジンのログとFPS
 - **Play / Stop**: メニューバーのボタンでゲーム再生。メインカメラ視点で動き、Stopで編集状態に戻る。Play中のシーン遷移（`Scene.Load`）もここで確認できる
-- **File > New Project... / Open Project...**: プロジェクト（`project.json` + `scenes/` + `assets/`）を作成・開く。ゲームの名前・開始シーン・ウィンドウサイズは `project.json` に保存される。開始シーンは「File > Set Current Scene as Start Scene」で変更できる
+- **File > New Project... / Open Project...**: プロジェクト（`project.json` + `scenes/` + `assets/`）を作成・開く。ゲームの名前・開始シーン・ウィンドウサイズは「File > Project Settings...」で編集できる。未保存の変更がある状態でシーンやプロジェクトを開こうとすると、保存するか確認される
 - **File > Save Scene**: シーンをJSONファイルに保存（Ctrl+Sでも保存できる）
 - **Edit**: Undo（Ctrl+Z）/ Redo（Ctrl+Y、Ctrl+Shift+Z）で編集を戻す・やり直す。ドラッグ操作は離した時点で1回分として記録される。Duplicate（Ctrl+D）で選択エンティティを子孫ごと複製、Deleteキーで削除
 - **File > Build Game...**: 出力フォルダを選ぶと、ゲーム実行ファイルとシーン・アセットが出力される。プロジェクトを開いている場合は `project.json` と全シーンが同梱され、開始シーンから起動する
@@ -115,12 +115,18 @@ third_party/
   カメラの平行投影（シーンJSON形式 v3）
 - E4: 当たり判定・簡易物理（Collider / Rigidbody）、C#スクリプト
   （.NETホスティング + Roslynコンパイル、シーンJSON形式 v4）
+- E5: プロジェクト形式（project.json + scenes/ + assets/）、C#からのシーン遷移
+  （Scene.Load / Reload）、Undo/Redo、複製、プロジェクト設定、未保存変更の確認
 
-サンプルアセット（`samples/`）: cube.obj、pyramid.obj、PlayerMove.cs、SpinCollect.cs。
+サンプルアセット（`samples/`）: cube.obj、pyramid.obj、PlayerMove.cs、SpinCollect.cs、
+SampleProject/（3シーン構成のサンプルプロジェクト）。
 テクスチャは `python samples/make_sample_textures.py` で checker_red.png / gradient.png / sprite_circle.png を生成できます。
 Projectパネルの「Import Asset...」から取り込んで試せます。
 
 ## 今後の候補
 
-- Undo / Redo
-- プロジェクト形式と配布整備
+- テキスト描画（UI用フォント表示）
+- オーディオ（効果音・BGM）
+- アニメーション
+- パーティクル
+- スクリプトのデバッグ支援（ブレークポイント等）
