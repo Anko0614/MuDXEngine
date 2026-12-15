@@ -798,8 +798,8 @@ void SceneRenderer::DrawSelectionOutline(Mesh& mesh, const Core::Mat4& world,
     m_constantBuffer.BindPixelShader(context, 0);
     m_vertexShader.Bind(context);
     m_pixelShader.Bind(context);
-    ID3D11ShaderResourceView* view = m_whiteTexture.GetView();
-    context->PSSetShaderResources(0, 1, &view);
+    ID3D11ShaderResourceView* textureView = m_whiteTexture.GetView();
+    context->PSSetShaderResources(0, 1, &textureView);
     m_lineBuffer.Bind(context);
     context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_LINELIST);
     context->Draw(needed, 0);
