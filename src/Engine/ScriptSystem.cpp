@@ -388,6 +388,26 @@ std::filesystem::path FindHostfxrInRoot(const std::filesystem::path& dotnetRoot)
     return best;
 }
 
+// 環境変数をパスとして取得する（未設定なら空）。getenv は MSVC の SDL チェックで
+// エラーになるため、Windows では GetEnvironmentVariableW を使う。
+std::filesystem::path GetEnvPath(const char* name) {
+#if defined(_WIN32)
+    std::wstring wideName;
+    for (const char* p = name; *p; ++p) {
+        wideName.push_back(static_cast<wchar_t>(*p));
+    }
+    wchar_t buffer[MAX_PATH] = {};
+    const DWORD length = GetEnvironmentVariableW(wideName.c_str(), buffer, MAX_PATH);
+    if (length == 0 || length >= MAX_PATH) {
+        return {};
+    }
+    return std::filesystem::path(buffer);
+#else
+    const char* value = std::getenv(name);
+    return value ? std::filesystem::path(value) : std::filesystem::path{};
+#endif
+}
+
 std::filesystem::path FindHostfxr() {
     const std::filesystem::path exeDir = GetExeDirectory();
     // 自己完結配置（exeの隣にランタイムがある場合）を優先する。
@@ -400,7 +420,7 @@ std::filesystem::path FindHostfxr() {
         return exeDir / "libhostfxr.so";
     }
 #endif
-    if (const char* envRoot = std::getenv("DOTNET_ROOT")) {
+    if (const std::filesystem::path envRoot = GetEnvPath("DOTNET_ROOT"); !envRoot.empty()) {
         std::filesystem::path found = FindHostfxrInRoot(envRoot);
         if (!found.empty()) {
             return found;
@@ -408,11 +428,13 @@ std::filesystem::path FindHostfxr() {
     }
 #if defined(_WIN32)
     std::vector<std::filesystem::path> roots;
-    if (const char* programFiles = std::getenv("ProgramW6432")) {
-        roots.push_back(std::filesystem::path(programFiles) / "dotnet");
+    if (const std::filesystem::path programFiles = GetEnvPath("ProgramW6432");
+        !programFiles.empty()) {
+        roots.push_back(programFiles / "dotnet");
     }
-    if (const char* programFiles = std::getenv("ProgramFiles")) {
-        roots.push_back(std::filesystem::path(programFiles) / "dotnet");
+    if (const std::filesystem::path programFiles = GetEnvPath("ProgramFiles");
+        !programFiles.empty()) {
+        roots.push_back(programFiles / "dotnet");
     }
     roots.push_back(std::filesystem::path(L"C:\\Program Files\\dotnet"));
     for (const std::filesystem::path& root : roots) {
@@ -428,9 +450,8 @@ std::filesystem::path FindHostfxr() {
             return found;
         }
     }
-    if (const char* home = std::getenv("HOME")) {
-        std::filesystem::path found =
-            FindHostfxrInRoot(std::filesystem::path(home) / ".dotnet");
+    if (const std::filesystem::path home = GetEnvPath("HOME"); !home.empty()) {
+        std::filesystem::path found = FindHostfxrInRoot(home / ".dotnet");
         if (!found.empty()) {
             return found;
         }
