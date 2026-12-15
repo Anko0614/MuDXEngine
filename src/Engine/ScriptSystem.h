@@ -9,32 +9,43 @@
 
 namespace MuDX::Engine {
 
-// Luaスクリプトの実行管理（Play / Player中のみ動く）。
+// C#スクリプトの実行管理（Play / Player中のみ動く）。
 //
-// スクリプト側の約束:
-// - グローバル関数 on_start() / on_update(dt) / on_collision(other) /
-//   on_trigger(other) を定義すると、対応するタイミングで呼ばれる。
-// - self が自分のエンティティ。self:move(x,y,z) などのメソッドが使える。
-// - input.is_key_down("W") / input.is_key_pressed("Space") で入力を読む。
-// - log("...") と print(...) はConsole（ログ）に出力される。
-// - find_entity("名前") / create_entity("名前") で他エンティティを扱える。
-// スクリプトでエラーが起きてもエンジンは止まらず、そのスクリプトだけ無効化される。
+// スクリプトは MuDX.Scripting の ScriptBehaviour を継承したクラスで書く。
+// クラス名は .cs ファイル名と一致させる（例: PlayerMove.cs に class PlayerMove）。
+// OnStart / OnUpdate / OnCollision / OnTrigger が対応するタイミングで呼ばれる。
+//
+// 実行基盤は .NET (CoreCLR) をネイティブ側からホストする方式で、
+// スクリプトのコンパイルは Roslyn（MuDX.Scripting 内）で行う。
+// .NET 8 ランタイムが見つからない場合はエラーをログに出し、スクリプトなしで続行する。
+// スクリプトで例外が起きてもエンジンは止まらず、そのスクリプトだけ無効化される。
 class ScriptSystem {
 public:
+    // スクリプトの取得方法。エディタは .cs をコンパイルし、Playerはコンパイル済みDLLを読む。
+    enum class Mode {
+        CompileSources,
+        LoadPrebuilt,
+    };
+
     ScriptSystem();
     ~ScriptSystem();
 
     ScriptSystem(const ScriptSystem&) = delete;
     ScriptSystem& operator=(const ScriptSystem&) = delete;
 
+    void SetMode(Mode mode);
     // スクリプト相対パスの解決基準フォルダ（エディタ: シーンのフォルダ、Player: exeのフォルダ）。
     void SetAssetBaseDirectory(const std::wstring& directory);
+    // コンパイル済みスクリプトDLLのパス（Build Game のコピー元）。
+    std::wstring GetCompiledAssemblyPath() const;
 
-    // スクリプトを読み込み on_start を呼ぶ（Play開始 / Player起動時）。
+    // シーンが参照する .cs をコンパイルする（Build Game 用。成功で true）。
+    bool CompileScripts(Scene& scene);
+    // スクリプトを読み込み OnStart を呼ぶ（Play開始 / Player起動時）。
     void Start(Scene& scene);
-    // on_update を呼ぶ（固定タイムステップから呼ぶ。物理の前に実行する）。
+    // OnUpdate を呼ぶ（固定タイムステップから呼ぶ。物理の前に実行する）。
     void Update(Scene& scene, float deltaTime, const Platform::Input& input);
-    // 物理で発生した衝突イベントを on_collision / on_trigger へ通知する（物理の後に呼ぶ）。
+    // 物理で発生した衝突イベントを OnCollision / OnTrigger へ通知する（物理の後に呼ぶ）。
     void DispatchCollisions(Scene& scene);
     // スクリプト実行を終了する（Stop / 終了時）。
     void Stop();

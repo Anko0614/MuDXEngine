@@ -24,10 +24,10 @@ UnityやUnrealのように、エディタでシーンを作り、ゲームとし
 - **Hierarchy**: エンティティの階層ツリー。クリックで選択、Deleteキーで削除。シーン名もここで変更
 - **Inspector**: 選択中エンティティの名前・親・位置/回転/拡大・メッシュ・スプライト・色・ライト・カメラ・Rotator・Collider・Rigidbody・Scriptを編集。コンポーネントの追加・削除もここ。カメラは平行投影（2D用）にも切り替え可能
 - **物理**: Collider（Box/Sphere、トリガー可）と Rigidbody（重力・速度・反発）を付けると、Play中に落下・衝突・押し戻しが働く。選択中のコライダ形状は緑（トリガーは水色）の枠で表示。初期シーンの Ball が落下して跳ねる
-- **スクリプト**: Luaスクリプトでゲームロジックを書ける。Inspectorの Script から「Create Script」で雛形を作成し「Open Script」で編集。`on_start` / `on_update(dt)` / `on_collision(other)` / `on_trigger(other)`、`self:move()` `self:set_velocity()`、`input.is_key_down("W")`、`log()` などが使える。サンプル: `samples/player_move.lua`（WASD移動＋ジャンプ）、`samples/spin_collect.lua`（回転コイン）
+- **スクリプト**: C#スクリプトでゲームロジックを書ける（.NET 8ランタイムが必要）。`ScriptBehaviour` を継承したクラスを書き、クラス名はファイル名と一致させる。Inspectorの Script から「Create Script」で雛形を作成し「Open Script」で編集。`OnStart` / `OnUpdate(deltaTime)` / `OnCollision(other)` / `OnTrigger(other)`、`Entity.Move()` `Entity.Velocity`、`Input.GetKey(KeyCode.W)`、`Debug.Log()` などが使える。Play時に自動でコンパイルされ、エラーはConsoleに表示される。サンプル: `samples/PlayerMove.cs`（WASD移動＋ジャンプ）、`samples/SpinCollect.cs`（回転コイン）
 - **Viewport**: 中央のシーンビュー（レンダーターゲット表示）。左クリックで選択、W/E/Rキーでギズモ（移動・回転・拡大）を切り替えてドラッグ編集、右マウスを押しながらWASD/QEで飛行（Shiftで高速）、中マウスドラッグで平行移動、ホイールで前後移動。左上の「2D」チェックで2D表示（平行投影の正面ビュー、ドラッグでパン、ホイールでズーム）に切り替え
 - **スプライト**: GameObject > Create Sprite、または画像アセットをHierarchyへドロップして配置。Inspectorでテクスチャ・色（透明度含む）・大きさ・反転・重なり順（Sorting Order）を編集
-- **Project**: シーンフォルダ配下の `assets/` にあるテクスチャとOBJモデルを一覧表示。ドラッグ＆ドロップで配置・適用、ダブルクリックでも適用
+- **Project**: シーンフォルダ配下の `assets/` にあるテクスチャ、OBJモデル、C#スクリプトを一覧表示。ドラッグ＆ドロップで配置・適用、ダブルクリックでも適用
 - **Console**: エンジンのログとFPS
 - **Play / Stop**: メニューバーのボタンでゲーム再生。メインカメラ視点で動き、Stopで編集状態に戻る
 - **File > Save Scene**: シーンをJSONファイルに保存（Ctrl+Sは未対応）
@@ -37,13 +37,17 @@ UnityやUnrealのように、エディタでシーンを作り、ゲームとし
 
 ## ゲームのビルドと配布
 
-「Build Game...」で出力されたフォルダには次の2つが入ります。
+「Build Game...」で出力されたフォルダには次のものが入ります。
 
 - `<シーン名>.exe`（プレイヤー）
 - `scene.json`（シーン）
+- `assets/`（シーンが参照するテクスチャ・OBJモデル。使っている場合のみ）
+- `GameScripts.dll` と `MuDX.Scripting.*` などのスクリプト実行ファイル（C#スクリプトを使う場合のみ）
 
-この2つを同じフォルダに置いたまま配布すれば、受け取った人はexeを起動するだけで遊べます。
-外部アセットファイルは不要です（テクスチャ等はコード生成）。
+フォルダ一式をそのまま配布すれば、受け取った人はexeを起動するだけで遊べます。
+C#スクリプトを使うゲームでは、遊ぶ側のPCにも .NET 8 ランタイムが必要です。
+`scene.json` と `assets/` はexeと同じフォルダに置いたままにしてください
+（離すとテクスチャやスクリプトが読み込めません）。
 Escキーでゲームを終了します。
 
 ## シーンとコンポーネント
@@ -54,11 +58,15 @@ Escキーでゲームを終了します。
 | コンポーネント | 内容 |
 |---|---|
 | MeshRenderer | プリミティブ（Cube / Plane / Cylinder / Sphere）またはOBJモデル、色、テクスチャ画像、市松テクスチャ、UV繰り返し |
+| SpriteRenderer | 2Dスプライト（テクスチャ、色、大きさ、反転、重なり順） |
 | Light | 平行光源（色、強さ。向きはエンティティの回転） |
-| Camera | 視野角、メインカメラ指定 |
+| Camera | 視野角、メインカメラ指定、平行投影（2D用） |
 | Rotator | ゲーム実行中に回転し続ける（度/秒） |
+| Collider | 当たり判定の形（Box / Sphere、オフセット、トリガー） |
+| Rigidbody | 簡易物理（重力、速度、反発係数） |
+| Script | C#スクリプト（クラス名=ファイル名。Play時にコンパイルされる） |
 
-シーンはJSON形式（バージョン1）で保存されます。人間が読める形式なので、直接編集も可能です。
+シーンはJSON形式（バージョン4。旧バージョンも読み込み可能）で保存されます。人間が読める形式なので、直接編集も可能です。
 
 ## ソース構成
 
@@ -70,6 +78,7 @@ src/
   Engine/     ゲームループ（固定タイムステップ60Hz）、カメラ、Scene、SceneRenderer
   Editor/     エディタ本体（Dear ImGui）
   Player/     ゲームプレイヤー
+MuDX.Scripting/  C#スクリプト基盤（ScriptBehaviour、Roslynコンパイル、.NETホスティング先）
 third_party/
   imgui/      Dear ImGui（dockingブランチ）＋ Win32 / DX11 バックエンド
   nlohmann/   json.hpp（シーンの保存・読み込み）
@@ -88,10 +97,10 @@ third_party/
   ドラッグ＆ドロップ、ビルド出力へのアセット同梱
 - E3: レンダーターゲットViewport、2D表示モード、スプライトコンポーネント、
   カメラの平行投影（シーンJSON形式 v3）
-- E4: 当たり判定・簡易物理（Collider / Rigidbody）、Luaスクリプト
-  （シーンJSON形式 v4）
+- E4: 当たり判定・簡易物理（Collider / Rigidbody）、C#スクリプト
+  （.NETホスティング + Roslynコンパイル、シーンJSON形式 v4）
 
-サンプルアセット（`samples/`）: cube.obj、pyramid.obj、player_move.lua、spin_collect.lua。
+サンプルアセット（`samples/`）: cube.obj、pyramid.obj、PlayerMove.cs、SpinCollect.cs。
 テクスチャは `python samples/make_sample_textures.py` で checker_red.png / gradient.png / sprite_circle.png を生成できます。
 Projectパネルの「Import Asset...」から取り込んで試せます。
 

@@ -141,7 +141,16 @@
     <ProjectReference Include="MuDXEngine.vcxproj">
       <Project>{1a5b1805-0d85-4072-b2dc-2fe2b061e1da}</Project>
     </ProjectReference>
+    <ProjectReference Include="MuDX.Scripting\MuDX.Scripting.csproj">
+      <ReferenceOutputAssembly>false</ReferenceOutputAssembly>
+    </ProjectReference>
   </ItemGroup>
+  <ItemDefinitionGroup>
+    <PostBuildEvent>
+      <Command>xcopy /Y /Q /S "$(SolutionDir)MuDX.Scripting\bin\$(Configuration)\net8.0\*" "$(OutDir)"</Command>
+      <Message>Copy MuDX.Scripting output next to the executable</Message>
+    </PostBuildEvent>
+  </ItemDefinitionGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">
   </ImportGroup>

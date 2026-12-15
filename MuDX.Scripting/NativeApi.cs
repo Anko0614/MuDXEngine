@@ -1,0 +1,136 @@
+using System.Runtime.InteropServices;
+using System.Text;
+
+namespace MuDX.Scripting;
+
+/// <summary>ネイティブ側とやり取りする3次元ベクトル（C++側の構造体とレイアウト一致）。</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal struct NativeVec3
+{
+    public float X;
+    public float Y;
+    public float Z;
+}
+
+/// <summary>
+/// ネイティブエンジンが公開する関数テーブル。
+/// C++側の ScriptSystem が同じレイアウトの構造体を渡してくる。
+/// 文字列はすべて UTF-8 の null 終端。
+/// </summary>
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct NativeApiTable
+{
+    public delegate* unmanaged[Cdecl]<byte*, void> Log;
+    public delegate* unmanaged[Cdecl]<byte*, void> LogError;
+    // エンティティ名を書き込む。戻り値は書き込んだバイト数（終端除く）。存在しない場合は -1。
+    public delegate* unmanaged[Cdecl]<uint, byte*, int, int> GetEntityName;
+    public delegate* unmanaged[Cdecl]<byte*, uint> FindEntity;
+    public delegate* unmanaged[Cdecl]<byte*, uint> CreateEntity;
+    public delegate* unmanaged[Cdecl]<uint, void> DestroyEntity;
+    public delegate* unmanaged[Cdecl]<uint, NativeVec3> GetPosition;
+    public delegate* unmanaged[Cdecl]<uint, NativeVec3, void> SetPosition;
+    public delegate* unmanaged[Cdecl]<uint, NativeVec3> GetRotation; // 度
+    public delegate* unmanaged[Cdecl]<uint, NativeVec3, void> SetRotation;
+    public delegate* unmanaged[Cdecl]<uint, NativeVec3> GetScale;
+    public delegate* unmanaged[Cdecl]<uint, NativeVec3, void> SetScale;
+    public delegate* unmanaged[Cdecl]<uint, float, float, float, float, void> SetColor;
+    public delegate* unmanaged[Cdecl]<uint, NativeVec3> GetVelocity;
+    public delegate* unmanaged[Cdecl]<uint, NativeVec3, void> SetVelocity;
+    public delegate* unmanaged[Cdecl]<int, int> IsKeyDown;
+    public delegate* unmanaged[Cdecl]<int, int> IsKeyPressed;
+    public delegate* unmanaged[Cdecl]<int, int> IsMouseDown;
+}
+
+/// <summary>ネイティブAPIへのアクセス口。Host.Initialize でテーブルを受け取る。</summary>
+internal static unsafe class Native
+{
+    private static NativeApiTable* _api;
+
+    public static bool IsReady => _api != null;
+
+    public static void Initialize(NativeApiTable* api)
+    {
+        _api = api;
+    }
+
+    public static void Log(string message)
+    {
+        if (_api == null) return;
+        byte[] buffer = Encoding.UTF8.GetBytes(message + "\0");
+        fixed (byte* p = buffer)
+        {
+            _api->Log(p);
+        }
+    }
+
+    public static void LogError(string message)
+    {
+        if (_api == null) return;
+        byte[] buffer = Encoding.UTF8.GetBytes(message + "\0");
+        fixed (byte* p = buffer)
+        {
+            _api->LogError(p);
+        }
+    }
+
+    public static string? GetEntityName(uint id)
+    {
+        if (_api == null) return null;
+        Span<byte> buffer = stackalloc byte[256];
+        fixed (byte* p = buffer)
+        {
+            int length = _api->GetEntityName(id, p, buffer.Length);
+            if (length < 0) return null;
+            return Encoding.UTF8.GetString(buffer[..length]);
+        }
+    }
+
+    public static uint FindEntity(string name)
+    {
+        if (_api == null) return 0;
+        byte[] buffer = Encoding.UTF8.GetBytes(name + "\0");
+        fixed (byte* p = buffer)
+        {
+            return _api->FindEntity(p);
+        }
+    }
+
+    public static uint CreateEntity(string name)
+    {
+        if (_api == null) return 0;
+        byte[] buffer = Encoding.UTF8.GetBytes(name + "\0");
+        fixed (byte* p = buffer)
+        {
+            return _api->CreateEntity(p);
+        }
+    }
+
+    public static void DestroyEntity(uint id)
+    {
+        if (_api != null) _api->DestroyEntity(id);
+    }
+
+    public static NativeVec3 GetPosition(uint id) => _api != null ? _api->GetPosition(id) : default;
+    public static void SetPosition(uint id, NativeVec3 value) { if (_api != null) _api->SetPosition(id, value); }
+    public static NativeVec3 GetRotation(uint id) => _api != null ? _api->GetRotation(id) : default;
+    public static void SetRotation(uint id, NativeVec3 value) { if (_api != null) _api->SetRotation(id, value); }
+    public static NativeVec3 GetScale(uint id) => _api != null ? _api->GetScale(id) : default;
+    public static void SetScale(uint id, NativeVec3 value) { if (_api != null) _api->SetScale(id, value); }
+
+    public static void SetColor(uint id, float r, float g, float b, float a)
+    {
+        if (_api != null) _api->SetColor(id, r, g, b, a);
+    }
+
+    public static NativeVec3 GetVelocity(uint id) => _api != null ? _api->GetVelocity(id) : default;
+    public static void SetVelocity(uint id, NativeVec3 value) { if (_api != null) _api->SetVelocity(id, value); }
+
+    public static bool IsKeyDown(int code) => _api != null && _api->IsKeyDown(code) != 0;
+    public static bool IsKeyPressed(int code) => _api != null && _api->IsKeyPressed(code) != 0;
+    public static bool IsMouseDown(int code) => _api != null && _api->IsMouseDown(code) != 0;
+
+    public static string FromUtf8(byte* text)
+    {
+        return text == null ? string.Empty : Marshal.PtrToStringUTF8((IntPtr)text) ?? string.Empty;
+    }
+}

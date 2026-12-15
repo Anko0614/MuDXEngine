@@ -13,3 +13,7 @@ x86/
 
 # Editor layout
 imgui.ini
+
+# .NET build outputs
+[Bb]in/
+[Oo]bj/

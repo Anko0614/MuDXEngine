@@ -45,6 +45,8 @@ bool PlayerApp::Initialize(Engine::Engine& engine, const std::wstring& scenePath
         std::filesystem::path(scenePath).parent_path().wstring());
     m_scriptSystem.SetAssetBaseDirectory(
         std::filesystem::path(scenePath).parent_path().wstring());
+    // Playerはコンパイル済み GameScripts.dll を読む（.csのコンパイルはエディタ側で行う）。
+    m_scriptSystem.SetMode(Engine::ScriptSystem::Mode::LoadPrebuilt);
 
     std::ifstream stream(std::filesystem::path(scenePath), std::ios::binary);
     if (stream) {

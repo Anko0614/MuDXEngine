@@ -65,7 +65,7 @@ private:
     std::string ImportAssetFile(const std::wstring& sourcePath);
     void ApplyAssetDrop(const std::string& relativePath, bool createEntity);
     void CreateEntityFromAsset(const std::string& relativePath);
-    // エンティティ用のLuaスクリプト雛形を assets/ に作って割り当てる。
+    // エンティティ用のC#スクリプト雛形を assets/ に作って割り当てる。
     void CreateScriptForEntity(Engine::Entity& entity);
     // スクリプトファイルを既定のテキストエディタで開く。
     void OpenScriptFile(const std::string& relativePath);
