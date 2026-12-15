@@ -17,6 +17,8 @@ struct EngineConfig {
     Core::Color clearColor{0.08f, 0.10f, 0.16f, 1.0f};
     // 更新処理の固定タイムステップ（既定は60Hz）。
     float fixedDeltaTime = 1.0f / 60.0f;
+    // Escキーで自動終了するか。メニューへ戻るなどEscを自前で使いたい場合は false にする。
+    bool exitOnEscape = true;
 };
 
 // ウィンドウとグラフィックスデバイスを所有し、ゲームループを回す。
