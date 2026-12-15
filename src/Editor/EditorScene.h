@@ -10,10 +10,12 @@
 
 namespace MuDX::Editor {
 
-// MuDXエディタ本体。Dear ImGui で Hierarchy / Inspector / Console パネルを表示し、
-// シーンを編集・保存・再生・ビルドできる。
+// MuDXエディタ本体。Dear ImGui で Hierarchy / Inspector / Viewport / Console パネルを表示し、
+// シーンを編集・保存・再生・ビルドできる。シーンはレンダーターゲットへ描き、
+// Viewportパネルに表示する（3D表示と2D表示を切り替えられる）。
 // 操作: 右マウスドラッグで視点回転（WASD/QEで移動、Shiftで高速）、
 // 中マウスドラッグで平行移動、ホイールで前後移動、左クリックでエンティティ選択。
+// 2D表示ではドラッグでパン、ホイールでズームする。
 // 入力処理は FrameUpdate（描画フレームごとに1回）で行い、Update は
 // Play中のシーンシミュレーション（固定タイムステップ）専用にする。
 class EditorScene {
@@ -38,6 +40,7 @@ private:
     void DrawHierarchyNode(Engine::Entity& entity);
     void DrawInspectorPanel();
     void DrawProjectPanel();
+    void DrawViewportPanel();
     void DrawConsolePanel();
     void DrawResultPopup();
     void DrawGizmo();
@@ -45,6 +48,14 @@ private:
     void UpdateEditorCamera(float deltaTime);
     void PickEntityAtMouse();
     void UpdateWindowTitle();
+
+    // Viewport表示用レンダーターゲットをパネルサイズに合わせる。
+    void EnsureViewportRenderTarget();
+    // エディタカメラのビュー/投影行列（2D表示では平行投影の正面ビュー）。
+    Core::Mat4 GetEditorView() const;
+    Core::Mat4 GetEditorProjection(float aspect) const;
+    // マウスがViewport画像の範囲内にあるか。
+    bool IsMouseInViewport() const;
 
     // アセット関連。
     std::wstring GetSceneDirectory() const;
@@ -70,9 +81,23 @@ private:
     bool m_initialized = false;
     bool m_playing = false;
     bool m_dockLayoutBuilt = false;
+    unsigned int m_dockspaceId = 0;
     std::uint32_t m_selectedId = 0;
     int m_gizmoOperation = 0; // 0:移動 1:回転 2:拡大（ImGuizmo::OPERATIONと対応）
     bool m_gizmoLocal = true; // true:ローカル軸、false:ワールド軸
+
+    // Viewportパネル（前フレームの描画結果を入力判定に使う）。
+    Graphics::GraphicsDevice::RenderTarget m_viewportTarget;
+    float m_viewportPosX = 0.0f;
+    float m_viewportPosY = 0.0f;
+    float m_viewportWidth = 0.0f;
+    float m_viewportHeight = 0.0f;
+    bool m_viewportHovered = false;
+
+    // 2D表示モードのカメラ（XY平面の中心と平行投影の半分の高さ）。
+    bool m_viewport2D = false;
+    Core::Vec2 m_camera2DCenter{0.0f, 0.0f};
+    float m_orthoHalfHeight = 5.0f;
 
     std::wstring m_scenePath;   // 空なら未保存
     std::string m_savedJson;    // 保存時点のシリアライズ（未保存変更の検出用）

@@ -1,5 +1,6 @@
 #include "SceneRenderer.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
@@ -80,6 +81,58 @@ float4 PSMain(VSOutput input) : SV_TARGET
     float4 texColor = meshTexture.Sample(meshSampler, input.uv);
     return float4(texColor.rgb * input.color.rgb * tint.rgb * lighting,
                   texColor.a * input.color.a * tint.a);
+}
+)";
+
+struct SpriteConstants {
+    Core::Mat4 mvp;
+    Core::Color tint;
+    // xy: UVスケール（反転時は-1）、zw: UVオフセット（反転時は1）
+    float uvScaleX;
+    float uvScaleY;
+    float uvOffsetX;
+    float uvOffsetY;
+};
+
+constexpr const char* kSpriteShaderSource = R"(
+cbuffer Sprite : register(b0)
+{
+    row_major float4x4 mvp;
+    float4 tint;
+    float4 uvTransform;
+};
+
+Texture2D spriteTexture : register(t0);
+SamplerState spriteSampler : register(s0);
+
+struct VSInput
+{
+    float3 position : POSITION;
+    float3 normal : NORMAL;
+    float2 uv : TEXCOORD;
+    float4 color : COLOR;
+};
+
+struct VSOutput
+{
+    float4 position : SV_POSITION;
+    float2 uv : TEXCOORD;
+    float4 color : COLOR;
+};
+
+VSOutput VSMain(VSInput input)
+{
+    VSOutput output;
+    output.position = mul(float4(input.position, 1.0f), mvp);
+    output.uv = input.uv * uvTransform.xy + uvTransform.zw;
+    output.color = input.color;
+    return output;
+}
+
+float4 PSMain(VSOutput input) : SV_TARGET
+{
+    float4 texColor = spriteTexture.Sample(spriteSampler, input.uv);
+    return texColor * input.color * tint;
 }
 )";
 
@@ -261,6 +314,41 @@ bool CreateGridMesh(Graphics::GraphicsDevice& graphics,
     return CreateMesh(graphics, vertices, indices, vb, ib);
 }
 
+// XY平面のグリッド（2D表示モード用、±10、1間隔の線）。
+bool CreateGridXYMesh(Graphics::GraphicsDevice& graphics,
+                      Graphics::VertexBuffer& vb, Graphics::IndexBuffer& ib) {
+    std::vector<Vertex> vertices;
+    std::vector<std::uint32_t> indices;
+    const auto addLine = [&vertices, &indices](Core::Vec3 a, Core::Vec3 b) {
+        const std::uint32_t base = static_cast<std::uint32_t>(vertices.size());
+        vertices.push_back({a, {0.0f, 0.0f, -1.0f}, {0.0f, 0.0f}, kWhite});
+        vertices.push_back({b, {0.0f, 0.0f, -1.0f}, {0.0f, 0.0f}, kWhite});
+        indices.push_back(base);
+        indices.push_back(base + 1);
+    };
+    for (int i = -10; i <= 10; ++i) {
+        const float f = static_cast<float>(i);
+        addLine({f, -10.0f, 0.0f}, {f, 10.0f, 0.0f});
+        addLine({-10.0f, f, 0.0f}, {10.0f, f, 0.0f});
+    }
+    return CreateMesh(graphics, vertices, indices, vb, ib);
+}
+
+// スプライト用四角形（XY平面、1x1、-Z向きが正面）。
+bool CreateSpriteQuadMesh(Graphics::GraphicsDevice& graphics,
+                          Graphics::VertexBuffer& vb, Graphics::IndexBuffer& ib) {
+    const float h = 0.5f;
+    const Core::Vec3 normal{0.0f, 0.0f, -1.0f};
+    const std::vector<Vertex> vertices = {
+        {{-h, h, 0.0f}, normal, {0.0f, 0.0f}, kWhite},
+        {{h, h, 0.0f}, normal, {1.0f, 0.0f}, kWhite},
+        {{h, -h, 0.0f}, normal, {1.0f, 1.0f}, kWhite},
+        {{-h, -h, 0.0f}, normal, {0.0f, 1.0f}, kWhite},
+    };
+    const std::vector<std::uint32_t> indices = {0, 1, 2, 0, 2, 3};
+    return CreateMesh(graphics, vertices, indices, vb, ib);
+}
+
 bool CreateCheckerTexture(Graphics::GraphicsDevice& graphics, Graphics::Texture& outTexture) {
     constexpr std::uint32_t kSize = 128;
     constexpr std::uint32_t kCell = 64;
@@ -325,6 +413,57 @@ bool SceneRenderer::Initialize(Graphics::GraphicsDevice& graphics) {
     if (!CreateGridMesh(graphics, m_gridMesh.vertexBuffer, m_gridMesh.indexBuffer)) {
         return false;
     }
+    if (!CreateGridXYMesh(graphics, m_gridXYMesh.vertexBuffer, m_gridXYMesh.indexBuffer)) {
+        return false;
+    }
+    if (!CreateSpriteQuadMesh(graphics, m_spriteQuadMesh.vertexBuffer,
+                              m_spriteQuadMesh.indexBuffer)) {
+        return false;
+    }
+    if (!m_spriteVertexShader.Create(device, kSpriteShaderSource, "VSMain", layout,
+                                     static_cast<UINT>(std::size(layout)))) {
+        return false;
+    }
+    if (!m_spritePixelShader.Create(device, kSpriteShaderSource, "PSMain")) {
+        return false;
+    }
+    if (!m_spriteConstantBuffer.Create(device, sizeof(SpriteConstants))) {
+        return false;
+    }
+    {
+        // アルファブレンド（通常の半透明合成）。
+        D3D11_BLEND_DESC blendDesc{};
+        blendDesc.RenderTarget[0].BlendEnable = TRUE;
+        blendDesc.RenderTarget[0].SrcBlend = D3D11_BLEND_SRC_ALPHA;
+        blendDesc.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
+        blendDesc.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+        blendDesc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
+        blendDesc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
+        blendDesc.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+        blendDesc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+        if (FAILED(device->CreateBlendState(&blendDesc, &m_spriteBlendState))) {
+            Core::LogError("CreateBlendState (sprite) failed");
+            return false;
+        }
+        // 深度テストは有効、深度書き込みは無効（重なったスプライト同士で消し合わない）。
+        D3D11_DEPTH_STENCIL_DESC depthDesc{};
+        depthDesc.DepthEnable = TRUE;
+        depthDesc.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ZERO;
+        depthDesc.DepthFunc = D3D11_COMPARISON_LESS_EQUAL;
+        if (FAILED(device->CreateDepthStencilState(&depthDesc, &m_spriteDepthState))) {
+            Core::LogError("CreateDepthStencilState (sprite) failed");
+            return false;
+        }
+        // 裏面からも見えるようカリングしない。
+        D3D11_RASTERIZER_DESC rasterizerDesc{};
+        rasterizerDesc.FillMode = D3D11_FILL_SOLID;
+        rasterizerDesc.CullMode = D3D11_CULL_NONE;
+        rasterizerDesc.DepthClipEnable = TRUE;
+        if (FAILED(device->CreateRasterizerState(&rasterizerDesc, &m_spriteRasterizerState))) {
+            Core::LogError("CreateRasterizerState (sprite) failed");
+            return false;
+        }
+    }
     if (!CreateCheckerTexture(graphics, m_checkerTexture)) {
         return false;
     }
@@ -374,14 +513,84 @@ void SceneRenderer::DrawMesh(Mesh& mesh, const Core::Mat4& world, const Core::Ma
     context->DrawIndexed(mesh.indexBuffer.GetCount(), 0, 0);
 }
 
-void SceneRenderer::Render(const Scene& scene, const Core::Mat4& view, float fovY,
-                           std::uint32_t selectedId, bool drawGrid) {
+void SceneRenderer::DrawSprites(const Scene& scene, const Core::Mat4& view,
+                                const Core::Mat4& viewProjection) {
+    struct SpriteDraw {
+        const Entity* entity;
+        Core::Mat4 world;
+        float viewZ;
+        int sortingOrder;
+    };
+    std::vector<SpriteDraw> draws;
+    for (const Entity& entity : scene.GetEntities()) {
+        if (!entity.spriteRenderer) {
+            continue;
+        }
+        const Core::Mat4 world = scene.GetWorldMatrix(entity);
+        const Core::Vec3 worldPosition{world.m[3][0], world.m[3][1], world.m[3][2]};
+        const Core::Vec3 viewPosition = Core::Mat4TransformPoint(view, worldPosition);
+        draws.push_back({&entity, world, viewPosition.z, entity.spriteRenderer->sortingOrder});
+    }
+    if (draws.empty()) {
+        return;
+    }
+    // sortingOrder の小さい順、同順位は奥（viewZが大きい）から描く。
+    std::sort(draws.begin(), draws.end(), [](const SpriteDraw& a, const SpriteDraw& b) {
+        if (a.sortingOrder != b.sortingOrder) {
+            return a.sortingOrder < b.sortingOrder;
+        }
+        return a.viewZ > b.viewZ;
+    });
+
+    ID3D11DeviceContext* context = m_graphics->GetContext();
+    m_spriteVertexShader.Bind(context);
+    m_spritePixelShader.Bind(context);
+    m_spriteConstantBuffer.BindVertexShader(context, 0);
+    m_spriteConstantBuffer.BindPixelShader(context, 0);
+    context->PSSetSamplers(0, 1, m_samplerState.GetAddressOf());
+    context->OMSetBlendState(m_spriteBlendState.Get(), nullptr, 0xFFFFFFFF);
+    context->OMSetDepthStencilState(m_spriteDepthState.Get(), 0);
+    context->RSSetState(m_spriteRasterizerState.Get());
+    m_spriteQuadMesh.vertexBuffer.Bind(context);
+    m_spriteQuadMesh.indexBuffer.Bind(context);
+    context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+
+    for (const SpriteDraw& draw : draws) {
+        const SpriteRendererComponent& sprite = *draw.entity->spriteRenderer;
+        const Core::Mat4 model = Core::Mat4Multiply(
+            Core::Mat4Scaling(sprite.size.x, sprite.size.y, 1.0f), draw.world);
+        SpriteConstants constants;
+        constants.mvp = Core::Mat4Multiply(model, viewProjection);
+        constants.tint = sprite.color;
+        constants.uvScaleX = sprite.flipX ? -1.0f : 1.0f;
+        constants.uvScaleY = sprite.flipY ? -1.0f : 1.0f;
+        constants.uvOffsetX = sprite.flipX ? 1.0f : 0.0f;
+        constants.uvOffsetY = sprite.flipY ? 1.0f : 0.0f;
+        m_spriteConstantBuffer.Update(context, &constants, sizeof(constants));
+
+        Graphics::Texture& texture = sprite.texturePath.empty()
+                                         ? m_whiteTexture
+                                         : GetTexture(sprite.texturePath);
+        ID3D11ShaderResourceView* view = texture.GetView();
+        context->PSSetShaderResources(0, 1, &view);
+        context->DrawIndexed(m_spriteQuadMesh.indexBuffer.GetCount(), 0, 0);
+    }
+
+    // 後続の描画（選択枠など）のために既定状態へ戻す。
+    context->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
+    context->OMSetDepthStencilState(nullptr, 0);
+    context->RSSetState(nullptr);
+    m_vertexShader.Bind(context);
+    m_pixelShader.Bind(context);
+    m_constantBuffer.BindVertexShader(context, 0);
+    m_constantBuffer.BindPixelShader(context, 0);
+}
+
+void SceneRenderer::Render(const Scene& scene, const Core::Mat4& view,
+                           const Core::Mat4& projection, std::uint32_t selectedId,
+                           bool drawGrid, bool gridOnXY) {
     ID3D11DeviceContext* context = m_graphics->GetContext();
 
-    const float aspect = static_cast<float>(m_graphics->GetWidth()) /
-                         static_cast<float>(m_graphics->GetHeight());
-
-    const Core::Mat4 projection = Core::Mat4PerspectiveFovLH(fovY, aspect, 0.1f, 200.0f);
     const Core::Mat4 viewProjection = Core::Mat4Multiply(view, projection);
 
     // ライト: ライトエンティティの前方を光の進行方向とし、逆向きを「光源への方向」にする。
@@ -407,8 +616,9 @@ void SceneRenderer::Render(const Scene& scene, const Core::Mat4& view, float fov
     context->PSSetSamplers(0, 1, m_samplerState.GetAddressOf());
 
     if (drawGrid) {
-        DrawMesh(m_gridMesh, Core::Mat4Identity(), viewProjection, m_whiteTexture,
-                 {0.35f, 0.40f, 0.50f, 1.0f}, 1.0f, D3D11_PRIMITIVE_TOPOLOGY_LINELIST);
+        DrawMesh(gridOnXY ? m_gridXYMesh : m_gridMesh, Core::Mat4Identity(), viewProjection,
+                 m_whiteTexture, {0.35f, 0.40f, 0.50f, 1.0f}, 1.0f,
+                 D3D11_PRIMITIVE_TOPOLOGY_LINELIST);
     }
 
     for (const Entity& entity : scene.GetEntities()) {
@@ -434,11 +644,22 @@ void SceneRenderer::Render(const Scene& scene, const Core::Mat4& view, float fov
                  D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     }
 
+    // スプライトは半透明のため、不透明メッシュの後に描く。
+    DrawSprites(scene, view, viewProjection);
+
     // 選択中エンティティの枠。
     if (selectedId != 0) {
         if (const Entity* selected = scene.FindEntity(selectedId)) {
-            const Core::Mat4 world = Core::Mat4Multiply(
-                Core::Mat4Scaling(1.08f, 1.08f, 1.08f), scene.GetWorldMatrix(*selected));
+            Core::Mat4 world = scene.GetWorldMatrix(*selected);
+            if (selected->spriteRenderer) {
+                // スプライトは四角形の大きさに合わせた薄い枠にする。
+                world = Core::Mat4Multiply(
+                    Core::Mat4Scaling(selected->spriteRenderer->size.x * 1.08f,
+                                      selected->spriteRenderer->size.y * 1.08f, 0.1f),
+                    world);
+            } else {
+                world = Core::Mat4Multiply(Core::Mat4Scaling(1.08f, 1.08f, 1.08f), world);
+            }
             DrawMesh(m_wireCubeMesh, world, viewProjection, m_whiteTexture,
                      {1.0f, 0.85f, 0.25f, 1.0f}, 1.0f, D3D11_PRIMITIVE_TOPOLOGY_LINELIST);
         }
