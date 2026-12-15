@@ -155,7 +155,9 @@
     <ClCompile Include="src\Graphics\Buffer.cpp" />
     <ClCompile Include="src\Graphics\GraphicsDevice.cpp" />
     <ClCompile Include="src\App\BreakoutScene.cpp" />
+    <ClCompile Include="src\App\CoinScene.cpp" />
     <ClCompile Include="src\App\CubeScene.cpp" />
+    <ClCompile Include="src\App\Game.cpp" />
     <ClCompile Include="src\App\SpriteScene.cpp" />
     <ClCompile Include="src\Graphics\Shader.cpp" />
     <ClCompile Include="src\Graphics\SpriteBatch.cpp" />
@@ -173,7 +175,9 @@
     <ClInclude Include="src\Graphics\Buffer.h" />
     <ClInclude Include="src\Graphics\GraphicsDevice.h" />
     <ClInclude Include="src\App\BreakoutScene.h" />
+    <ClInclude Include="src\App\CoinScene.h" />
     <ClInclude Include="src\App\CubeScene.h" />
+    <ClInclude Include="src\App\Game.h" />
     <ClInclude Include="src\App\SpriteScene.h" />
     <ClInclude Include="src\Graphics\Shader.h" />
     <ClInclude Include="src\Graphics\SpriteBatch.h" />
