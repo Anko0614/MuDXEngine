@@ -41,6 +41,10 @@ private:
     void DrawMenuBar();
     void DrawHierarchyPanel();
     void DrawHierarchyNode(Engine::Entity& entity);
+    // 作成メニューの項目を描く（parentId が0ならルートに作成）。
+    void DrawCreateEntityMenuItems(std::uint32_t parentId);
+    // 保留中の作成・削除を実行する（描画中のリスト変更を避けるため）。
+    void ExecutePendingHierarchyAction();
     void DrawInspectorPanel();
     void DrawProjectPanel();
     void DrawViewportPanel();
@@ -122,6 +126,10 @@ private:
     bool m_dockLayoutBuilt = false;
     unsigned int m_dockspaceId = 0;
     std::uint32_t m_selectedId = 0;
+    int m_pendingCreateKind = -1;          // 作成する種類（-1: なし）
+    std::uint32_t m_pendingCreateParent = 0;
+    std::uint32_t m_pendingDeleteId = 0;   // 削除するエンティティID（0: なし）
+    std::uint32_t m_pendingDuplicateId = 0;
     int m_gizmoOperation = 0; // 0:移動 1:回転 2:拡大（ImGuizmo::OPERATIONと対応）
     bool m_gizmoLocal = true; // true:ローカル軸、false:ワールド軸
 
