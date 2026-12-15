@@ -24,6 +24,9 @@
     <ClCompile Include="src\App\main.cpp">
       <Filter>src\App</Filter>
     </ClCompile>
+    <ClCompile Include="src\Engine\Camera.cpp">
+      <Filter>src\Engine</Filter>
+    </ClCompile>
     <ClCompile Include="src\Engine\Engine.cpp">
       <Filter>src\Engine</Filter>
     </ClCompile>
@@ -35,6 +38,9 @@
     </ClCompile>
     <ClCompile Include="src\Graphics\GraphicsDevice.cpp">
       <Filter>src\Graphics</Filter>
+    </ClCompile>
+    <ClCompile Include="src\App\CubeScene.cpp">
+      <Filter>src\App</Filter>
     </ClCompile>
     <ClCompile Include="src\App\SpriteScene.cpp">
       <Filter>src\App</Filter>
@@ -62,6 +68,9 @@
     <ClInclude Include="src\Core\Math.h">
       <Filter>src\Core</Filter>
     </ClInclude>
+    <ClInclude Include="src\Engine\Camera.h">
+      <Filter>src\Engine</Filter>
+    </ClInclude>
     <ClInclude Include="src\Engine\Engine.h">
       <Filter>src\Engine</Filter>
     </ClInclude>
@@ -73,6 +82,9 @@
     </ClInclude>
     <ClInclude Include="src\Graphics\GraphicsDevice.h">
       <Filter>src\Graphics</Filter>
+    </ClInclude>
+    <ClInclude Include="src\App\CubeScene.h">
+      <Filter>src\App</Filter>
     </ClInclude>
     <ClInclude Include="src\App\SpriteScene.h">
       <Filter>src\App</Filter>
