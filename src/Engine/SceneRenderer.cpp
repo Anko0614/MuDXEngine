@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <iterator>
+#include <tuple>
 #include <vector>
 
 #include "../Core/Log.h"
@@ -25,13 +26,12 @@ struct Vertex {
 struct SceneConstants {
     Core::Mat4 mvp;
     Core::Mat4 world;
-    Core::Mat4 viewProjection;
     Core::Color tint;
     Core::Color lightDirection; // xyz: 光源への方向、w: 強さ
     Core::Color lightColor;
     float uvRepeat;
     float alphaCutout; // 1でテクスチャのアルファ切り抜き有効
-    float outlineWidth; // >0で法線方向へ膨らませた輪郭描画
+    float solidColor;  // 1でライティングなしの単色描画（輪郭線用）
     float padding;
 };
 
@@ -40,13 +40,12 @@ cbuffer Scene : register(b0)
 {
     row_major float4x4 mvp;
     row_major float4x4 world;
-    row_major float4x4 viewProjection;
     float4 tint;
     float4 lightDirection;
     float4 lightColor;
     float uvRepeat;
     float alphaCutout;
-    float outlineWidth;
+    float solidColor;
     float padding;
 };
 
@@ -72,16 +71,8 @@ struct VSOutput
 VSOutput VSMain(VSInput input)
 {
     VSOutput output;
-    float3 worldNormal = mul(input.normal, (float3x3)world);
-    if (outlineWidth > 0.0f) {
-        // 輪郭描画: ワールド座標で法線方向へ膨らませる。
-        float4 worldPos = mul(float4(input.position, 1.0f), world);
-        worldPos.xyz += normalize(worldNormal) * outlineWidth;
-        output.position = mul(worldPos, viewProjection);
-    } else {
-        output.position = mul(float4(input.position, 1.0f), mvp);
-    }
-    output.normal = worldNormal;
+    output.position = mul(float4(input.position, 1.0f), mvp);
+    output.normal = mul(input.normal, (float3x3)world);
     output.uv = input.uv * uvRepeat;
     output.color = input.color;
     return output;
@@ -89,8 +80,8 @@ VSOutput VSMain(VSInput input)
 
 float4 PSMain(VSOutput input, bool isFrontFace : SV_IsFrontFace) : SV_TARGET
 {
-    if (outlineWidth > 0.0f) {
-        return float4(tint.rgb, 1.0f); // 輪郭は単色
+    if (solidColor > 0.5f) {
+        return float4(tint.rgb, 1.0f); // 輪郭線は単色
     }
     float4 texColor = meshTexture.Sample(meshSampler, input.uv);
     if (alphaCutout > 0.5f && texColor.a < 0.5f) {
@@ -161,11 +152,23 @@ float4 PSMain(VSOutput input) : SV_TARGET
 
 bool CreateMesh(Graphics::GraphicsDevice& graphics, const std::vector<Vertex>& vertices,
                 const std::vector<std::uint32_t>& indices,
-                Graphics::VertexBuffer& outVertexBuffer, Graphics::IndexBuffer& outIndexBuffer) {
+                Graphics::VertexBuffer& outVertexBuffer, Graphics::IndexBuffer& outIndexBuffer,
+                std::vector<Core::Vec3>* outPositions = nullptr,
+                std::vector<std::uint32_t>* outIndices = nullptr) {
     ID3D11Device* device = graphics.GetDevice();
     if (!outVertexBuffer.Create(device, vertices.data(), sizeof(Vertex),
                                 static_cast<std::uint32_t>(vertices.size()))) {
         return false;
+    }
+    if (outPositions) {
+        outPositions->clear();
+        outPositions->reserve(vertices.size());
+        for (const Vertex& vertex : vertices) {
+            outPositions->push_back(vertex.position);
+        }
+    }
+    if (outIndices) {
+        *outIndices = indices;
     }
     return outIndexBuffer.Create(device, indices.data(),
                                  static_cast<std::uint32_t>(indices.size()));
@@ -175,7 +178,9 @@ const Core::Color kWhite{1.0f, 1.0f, 1.0f, 1.0f};
 
 // 単位立方体（面ごとに法線とUVを持つ）。
 bool CreateCubeMesh(Graphics::GraphicsDevice& graphics,
-                    Graphics::VertexBuffer& vb, Graphics::IndexBuffer& ib) {
+                    Graphics::VertexBuffer& vb, Graphics::IndexBuffer& ib,
+                    std::vector<Core::Vec3>* outPositions = nullptr,
+                    std::vector<std::uint32_t>* outIndices = nullptr) {
     struct Face {
         Core::Vec3 normal;
         Core::Vec3 corners[4];
@@ -200,7 +205,7 @@ bool CreateCubeMesh(Graphics::GraphicsDevice& graphics,
         }
         indices.insert(indices.end(), {base, base + 1, base + 2, base, base + 2, base + 3});
     }
-    return CreateMesh(graphics, vertices, indices, vb, ib);
+    return CreateMesh(graphics, vertices, indices, vb, ib, outPositions, outIndices);
 }
 
 // XZ平面の1x1四角形（上向き）。
@@ -214,7 +219,7 @@ bool CreatePlaneMesh(Graphics::GraphicsDevice& graphics,
         {{-h, 0.0f, -h}, {0.0f, 1.0f, 0.0f}, {0.0f, 0.0f}, kWhite},
     };
     const std::vector<std::uint32_t> indices = {0, 1, 2, 0, 2, 3};
-    return CreateMesh(graphics, vertices, indices, vb, ib);
+    return CreateMesh(graphics, vertices, indices, vb, ib, outPositions, outIndices);
 }
 
 // 円柱（半径0.5、高さ1、Y軸方向）。
@@ -256,7 +261,7 @@ bool CreateCylinderMesh(Graphics::GraphicsDevice& graphics,
         vertices.push_back({point(a1, -kHalfHeight), {0.0f, -1.0f, 0.0f}, {0.5f, 0.0f}, kWhite});
         indices.insert(indices.end(), {bottomBase, bottomBase + 1, bottomBase + 2});
     }
-    return CreateMesh(graphics, vertices, indices, vb, ib);
+    return CreateMesh(graphics, vertices, indices, vb, ib, outPositions, outIndices);
 }
 
 // 球（半径0.5）。三角形は外側から見て時計回りになるよう並べる
@@ -294,7 +299,7 @@ bool CreateSphereMesh(Graphics::GraphicsDevice& graphics,
             indices.insert(indices.end(), {base, base + 2, base + 1, base, base + 3, base + 2});
         }
     }
-    return CreateMesh(graphics, vertices, indices, vb, ib);
+    return CreateMesh(graphics, vertices, indices, vb, ib, outPositions, outIndices);
 }
 
 // 選択枠用のワイヤーフレーム立方体（線リスト用）。
@@ -468,18 +473,26 @@ bool SceneRenderer::Initialize(Graphics::GraphicsDevice& graphics) {
     if (!m_constantBuffer.Create(device, sizeof(SceneConstants))) {
         return false;
     }
-    if (!CreateCubeMesh(graphics, m_cubeMesh.vertexBuffer, m_cubeMesh.indexBuffer)) {
+    if (!CreateCubeMesh(graphics, m_cubeMesh.vertexBuffer, m_cubeMesh.indexBuffer,
+                        &m_cubeMesh.cpuPositions, &m_cubeMesh.cpuIndices)) {
         return false;
     }
-    if (!CreatePlaneMesh(graphics, m_planeMesh.vertexBuffer, m_planeMesh.indexBuffer)) {
+    if (!CreatePlaneMesh(graphics, m_planeMesh.vertexBuffer, m_planeMesh.indexBuffer,
+                         &m_planeMesh.cpuPositions, &m_planeMesh.cpuIndices)) {
         return false;
     }
-    if (!CreateCylinderMesh(graphics, m_cylinderMesh.vertexBuffer, m_cylinderMesh.indexBuffer)) {
+    if (!CreateCylinderMesh(graphics, m_cylinderMesh.vertexBuffer, m_cylinderMesh.indexBuffer,
+                            &m_cylinderMesh.cpuPositions, &m_cylinderMesh.cpuIndices)) {
         return false;
     }
-    if (!CreateSphereMesh(graphics, m_sphereMesh.vertexBuffer, m_sphereMesh.indexBuffer)) {
+    if (!CreateSphereMesh(graphics, m_sphereMesh.vertexBuffer, m_sphereMesh.indexBuffer,
+                          &m_sphereMesh.cpuPositions, &m_sphereMesh.cpuIndices)) {
         return false;
     }
+    BuildEdges(m_cubeMesh);
+    BuildEdges(m_planeMesh);
+    BuildEdges(m_cylinderMesh);
+    BuildEdges(m_sphereMesh);
     if (!CreateWireCubeMesh(graphics, m_wireCubeMesh.vertexBuffer, m_wireCubeMesh.indexBuffer)) {
         return false;
     }
@@ -554,12 +567,6 @@ bool SceneRenderer::Initialize(Graphics::GraphicsDevice& graphics) {
             Core::LogError("CreateRasterizerState (sprite) failed");
             return false;
         }
-        // 輪郭描画用: 表面をカリングして膨らませた裏面だけを描く。
-        rasterizerDesc.CullMode = D3D11_CULL_FRONT;
-        if (FAILED(device->CreateRasterizerState(&rasterizerDesc, &m_outlineRasterizerState))) {
-            Core::LogError("CreateRasterizerState (outline) failed");
-            return false;
-        }
     }
     if (!CreateCheckerTexture(graphics, m_checkerTexture)) {
         return false;
@@ -625,20 +632,182 @@ int SceneRenderer::SubMeshAlphaMode(Mesh::SubMesh& subMesh, Graphics::Texture& f
     return texture->MidAlphaRatio() > 0.02f ? 2 : 1;
 }
 
+
+void SceneRenderer::BuildEdges(Mesh& mesh) {
+    mesh.edges.clear();
+    if (mesh.cpuIndices.size() < 3) {
+        return;
+    }
+    // UV継ぎ目で分割された頂点を位置で同一視し、継ぎ目に線が出ないようにする。
+    std::vector<std::uint32_t> canonical(mesh.cpuPositions.size());
+    {
+        std::map<std::tuple<float, float, float>, std::uint32_t> byPosition;
+        for (std::size_t i = 0; i < mesh.cpuPositions.size(); ++i) {
+            const Core::Vec3& pos = mesh.cpuPositions[i];
+            const auto key = std::make_tuple(pos.x, pos.y, pos.z);
+            const auto it = byPosition.find(key);
+            if (it == byPosition.end()) {
+                byPosition[key] = static_cast<std::uint32_t>(i);
+                canonical[i] = static_cast<std::uint32_t>(i);
+            } else {
+                canonical[i] = it->second;
+            }
+        }
+    }
+    std::map<std::uint64_t, std::size_t> edgeIndex;
+    const std::size_t triCount = mesh.cpuIndices.size() / 3;
+    for (std::size_t t = 0; t < triCount; ++t) {
+        for (int e = 0; e < 3; ++e) {
+            const std::uint32_t a = canonical[mesh.cpuIndices[t * 3 + e]];
+            const std::uint32_t b = canonical[mesh.cpuIndices[t * 3 + (e + 1) % 3]];
+            if (a == b) {
+                continue;
+            }
+            const std::uint32_t lo = std::min(a, b);
+            const std::uint32_t hi = std::max(a, b);
+            const std::uint64_t key =
+                (static_cast<std::uint64_t>(lo) << 32) | static_cast<std::uint64_t>(hi);
+            const auto it = edgeIndex.find(key);
+            if (it == edgeIndex.end()) {
+                Mesh::Edge edge;
+                edge.v0 = lo;
+                edge.v1 = hi;
+                edge.tri0 = static_cast<std::int32_t>(t);
+                edgeIndex[key] = mesh.edges.size();
+                mesh.edges.push_back(edge);
+            } else if (mesh.edges[it->second].tri1 < 0) {
+                mesh.edges[it->second].tri1 = static_cast<std::int32_t>(t);
+            }
+        }
+    }
+    // 稜線判定: 隣り合う面の法線の角度が大きい辺。
+    const auto triNormal = [&](std::int32_t t) {
+        const Core::Vec3& a = mesh.cpuPositions[mesh.cpuIndices[t * 3]];
+        const Core::Vec3& b = mesh.cpuPositions[mesh.cpuIndices[t * 3 + 1]];
+        const Core::Vec3& c = mesh.cpuPositions[mesh.cpuIndices[t * 3 + 2]];
+        return Core::Vec3Cross(b - a, c - a);
+    };
+    constexpr float kCreaseCos = 0.5f; // 60度
+    for (Mesh::Edge& edge : mesh.edges) {
+        if (edge.tri1 < 0) {
+            edge.crease = true; // 開いた境界は常に対象
+            continue;
+        }
+        const Core::Vec3 n0 = triNormal(edge.tri0);
+        const Core::Vec3 n1 = triNormal(edge.tri1);
+        const float len0 = std::sqrt(Core::Vec3Dot(n0, n0));
+        const float len1 = std::sqrt(Core::Vec3Dot(n1, n1));
+        if (len0 <= 0.0f || len1 <= 0.0f) {
+            continue;
+        }
+        edge.crease = Core::Vec3Dot(n0, n1) / (len0 * len1) < kCreaseCos;
+    }
+}
+
+void SceneRenderer::DrawSelectionOutline(Mesh& mesh, const Core::Mat4& world,
+                                         const Core::Mat4& view,
+                                         const Core::Mat4& viewProjection,
+                                         const Core::Color& color) {
+    if (mesh.edges.empty() || mesh.cpuPositions.empty()) {
+        return;
+    }
+    ID3D11DeviceContext* context = m_graphics->GetContext();
+    const Core::Vec3 cameraPosition{
+        -(view.m[3][0] * view.m[0][0] + view.m[3][1] * view.m[1][0] +
+          view.m[3][2] * view.m[2][0]),
+        -(view.m[3][0] * view.m[0][1] + view.m[3][1] * view.m[1][1] +
+          view.m[3][2] * view.m[2][1]),
+        -(view.m[3][0] * view.m[0][2] + view.m[3][1] * view.m[1][2] +
+          view.m[3][2] * view.m[2][2])};
+
+    // ワールド座標へ変換し、面の向き（表/裏）を判定する。
+    std::vector<Core::Vec3> worldPositions;
+    worldPositions.reserve(mesh.cpuPositions.size());
+    for (const Core::Vec3& position : mesh.cpuPositions) {
+        worldPositions.push_back(Core::Mat4TransformPoint(world, position));
+    }
+    const std::size_t triCount = mesh.cpuIndices.size() / 3;
+    std::vector<char> frontFacing(triCount, 0);
+    for (std::size_t t = 0; t < triCount; ++t) {
+        const Core::Vec3& a = worldPositions[mesh.cpuIndices[t * 3]];
+        const Core::Vec3& b = worldPositions[mesh.cpuIndices[t * 3 + 1]];
+        const Core::Vec3& c = worldPositions[mesh.cpuIndices[t * 3 + 2]];
+        const Core::Vec3 normal = Core::Vec3Cross(b - a, c - a);
+        frontFacing[t] = Core::Vec3Dot(normal, cameraPosition - a) > 0.0f ? 1 : 0;
+    }
+
+    // シルエット辺（表と裏の境目）と稜線を線分として集める。
+    std::vector<Vertex> lineVertices;
+    lineVertices.reserve(1024);
+    const auto emit = [&](const Core::Vec3& p) {
+        // メッシュ表面と深度が競合しないよう、カメラ側へわずかに寄せる。
+        Core::Vec3 toCamera = cameraPosition - p;
+        const float dist = std::sqrt(Core::Vec3Dot(toCamera, toCamera));
+        Core::Vec3 adjusted = p;
+        if (dist > 0.0f) {
+            adjusted = p + toCamera * (dist * 0.0015f / dist);
+        }
+        lineVertices.push_back({adjusted, {0.0f, 1.0f, 0.0f}, {0.0f, 0.0f}, color});
+    };
+    for (const Mesh::Edge& edge : mesh.edges) {
+        const bool silhouette =
+            edge.tri1 < 0 ? frontFacing[edge.tri0] != 0
+                          : frontFacing[edge.tri0] != frontFacing[edge.tri1];
+        const bool creaseVisible = edge.crease && frontFacing[edge.tri0] != 0;
+        if (!silhouette && !creaseVisible) {
+            continue;
+        }
+        emit(worldPositions[edge.v0]);
+        emit(worldPositions[edge.v1]);
+    }
+    if (lineVertices.empty()) {
+        return;
+    }
+
+    const std::uint32_t needed = static_cast<std::uint32_t>(lineVertices.size());
+    if (needed > m_lineCapacity) {
+        m_lineCapacity = needed * 2;
+        if (!m_lineBuffer.CreateDynamic(m_graphics->GetDevice(), sizeof(Vertex),
+                                        m_lineCapacity)) {
+            return;
+        }
+    }
+    m_lineBuffer.Update(context, lineVertices.data(), needed);
+
+    SceneConstants constants;
+    constants.world = Core::Mat4Identity();
+    constants.mvp = viewProjection; // 頂点はワールド座標済み
+    constants.tint = color;
+    constants.lightDirection = {0.0f, 0.0f, 0.0f, 0.0f};
+    constants.lightColor = {0.0f, 0.0f, 0.0f, 0.0f};
+    constants.uvRepeat = 1.0f;
+    constants.alphaCutout = 0.0f;
+    constants.solidColor = 1.0f;
+    constants.padding = 0.0f;
+    m_constantBuffer.Update(context, &constants, sizeof(constants));
+    m_constantBuffer.BindVertexShader(context, 0);
+    m_constantBuffer.BindPixelShader(context, 0);
+    m_vertexShader.Bind(context);
+    m_pixelShader.Bind(context);
+    m_whiteTexture.Bind(context, 0);
+    m_lineBuffer.Bind(context);
+    context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_LINELIST);
+    context->Draw(needed, 0);
+}
+
 void SceneRenderer::DrawMesh(Mesh& mesh, const Core::Mat4& world, const Core::Mat4& viewProjection,
                              Graphics::Texture& texture, const Core::Color& tint, float uvRepeat,
                              D3D11_PRIMITIVE_TOPOLOGY topology, bool useSubMeshTextures,
-                             bool transparentPass, float outlineWidth) {
+                             bool transparentPass) {
     ID3D11DeviceContext* context = m_graphics->GetContext();
 
     SceneConstants constants;
     constants.world = world;
-    constants.viewProjection = viewProjection;
     constants.mvp = Core::Mat4Multiply(world, viewProjection);
     constants.tint = tint;
     constants.uvRepeat = uvRepeat;
     constants.alphaCutout = 0.0f;
-    constants.outlineWidth = outlineWidth;
+    constants.solidColor = 0.0f;
     constants.padding = 0.0f;
     // ライト定数は Render() がシーンから設定した現在値を使う。
     constants.lightDirection = m_lightDirection;
@@ -648,13 +817,6 @@ void SceneRenderer::DrawMesh(Mesh& mesh, const Core::Mat4& world, const Core::Ma
     mesh.vertexBuffer.Bind(context);
     mesh.indexBuffer.Bind(context);
     context->IASetPrimitiveTopology(topology);
-    if (outlineWidth > 0.0f) {
-        // 輪郭: 表面を消して膨らませた裏面だけを描く（シルエットに沿った線になる）。
-        context->RSSetState(m_outlineRasterizerState.Get());
-        context->DrawIndexed(mesh.indexBuffer.GetCount(), 0, 0);
-        context->RSSetState(nullptr);
-        return;
-    }
     if (useSubMeshTextures && !mesh.subMeshes.empty()) {
         // サブメッシュごとにテクスチャを切り替えて描く。
         for (Mesh::SubMesh& subMesh : mesh.subMeshes) {
@@ -1026,7 +1188,7 @@ void SceneRenderer::Render(const Scene& scene, const Core::Mat4& view,
         if (const Entity* selected = scene.FindEntity(selectedId)) {
             Core::Mat4 world = scene.GetWorldMatrix(*selected);
             if (selected->meshRenderer) {
-                // メッシュの見た目（シルエット）に沿った輪郭線を描く。
+                // メッシュの見た目に沿った輪郭線（シルエット＋稜線）を描く。
                 Mesh* mesh = &m_cubeMesh;
                 switch (selected->meshRenderer->mesh) {
                 case MeshType::Cube: mesh = &m_cubeMesh; break;
@@ -1037,19 +1199,8 @@ void SceneRenderer::Render(const Scene& scene, const Core::Mat4& view,
                     mesh = &GetModelMesh(selected->meshRenderer->modelPath);
                     break;
                 }
-                const Core::Vec3 cameraPosition{
-                    -(view.m[3][0] * view.m[0][0] + view.m[3][1] * view.m[1][0] +
-                      view.m[3][2] * view.m[2][0]),
-                    -(view.m[3][0] * view.m[0][1] + view.m[3][1] * view.m[1][1] +
-                      view.m[3][2] * view.m[2][1]),
-                    -(view.m[3][0] * view.m[0][2] + view.m[3][1] * view.m[1][2] +
-                      view.m[3][2] * view.m[2][2])};
-                const Core::Vec3 toEntity = scene.GetWorldPosition(*selected) - cameraPosition;
-                const float distance = std::sqrt(Core::Vec3Dot(toEntity, toEntity));
-                const float outlineWidth = std::max(distance * 0.004f, 0.002f);
-                DrawMesh(*mesh, world, viewProjection, m_whiteTexture,
-                         {1.0f, 0.85f, 0.25f, 1.0f}, 1.0f,
-                         D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST, false, false, outlineWidth);
+                DrawSelectionOutline(*mesh, world, view, viewProjection,
+                                     {1.0f, 0.85f, 0.25f, 1.0f});
             } else if (selected->spriteRenderer) {
                 // スプライトは四角形の大きさに合わせた薄い枠にする。
                 world = Core::Mat4Multiply(
@@ -1201,7 +1352,8 @@ SceneRenderer::Mesh& SceneRenderer::GetModelMesh(const std::string& relativePath
         vertices.push_back({v.position, v.normal, v.uv, v.color});
     }
     Mesh mesh;
-    if (!CreateMesh(*m_graphics, vertices, indices, mesh.vertexBuffer, mesh.indexBuffer)) {
+    if (!CreateMesh(*m_graphics, vertices, indices, mesh.vertexBuffer, mesh.indexBuffer,
+                    &mesh.cpuPositions, &mesh.cpuIndices)) {
         Core::LogError("Model buffer creation failed: " + relativePath);
         m_failedAssets.insert(relativePath);
         return m_cubeMesh;
@@ -1237,6 +1389,7 @@ SceneRenderer::Mesh& SceneRenderer::GetModelMesh(const std::string& relativePath
         }
         mesh.subMeshes.push_back(std::move(subMesh));
     }
+    BuildEdges(mesh);
     return m_modelCache.emplace(relativePath, std::move(mesh)).first->second;
 }
 

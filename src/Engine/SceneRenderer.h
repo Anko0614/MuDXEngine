@@ -49,6 +49,17 @@ private:
         Graphics::VertexBuffer vertexBuffer;
         Graphics::IndexBuffer indexBuffer;
         std::vector<SubMesh> subMeshes;
+        // 輪郭線（シルエット）計算用のCPU側ジオメトリ。
+        struct Edge {
+            std::uint32_t v0 = 0;
+            std::uint32_t v1 = 0;
+            std::int32_t tri0 = -1;
+            std::int32_t tri1 = -1;
+            bool crease = false; // 面の角度が大きい稜線
+        };
+        std::vector<Core::Vec3> cpuPositions;
+        std::vector<std::uint32_t> cpuIndices;
+        std::vector<Edge> edges;
     };
 
     // useSubMeshTextures が true の場合、サブメッシュごとのテクスチャで描く
@@ -57,7 +68,12 @@ private:
     void DrawMesh(Mesh& mesh, const Core::Mat4& world, const Core::Mat4& viewProjection,
                   Graphics::Texture& texture, const Core::Color& tint, float uvRepeat,
                   D3D11_PRIMITIVE_TOPOLOGY topology, bool useSubMeshTextures = false,
-                  bool transparentPass = false, float outlineWidth = 0.0f);
+                  bool transparentPass = false);
+    // メッシュの見た目に沿った輪郭線（シルエット＋稜線）を線で描く。
+    void DrawSelectionOutline(Mesh& mesh, const Core::Mat4& world, const Core::Mat4& view,
+                              const Core::Mat4& viewProjection, const Core::Color& color);
+    // CPU側ジオメトリから辺の隣接情報を作る。
+    static void BuildEdges(Mesh& mesh);
     // サブメッシュのアルファ描画方式をテクスチャのアルファ統計から決める。
     // 0: 不透明、1: 切り抜き、2: 半透明ブレンド。
     int SubMeshAlphaMode(Mesh::SubMesh& subMesh, Graphics::Texture& fallbackTexture);
@@ -101,7 +117,8 @@ private:
     Graphics::IndexBuffer m_particleIndexBuffer;
     Microsoft::WRL::ComPtr<ID3D11DepthStencilState> m_spriteDepthState;
     Microsoft::WRL::ComPtr<ID3D11RasterizerState> m_spriteRasterizerState;
-    Microsoft::WRL::ComPtr<ID3D11RasterizerState> m_outlineRasterizerState;
+    Graphics::VertexBuffer m_lineBuffer;
+    std::uint32_t m_lineCapacity = 0;
 
     Mesh m_cubeMesh;
     Mesh m_planeMesh;
