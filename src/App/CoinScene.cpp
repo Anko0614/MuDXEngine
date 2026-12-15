@@ -488,6 +488,9 @@ void CoinScene::Render() {
     m_vertexShader.Bind(context);
     m_pixelShader.Bind(context);
     m_constantBuffer.BindVertexShader(context, 0);
+    // ピクセルシェーダも tint を使うため、定数バッファをピクセルシェーダ側にも
+    // バインドする（未バインドだと tint がゼロになり画面が真っ黒になる）。
+    m_constantBuffer.BindPixelShader(context, 0);
     context->PSSetSamplers(0, 1, m_samplerState.GetAddressOf());
     context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 

@@ -89,4 +89,8 @@ void ConstantBuffer::BindVertexShader(ID3D11DeviceContext* context, std::uint32_
     context->VSSetConstantBuffers(slot, 1, m_buffer.GetAddressOf());
 }
 
+void ConstantBuffer::BindPixelShader(ID3D11DeviceContext* context, std::uint32_t slot) const {
+    context->PSSetConstantBuffers(slot, 1, m_buffer.GetAddressOf());
+}
+
 } // namespace MuDX::Graphics
