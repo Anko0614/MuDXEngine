@@ -83,7 +83,10 @@ public static unsafe class Host
             UnloadScriptsInternal();
             string assemblyPath = Native.FromUtf8(assemblyPathUtf8);
             _context = new ScriptLoadContext();
-            Assembly assembly = _context.LoadFromAssemblyPath(assemblyPath);
+            // ファイルを直接マップすると、シーン遷移時の再コンパイルで同じファイルを
+            // 上書きできなくなるため、バイト列から読み込む。
+            byte[] assemblyBytes = File.ReadAllBytes(assemblyPath);
+            Assembly assembly = _context.LoadFromStream(new MemoryStream(assemblyBytes));
             _behaviourTypes = new Dictionary<string, Type>();
             foreach (Type type in assembly.GetTypes())
             {

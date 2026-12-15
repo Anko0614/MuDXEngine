@@ -125,6 +125,7 @@
     <ClCompile Include="src\Engine\Scene.cpp" />
     <ClCompile Include="src\Engine\SceneRenderer.cpp" />
     <ClCompile Include="src\Engine\ScriptSystem.cpp" />
+    <ClCompile Include="src\Engine\Project.cpp" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="src\Core\Log.h" />
@@ -143,6 +144,7 @@
     <ClInclude Include="src\Engine\Scene.h" />
     <ClInclude Include="src\Engine\SceneRenderer.h" />
     <ClInclude Include="src\Engine\ScriptSystem.h" />
+    <ClInclude Include="src\Engine\Project.h" />
     <ClInclude Include="third_party\nlohmann\json.hpp" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />

@@ -1,0 +1,71 @@
+{
+  "entities": [
+    {
+      "camera": {
+        "fovY": 1.0471974611282349,
+        "isMain": true,
+        "orthoHalfHeight": 5.0,
+        "orthographic": true
+      },
+      "id": 1,
+      "name": "Main Camera",
+      "parent": 0,
+      "position": [
+        0.0,
+        3.0,
+        -8.0
+      ],
+      "rotation": [
+        0.25999999046325684,
+        0.0,
+        0.0
+      ],
+      "scale": [
+        1.0,
+        1.0,
+        1.0
+      ]
+    },
+    {
+      "id": 2,
+      "name": "Clear Panel",
+      "parent": 0,
+      "position": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "scale": [
+        1.0,
+        1.0,
+        1.0
+      ],
+      "script": {
+        "path": "assets/Clear.cs"
+      },
+      "sprite": {
+        "color": [
+          0.30000001192092896,
+          0.8999999761581421,
+          0.4000000059604645,
+          1.0
+        ],
+        "flipX": false,
+        "flipY": false,
+        "size": [
+          6.0,
+          3.0
+        ],
+        "sortingOrder": 0,
+        "texture": ""
+      }
+    }
+  ],
+  "name": "Clear",
+  "version": 4
+}

@@ -63,6 +63,7 @@ struct NativeApiTable {
     int (MUDX_CDECL* IsKeyDown)(int);
     int (MUDX_CDECL* IsKeyPressed)(int);
     int (MUDX_CDECL* IsMouseDown)(int);
+    void (MUDX_CDECL* LoadScene)(const char*);
 };
 
 // ネイティブAPIが参照する実行中コンテキスト（単一スレッドのゲームループ前提）。
@@ -70,6 +71,8 @@ struct ScriptContext {
     Scene* scene = nullptr;
     const Platform::Input* input = nullptr;
     std::vector<std::uint32_t>* pendingDestroy = nullptr;
+    std::string* pendingSceneLoad = nullptr;
+    bool* hasPendingSceneLoad = nullptr;
 };
 
 ScriptContext g_context;
@@ -240,6 +243,13 @@ int MUDX_CDECL NativeIsKeyPressed(int code) {
     return QueryKey(code, true) ? 1 : 0;
 }
 
+void MUDX_CDECL NativeLoadScene(const char* path) {
+    if (g_context.pendingSceneLoad && g_context.hasPendingSceneLoad) {
+        *g_context.pendingSceneLoad = path ? path : "";
+        *g_context.hasPendingSceneLoad = true;
+    }
+}
+
 int MUDX_CDECL NativeIsMouseDown(int code) {
     if (!g_context.input) {
         return 0;
@@ -272,6 +282,7 @@ NativeApiTable MakeNativeApiTable() {
     table.IsKeyDown = &NativeIsKeyDown;
     table.IsKeyPressed = &NativeIsKeyPressed;
     table.IsMouseDown = &NativeIsMouseDown;
+    table.LoadScene = &NativeLoadScene;
     return table;
 }
 
@@ -650,6 +661,8 @@ struct ScriptSystem::Impl {
     Scene* scene = nullptr;
     std::vector<Instance> instances;
     std::vector<std::uint32_t> pendingDestroy;
+    std::string pendingSceneLoad;
+    bool hasPendingSceneLoad = false;
     std::uint64_t lastCompileHash = 0;
     bool scriptsLoaded = false;
 
@@ -700,14 +713,18 @@ struct ScriptSystem::Impl {
     }
 
     bool Compile(Scene& targetScene, bool failOnMissing) {
-        RuntimeHost& runtime = GetRuntimeHost();
-        if (!runtime.EnsureInitialized()) {
-            return false;
-        }
         bool hasMissing = false;
         const std::vector<std::filesystem::path> files =
             CollectScriptFiles(targetScene, hasMissing);
         if (hasMissing && failOnMissing) {
+            return false;
+        }
+        return CompileFiles(files);
+    }
+
+    bool CompileFiles(const std::vector<std::filesystem::path>& files) {
+        RuntimeHost& runtime = GetRuntimeHost();
+        if (!runtime.EnsureInitialized()) {
             return false;
         }
         if (files.empty()) {
@@ -802,6 +819,8 @@ struct ScriptSystem::Impl {
         g_context.scene = scene;
         g_context.input = input;
         g_context.pendingDestroy = &pendingDestroy;
+        g_context.pendingSceneLoad = &pendingSceneLoad;
+        g_context.hasPendingSceneLoad = &hasPendingSceneLoad;
     }
 };
 
@@ -827,10 +846,36 @@ bool ScriptSystem::CompileScripts(Scene& scene) {
     return m_impl->Compile(scene, true);
 }
 
-void ScriptSystem::Start(Scene& scene) {
+bool ScriptSystem::CompileScriptPaths(const std::vector<std::string>& relativePaths) {
+    m_impl->SetContext(nullptr);
+    std::vector<std::filesystem::path> files;
+    for (const std::string& relativePath : relativePaths) {
+        const std::filesystem::path path = m_impl->ResolveScriptPath(relativePath);
+        if (!std::filesystem::exists(path)) {
+            Core::LogError("Script file not found: " + relativePath);
+            return false;
+        }
+        if (std::find(files.begin(), files.end(), path) == files.end()) {
+            files.push_back(path);
+        }
+    }
+    return m_impl->CompileFiles(files);
+}
+
+bool ScriptSystem::ConsumeSceneLoadRequest(std::string& outPath) {
+    if (!m_impl->hasPendingSceneLoad) {
+        return false;
+    }
+    outPath = m_impl->pendingSceneLoad;
+    m_impl->pendingSceneLoad.clear();
+    m_impl->hasPendingSceneLoad = false;
+    return true;
+}
+
+void ScriptSystem::Start(Scene& scene, const Platform::Input* input) {
     Stop();
     m_impl->scene = &scene;
-    m_impl->SetContext(nullptr);
+    m_impl->SetContext(input);
 
     RuntimeHost& runtime = GetRuntimeHost();
     if (!runtime.EnsureInitialized()) {
@@ -925,6 +970,8 @@ void ScriptSystem::Stop() {
     m_impl->scriptsLoaded = false;
     m_impl->instances.clear();
     m_impl->pendingDestroy.clear();
+    m_impl->pendingSceneLoad.clear();
+    m_impl->hasPendingSceneLoad = false;
     m_impl->scene = nullptr;
     g_context = ScriptContext{};
 }

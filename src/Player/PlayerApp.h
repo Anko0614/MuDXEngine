@@ -10,19 +10,27 @@
 namespace MuDX::Player {
 
 // ビルドされたゲームを実行するプレイヤー。
-// 実行ファイルと同じ場所の scene.json（または引数で指定されたシーン）を読み込み、
-// メインカメラ視点で描画する。Escで終了。
+// 実行ファイルと同じ場所の project.json（プロジェクト形式）または scene.json を読み込み、
+// メインカメラ視点で描画する。スクリプトからのシーン遷移にも対応する。Escで終了。
 class PlayerApp {
 public:
-    bool Initialize(Engine::Engine& engine, const std::wstring& scenePath);
+    // baseDirectory: アセット解決の基準フォルダ（プロジェクトルート）。
+    // startScene: 基準フォルダからの相対パス。titleOverride が空ならシーン名をタイトルにする。
+    bool Initialize(Engine::Engine& engine, const std::wstring& baseDirectory,
+                    const std::string& startScene, const std::string& titleOverride);
     void Update(float deltaTime);
     void Render();
 
 private:
+    // 相対パスのシーンを読み込み、スクリプトを開始する。失敗時は false。
+    bool LoadScene(const std::string& relativePath);
+
     Engine::Engine* m_engine = nullptr;
     Engine::Scene m_scene;
     Engine::SceneRenderer m_sceneRenderer;
     Engine::ScriptSystem m_scriptSystem;
+    std::wstring m_baseDirectory;
+    std::string m_currentScenePath;
 };
 
 } // namespace MuDX::Player

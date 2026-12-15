@@ -115,6 +115,7 @@ enum class DialogKind {
     Script,
     Asset,
     Folder,
+    Project,
 };
 
 std::wstring ShowFileDialog(HWND owner, bool saveDialog, DialogKind kind,
@@ -157,6 +158,12 @@ std::wstring ShowFileDialog(HWND owner, bool saveDialog, DialogKind kind,
     } else if (kind == DialogKind::Script) {
         const COMDLG_FILTERSPEC filters[] = {
             {L"C# Script (*.cs)", L"*.cs"},
+            {L"All Files (*.*)", L"*.*"},
+        };
+        dialog->SetFileTypes(static_cast<UINT>(std::size(filters)), filters);
+    } else if (kind == DialogKind::Project) {
+        const COMDLG_FILTERSPEC filters[] = {
+            {L"MuDX Project (project.json)", L"project.json"},
             {L"All Files (*.*)", L"*.*"},
         };
         dialog->SetFileTypes(static_cast<UINT>(std::size(filters)), filters);
@@ -244,6 +251,10 @@ bool IsModelPath(const std::string& path) {
 
 bool IsScriptPath(const std::string& path) {
     return HasExtension(path, ".cs");
+}
+
+bool IsScenePath(const std::string& path) {
+    return HasExtension(path, ".json");
 }
 
 } // namespace
@@ -568,7 +579,40 @@ void EditorScene::Update(float deltaTime) {
         m_scriptSystem.Update(m_scene, deltaTime, m_engine->GetInput());
         m_scene.Update(deltaTime);
         m_scriptSystem.DispatchCollisions(m_scene);
+        // スクリプトからのシーン遷移要求があれば、ステップの終わりに差し替える。
+        std::string loadPath;
+        if (m_scriptSystem.ConsumeSceneLoadRequest(loadPath)) {
+            LoadSceneForPlay(loadPath);
+        }
     }
+}
+
+void EditorScene::LoadSceneForPlay(const std::string& relativePath) {
+    namespace fs = std::filesystem;
+    const std::string target = relativePath.empty() ? m_playScenePath : relativePath;
+    if (target.empty()) {
+        Core::LogError("Scene load failed: no scene path (save the scene first)");
+        return;
+    }
+    const fs::path sceneFile =
+        fs::path(GetProjectDirectory()) /
+        fs::path(std::u8string(target.begin(), target.end()));
+    std::string text;
+    if (!ReadTextFile(sceneFile.wstring(), text)) {
+        Core::LogError("Scene load failed: file not found: " + target);
+        return;
+    }
+    m_scriptSystem.Stop();
+    if (!m_scene.Deserialize(text)) {
+        // Deserialize は失敗時に元のシーンを保つため、スクリプトだけ再開する。
+        Core::LogError("Scene load failed: invalid scene file: " + target);
+        m_scriptSystem.Start(m_scene, &m_engine->GetInput());
+        return;
+    }
+    m_playScenePath = target;
+    m_selectedId = 0;
+    m_scriptSystem.Start(m_scene, &m_engine->GetInput());
+    Core::LogInfo("Editor: scene loaded for play: " + target);
 }
 
 void EditorScene::NewScene() {
@@ -602,6 +646,10 @@ void EditorScene::OpenScene() {
     if (path.empty()) {
         return;
     }
+    OpenSceneFile(path);
+}
+
+void EditorScene::OpenSceneFile(const std::wstring& path) {
     std::string text;
     if (!ReadTextFile(path, text) || !m_scene.Deserialize(text)) {
         ShowResult("Open Failed", "Could not load the scene file.");
@@ -612,6 +660,75 @@ void EditorScene::OpenScene() {
     m_selectedId = 0;
     RefreshAssetBaseDirectory();
     Core::LogInfo("Editor: scene loaded");
+}
+
+void EditorScene::NewProject() {
+    namespace fs = std::filesystem;
+    const std::wstring folder =
+        ShowFileDialog(m_engine->GetWindow().GetHandle(), false, DialogKind::Folder, L"");
+    if (folder.empty()) {
+        return;
+    }
+    const fs::path projectDir(folder);
+    std::error_code error;
+    fs::create_directories(projectDir / L"scenes", error);
+    fs::create_directories(projectDir / L"assets", error);
+
+    Engine::ProjectSettings settings;
+    settings.name = WideToUtf8(projectDir.filename().wstring());
+    if (settings.name.empty()) {
+        settings.name = "MyGame";
+    }
+    const fs::path projectFile = projectDir / L"project.json";
+    if (!Engine::SaveProjectSettings(projectFile, settings)) {
+        ShowResult("New Project Failed", "Could not write project.json.");
+        return;
+    }
+    m_projectPath = projectFile.wstring();
+    m_projectSettings = settings;
+
+    // 開始シーンとして既定シーンを作って保存する。
+    NewScene();
+    const fs::path mainScene = projectDir / L"scenes" / L"main.json";
+    if (!WriteTextFile(mainScene.wstring(), m_scene.Serialize())) {
+        ShowResult("New Project Failed", "Could not write the start scene.");
+        return;
+    }
+    m_scenePath = mainScene.wstring();
+    m_savedJson = m_scene.Serialize();
+    RefreshAssetBaseDirectory();
+    Core::LogInfo("Editor: project created");
+    ShowResult("Project Created",
+               "The project was created with scenes/main.json as the start scene.\n"
+               "Add scenes under scenes/ and assets under assets/.");
+}
+
+void EditorScene::OpenProject() {
+    namespace fs = std::filesystem;
+    const std::wstring path =
+        ShowFileDialog(m_engine->GetWindow().GetHandle(), false, DialogKind::Project, L"");
+    if (path.empty()) {
+        return;
+    }
+    Engine::ProjectSettings settings;
+    if (!Engine::LoadProjectSettings(fs::path(path), settings)) {
+        ShowResult("Open Project Failed", "Could not load project.json.");
+        return;
+    }
+    m_projectPath = path;
+    m_projectSettings = settings;
+    RefreshAssetBaseDirectory();
+    Core::LogInfo("Editor: project opened");
+
+    const fs::path startScene =
+        fs::path(GetProjectDirectory()) /
+        fs::path(std::u8string(settings.startScene.begin(), settings.startScene.end()));
+    if (fs::exists(startScene)) {
+        OpenSceneFile(startScene.wstring());
+    } else {
+        NewScene();
+        Core::LogError("Editor: start scene not found: " + settings.startScene);
+    }
 }
 
 void EditorScene::SaveScene(bool saveAs) {
@@ -635,6 +752,7 @@ void EditorScene::SaveScene(bool saveAs) {
 }
 
 void EditorScene::BuildGame() {
+    namespace fs = std::filesystem;
     const std::wstring folder =
         ShowFileDialog(m_engine->GetWindow().GetHandle(), false, DialogKind::Folder, L"");
     if (folder.empty()) {
@@ -642,37 +760,105 @@ void EditorScene::BuildGame() {
     }
 
     const std::wstring playerSource = GetExeDirectory() + L"\\MuDXPlayer.exe";
-    if (!std::filesystem::exists(std::filesystem::path(playerSource))) {
+    if (!fs::exists(fs::path(playerSource))) {
         ShowResult("Build Failed",
                    "MuDXPlayer.exe was not found next to the editor.\n"
                    "Build the whole solution (MuDXPlayer project) first.");
         return;
     }
 
-    const std::wstring scenePath = folder + L"\\scene.json";
-    if (!WriteTextFile(scenePath, m_scene.Serialize())) {
-        ShowResult("Build Failed", "Could not write scene.json to the output folder.");
-        return;
+    const fs::path outputDir(folder);
+    const fs::path projectDir(GetProjectDirectory());
+    const bool projectMode = !m_projectPath.empty();
+
+    // ビルド対象シーンと、参照アセット・スクリプトを集める。
+    std::set<std::string> assetPaths;
+    std::vector<std::string> scriptPaths;
+    const auto collectFromScene = [&assetPaths, &scriptPaths](const Engine::Scene& scene) {
+        for (const Engine::Entity& entity : scene.GetEntities()) {
+            if (entity.meshRenderer) {
+                if (!entity.meshRenderer->texturePath.empty()) {
+                    assetPaths.insert(entity.meshRenderer->texturePath);
+                }
+                if (!entity.meshRenderer->modelPath.empty()) {
+                    assetPaths.insert(entity.meshRenderer->modelPath);
+                }
+            }
+            if (entity.spriteRenderer && !entity.spriteRenderer->texturePath.empty()) {
+                assetPaths.insert(entity.spriteRenderer->texturePath);
+            }
+            if (entity.script && !entity.script->scriptPath.empty()) {
+                scriptPaths.push_back(entity.script->scriptPath);
+            }
+        }
+    };
+
+    std::vector<fs::path> sceneFiles;
+    if (projectMode) {
+        // 未保存の変更がある場合は、現在のシーンを保存してから集める。
+        if (!m_scenePath.empty() && m_scene.Serialize() != m_savedJson) {
+            SaveScene(false);
+        }
+        std::error_code error;
+        const fs::path scenesDir = projectDir / L"scenes";
+        for (const fs::directory_entry& entry : fs::directory_iterator(scenesDir, error)) {
+            if (entry.is_regular_file() && entry.path().extension() == L".json") {
+                sceneFiles.push_back(entry.path());
+            }
+        }
+        if (sceneFiles.empty()) {
+            ShowResult("Build Failed", "No scene files were found in the project's scenes folder.");
+            return;
+        }
+        for (const fs::path& sceneFile : sceneFiles) {
+            std::string text;
+            Engine::Scene parsed;
+            if (ReadTextFile(sceneFile.wstring(), text) && parsed.Deserialize(text)) {
+                collectFromScene(parsed);
+            } else {
+                Core::LogError("Build: could not parse scene file: " +
+                               WideToUtf8(sceneFile.filename().wstring()));
+            }
+        }
+    } else {
+        collectFromScene(m_scene);
     }
 
-    const std::wstring exePath = folder + L"\\" + SanitizeFileName(m_scene.name) + L".exe";
-    if (!CopyFileW(playerSource.c_str(), exePath.c_str(), FALSE)) {
+    // 実行ファイルとシーン（プロジェクト形式では project.json と scenes/）を出力する。
+    const std::wstring exeName =
+        projectMode ? SanitizeFileName(m_projectSettings.name) : SanitizeFileName(m_scene.name);
+    if (!CopyFileW(playerSource.c_str(), (outputDir / (exeName + L".exe")).wstring().c_str(),
+                   FALSE)) {
         ShowResult("Build Failed", "Could not copy the player executable.");
         return;
     }
-
-    // C#スクリプトをコンパイルし、実行に必要なファイルを同梱する。
-    namespace fs = std::filesystem;
-    const fs::path outputDir(folder);
-    bool hasScripts = false;
-    for (const Engine::Entity& entity : m_scene.GetEntities()) {
-        if (entity.script && !entity.script->scriptPath.empty()) {
-            hasScripts = true;
-            break;
+    if (projectMode) {
+        if (!CopyFileW(m_projectPath.c_str(), (outputDir / L"project.json").wstring().c_str(),
+                       FALSE)) {
+            ShowResult("Build Failed", "Could not copy project.json.");
+            return;
+        }
+        std::error_code error;
+        fs::create_directories(outputDir / L"scenes", error);
+        for (const fs::path& sceneFile : sceneFiles) {
+            if (!CopyFileW(sceneFile.wstring().c_str(),
+                           (outputDir / L"scenes" / sceneFile.filename()).wstring().c_str(),
+                           FALSE)) {
+                ShowResult("Build Failed", "Could not copy a scene file.");
+                return;
+            }
+        }
+    } else {
+        if (!WriteTextFile((outputDir / L"scene.json").wstring(), m_scene.Serialize())) {
+            ShowResult("Build Failed", "Could not write scene.json to the output folder.");
+            return;
         }
     }
+
+    // C#スクリプトをコンパイルし、実行に必要なファイルを同梱する。
+    const bool hasScripts = !scriptPaths.empty();
     if (hasScripts) {
-        if (!m_scriptSystem.CompileScripts(m_scene)) {
+        if (!m_scriptSystem.CompileScriptPaths(scriptPaths)) {
             ShowResult("Build Failed",
                        "C# script compilation failed. See the Console for details.");
             return;
@@ -704,28 +890,12 @@ void EditorScene::BuildGame() {
         }
     }
 
-    // シーンが参照するアセットを相対パスを保ってコピーする（.csはコンパイル済みDLLで代替）。
-    const fs::path sceneDir(GetSceneDirectory());
-    std::set<std::string> assetPaths;
-    for (const Engine::Entity& entity : m_scene.GetEntities()) {
-        if (entity.meshRenderer) {
-            if (!entity.meshRenderer->texturePath.empty()) {
-                assetPaths.insert(entity.meshRenderer->texturePath);
-            }
-            if (!entity.meshRenderer->modelPath.empty()) {
-                assetPaths.insert(entity.meshRenderer->modelPath);
-            }
-        }
-        if (entity.spriteRenderer && !entity.spriteRenderer->texturePath.empty()) {
-            assetPaths.insert(entity.spriteRenderer->texturePath);
-        }
-    }
+    // 参照アセットを相対パスを保ってコピーする（.csはコンパイル済みDLLで代替）。
     int copiedAssets = 0;
     int failedAssets = 0;
     for (const std::string& relativePath : assetPaths) {
-        const fs::path relative(
-            std::u8string(relativePath.begin(), relativePath.end()));
-        const fs::path source = sceneDir / relative;
+        const fs::path relative(std::u8string(relativePath.begin(), relativePath.end()));
+        const fs::path source = projectDir / relative;
         const fs::path destination = outputDir / relative;
         std::error_code error;
         fs::create_directories(destination.parent_path(), error);
@@ -740,9 +910,13 @@ void EditorScene::BuildGame() {
     Core::LogInfo("Editor: game built");
     std::string message =
         "The game was built to the selected folder.\n"
-        "Run the .exe there to play. scene.json and assets must stay next to it.\n"
+        "Run the .exe there to play. Keep the other files next to it.\n"
         "Assets copied: " +
         std::to_string(copiedAssets);
+    if (projectMode) {
+        message += "\nScenes: " + std::to_string(sceneFiles.size()) +
+                   " (starts from " + m_projectSettings.startScene + ")";
+    }
     if (hasScripts) {
         message += "\nThis game uses C# scripts, so the .NET 8 runtime is required to run it.";
     }
@@ -753,9 +927,20 @@ void EditorScene::BuildGame() {
 }
 
 void EditorScene::StartPlay() {
+    namespace fs = std::filesystem;
     m_playSnapshot = m_scene.Serialize();
     m_playing = true;
-    m_scriptSystem.Start(m_scene);
+    // 現在のシーンの相対パスを覚えておく（Scene.Reload と遷移の基準）。
+    m_playScenePath.clear();
+    if (!m_scenePath.empty()) {
+        std::error_code error;
+        const fs::path relative =
+            fs::relative(fs::path(m_scenePath), fs::path(GetProjectDirectory()), error);
+        if (!error && !relative.empty() && relative.native().rfind(L"..", 0) != 0) {
+            m_playScenePath = WideToUtf8(relative.generic_wstring());
+        }
+    }
+    m_scriptSystem.Start(m_scene, &m_engine->GetInput());
     Core::LogInfo("Editor: play started");
 }
 
@@ -782,15 +967,22 @@ std::wstring EditorScene::GetSceneDirectory() const {
     return GetExeDirectory();
 }
 
+std::wstring EditorScene::GetProjectDirectory() const {
+    if (!m_projectPath.empty()) {
+        return std::filesystem::path(m_projectPath).parent_path().wstring();
+    }
+    return GetSceneDirectory();
+}
+
 void EditorScene::RefreshAssetBaseDirectory() {
-    m_sceneRenderer.SetAssetBaseDirectory(GetSceneDirectory());
-    m_scriptSystem.SetAssetBaseDirectory(GetSceneDirectory());
+    m_sceneRenderer.SetAssetBaseDirectory(GetProjectDirectory());
+    m_scriptSystem.SetAssetBaseDirectory(GetProjectDirectory());
 }
 
 std::string EditorScene::ImportAssetFile(const std::wstring& sourcePath) {
     namespace fs = std::filesystem;
     const fs::path source(sourcePath);
-    const fs::path sceneDir(GetSceneDirectory());
+    const fs::path sceneDir(GetProjectDirectory());
 
     // シーンフォルダ配下なら、そのまま相対パスで参照する。
     std::error_code error;
@@ -848,6 +1040,17 @@ void EditorScene::CreateEntityFromAsset(const std::string& relativePath) {
 }
 
 void EditorScene::ApplyAssetDrop(const std::string& relativePath, bool createEntity) {
+    // シーンファイルのドロップは、そのシーンを開く。
+    if (IsScenePath(relativePath)) {
+        if (!m_playing) {
+            namespace fs = std::filesystem;
+            const fs::path sceneFile =
+                fs::path(GetProjectDirectory()) /
+                fs::path(std::u8string(relativePath.begin(), relativePath.end()));
+            OpenSceneFile(sceneFile.wstring());
+        }
+        return;
+    }
     if (createEntity) {
         CreateEntityFromAsset(relativePath);
         return;
@@ -888,7 +1091,7 @@ void EditorScene::ApplyAssetDrop(const std::string& relativePath, bool createEnt
 
 void EditorScene::CreateScriptForEntity(Engine::Entity& entity) {
     namespace fs = std::filesystem;
-    const fs::path assetsDir = fs::path(GetSceneDirectory()) / L"assets";
+    const fs::path assetsDir = fs::path(GetProjectDirectory()) / L"assets";
     std::error_code error;
     fs::create_directories(assetsDir, error);
 
@@ -953,7 +1156,7 @@ void EditorScene::CreateScriptForEntity(Engine::Entity& entity) {
         return;
     }
     Engine::ScriptComponent script;
-    script.scriptPath = WideToUtf8(fs::relative(destination, fs::path(GetSceneDirectory()), error)
+    script.scriptPath = WideToUtf8(fs::relative(destination, fs::path(GetProjectDirectory()), error)
                                        .generic_wstring());
     entity.script = script;
     Core::LogInfo("Editor: script created");
@@ -962,7 +1165,7 @@ void EditorScene::CreateScriptForEntity(Engine::Entity& entity) {
 
 void EditorScene::OpenScriptFile(const std::string& relativePath) {
     const std::filesystem::path path =
-        std::filesystem::path(GetSceneDirectory()) /
+        std::filesystem::path(GetProjectDirectory()) /
         std::filesystem::path(std::u8string(relativePath.begin(), relativePath.end()));
     const auto result = reinterpret_cast<std::intptr_t>(
         ShellExecuteW(nullptr, L"open", path.wstring().c_str(), nullptr, nullptr, SW_SHOWNORMAL));
@@ -1037,6 +1240,13 @@ void EditorScene::DrawMenuBar() {
         if (ImGui::BeginMenu("File")) {
             // Play中の編集・保存はStopで破棄されるため、ファイル操作を無効化する。
             ImGui::BeginDisabled(m_playing);
+            if (ImGui::MenuItem("New Project...")) {
+                NewProject();
+            }
+            if (ImGui::MenuItem("Open Project...")) {
+                OpenProject();
+            }
+            ImGui::Separator();
             if (ImGui::MenuItem("New Scene")) {
                 NewScene();
             }
@@ -1048,6 +1258,26 @@ void EditorScene::DrawMenuBar() {
             }
             if (ImGui::MenuItem("Save Scene As...")) {
                 SaveScene(true);
+            }
+            if (!m_projectPath.empty()) {
+                if (ImGui::MenuItem("Set Current Scene as Start Scene")) {
+                    namespace fs = std::filesystem;
+                    std::error_code error;
+                    const fs::path relative = fs::relative(
+                        fs::path(m_scenePath), fs::path(GetProjectDirectory()), error);
+                    if (!m_scenePath.empty() && !error && !relative.empty() &&
+                        relative.native().rfind(L"..", 0) != 0) {
+                        m_projectSettings.startScene = WideToUtf8(relative.generic_wstring());
+                        if (Engine::SaveProjectSettings(fs::path(m_projectPath),
+                                                        m_projectSettings)) {
+                            Core::LogInfo("Editor: start scene set to " +
+                                          m_projectSettings.startScene);
+                        }
+                    } else {
+                        ShowResult("Set Start Scene Failed",
+                                   "Save the scene inside the project folder first.");
+                    }
+                }
             }
             ImGui::Separator();
             if (ImGui::MenuItem("Build Game...")) {
@@ -1219,7 +1449,7 @@ void EditorScene::DrawProjectPanel() {
     namespace fs = std::filesystem;
     ImGui::Begin("Project");
 
-    const fs::path sceneDir(GetSceneDirectory());
+    const fs::path sceneDir(GetProjectDirectory());
     const fs::path assetsDir = sceneDir / L"assets";
 
     if (ImGui::Button("Import Asset...")) {
@@ -1230,8 +1460,35 @@ void EditorScene::DrawProjectPanel() {
         }
     }
     ImGui::SameLine();
-    ImGui::TextDisabled("assets/ under the scene folder");
+    ImGui::TextDisabled(m_projectPath.empty() ? "assets/ under the scene folder"
+                                              : "project assets/");
     ImGui::Separator();
+
+    // プロジェクトのシーン一覧（ダブルクリックで開く。開始シーンには印を付ける）。
+    if (!m_projectPath.empty()) {
+        ImGui::TextDisabled("Scenes");
+        const fs::path scenesDir = sceneDir / L"scenes";
+        std::error_code error;
+        for (const fs::directory_entry& entry : fs::directory_iterator(scenesDir, error)) {
+            if (!entry.is_regular_file() || entry.path().extension() != L".json") {
+                continue;
+            }
+            const std::string relative =
+                WideToUtf8(fs::relative(entry.path(), sceneDir).generic_wstring());
+            const std::string label = relative == m_projectSettings.startScene
+                                          ? relative + "  (start)"
+                                          : relative;
+            ImGui::PushID(relative.c_str());
+            ImGui::Selectable(label.c_str());
+            if (!m_playing && ImGui::IsItemHovered() &&
+                ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+                OpenSceneFile(entry.path().wstring());
+            }
+            ImGui::PopID();
+        }
+        ImGui::Separator();
+        ImGui::TextDisabled("Assets");
+    }
 
     if (!fs::exists(assetsDir)) {
         ImGui::TextDisabled("No assets folder yet. Import a texture or OBJ model.");
@@ -1641,7 +1898,11 @@ void EditorScene::DrawResultPopup() {
 void EditorScene::UpdateWindowTitle() {
     // Play中は回転などで常に変化するため、未保存判定はしない。
     const bool dirty = !m_playing && m_scene.Serialize() != m_savedJson;
-    std::string title = "MuDX Editor - " + m_scene.name;
+    std::string title = "MuDX Editor - ";
+    if (!m_projectPath.empty()) {
+        title += m_projectSettings.name + " / ";
+    }
+    title += m_scene.name;
     if (dirty) {
         title += " *";
     }

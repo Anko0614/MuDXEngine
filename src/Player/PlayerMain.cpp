@@ -15,6 +15,7 @@
 
 #include "../Core/Log.h"
 #include "../Engine/Engine.h"
+#include "../Engine/Project.h"
 #include "PlayerApp.h"
 
 namespace {
@@ -39,12 +40,24 @@ std::wstring AnsiToWide(const char* text) {
 } // namespace
 
 int main(int argc, char* argv[]) {
+    const std::wstring exeDirectory = GetExeDirectory();
+
+    // プロジェクト形式（project.json）があれば、名前・ウィンドウサイズ・開始シーンを使う。
+    MuDX::Engine::ProjectSettings project;
+    const bool projectMode = argc <= 1 &&
+                             MuDX::Engine::LoadProjectSettings(
+                                 std::filesystem::path(exeDirectory) / L"project.json", project);
+
     MuDX::Engine::EngineConfig config;
     config.title = L"MuDX Game";
     config.width = 1280;
     config.height = 720;
     config.clearColor = {0.05f, 0.06f, 0.10f, 1.0f};
     config.exitOnEscape = true;
+    if (projectMode) {
+        config.width = project.windowWidth;
+        config.height = project.windowHeight;
+    }
 
     MuDX::Engine::Engine engine;
     if (!engine.Initialize(config)) {
@@ -52,11 +65,21 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
-    const std::wstring scenePath =
-        argc > 1 ? AnsiToWide(argv[1]) : GetExeDirectory() + L"\\scene.json";
+    std::wstring baseDirectory = exeDirectory;
+    std::string startScene = "scene.json";
+    std::string titleOverride;
+    if (argc > 1) {
+        // 引数でシーンが指定された場合は、そのフォルダを基準にする。
+        const std::filesystem::path scenePath(AnsiToWide(argv[1]));
+        baseDirectory = scenePath.parent_path().wstring();
+        startScene = scenePath.filename().string();
+    } else if (projectMode) {
+        startScene = project.startScene;
+        titleOverride = project.name;
+    }
 
     MuDX::Player::PlayerApp player;
-    if (!player.Initialize(engine, scenePath)) {
+    if (!player.Initialize(engine, baseDirectory, startScene, titleOverride)) {
         MuDX::Core::LogError("Player initialization failed");
         return 1;
     }
