@@ -11,13 +11,18 @@ namespace MuDX::Graphics {
 class VertexBuffer {
 public:
     bool Create(ID3D11Device* device, const void* data, std::uint32_t stride, std::uint32_t count);
+    // 毎フレーム書き換える動的バッファ（パーティクルなど）。
+    bool CreateDynamic(ID3D11Device* device, std::uint32_t stride, std::uint32_t capacity);
+    void Update(ID3D11DeviceContext* context, const void* data, std::uint32_t count);
     void Bind(ID3D11DeviceContext* context) const;
     std::uint32_t GetCount() const { return m_count; }
+    std::uint32_t GetCapacity() const { return m_capacity; }
 
 private:
     Microsoft::WRL::ComPtr<ID3D11Buffer> m_buffer;
     std::uint32_t m_stride = 0;
     std::uint32_t m_count = 0;
+    std::uint32_t m_capacity = 0;
 };
 
 // インデックスバッファ。頂点の描画順を指定する（32bitインデックス）。

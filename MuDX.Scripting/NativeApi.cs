@@ -46,6 +46,8 @@ internal unsafe struct NativeApiTable
     public delegate* unmanaged[Cdecl]<byte*, float, int, float, void> PlaySound;
     public delegate* unmanaged[Cdecl]<void> StopAllSounds;
     public delegate* unmanaged[Cdecl]<float, void> SetMasterVolume;
+    public delegate* unmanaged[Cdecl]<uint, int, void> EmitParticles;
+    public delegate* unmanaged[Cdecl]<uint, int, void> SetParticleEmission;
 }
 
 /// <summary>ネイティブAPIへのアクセス口。Host.Initialize でテーブルを受け取る。</summary>
@@ -183,6 +185,18 @@ internal static unsafe class Native
     {
         if (_api == null) return;
         _api->SetMasterVolume(volume);
+    }
+
+    public static void EmitParticles(uint id, int count)
+    {
+        if (_api == null) return;
+        _api->EmitParticles(id, count);
+    }
+
+    public static void SetParticleEmission(uint id, bool enabled)
+    {
+        if (_api == null) return;
+        _api->SetParticleEmission(id, enabled ? 1 : 0);
     }
 
     public static string FromUtf8(byte* text)

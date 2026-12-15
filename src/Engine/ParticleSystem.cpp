@@ -1,0 +1,185 @@
+#include "ParticleSystem.h"
+
+#include <algorithm>
+#include <cmath>
+
+namespace MuDX::Engine {
+
+namespace {
+
+float RandomRange(std::mt19937& random, float minValue, float maxValue) {
+    std::uniform_real_distribution<float> distribution(minValue, maxValue);
+    return distribution(random);
+}
+
+Core::Color LerpColor(const Core::Color& a, const Core::Color& b, float t) {
+    return {a.r + (b.r - a.r) * t, a.g + (b.g - a.g) * t, a.b + (b.b - a.b) * t,
+            a.a + (b.a - a.a) * t};
+}
+
+} // namespace
+
+ParticleSystem::EmitterState& ParticleSystem::GetState(std::uint32_t entityId) {
+    auto it = m_states.find(entityId);
+    if (it == m_states.end()) {
+        it = m_states.emplace(entityId, EmitterState{}).first;
+        it->second.random.seed(12345u + entityId * 2654435761u);
+    }
+    return it->second;
+}
+
+void ParticleSystem::Reset() {
+    m_states.clear();
+}
+
+void ParticleSystem::StartScene(const Scene& scene) {
+    Reset();
+    for (const Entity& entity : scene.GetEntities()) {
+        if (!entity.particleEmitter) {
+            continue;
+        }
+        EmitterState& state = GetState(entity.id);
+        state.started = true;
+        if (entity.particleEmitter->playOnStart) {
+            state.emitting = entity.particleEmitter->loop;
+            if (entity.particleEmitter->burstCount > 0) {
+                EmitBurst(scene, entity, state, entity.particleEmitter->burstCount);
+            }
+        }
+    }
+}
+
+void ParticleSystem::SpawnParticle(const Scene& scene, const Entity& entity, EmitterState& state) {
+    const ParticleEmitterComponent& emitter = *entity.particleEmitter;
+    if (static_cast<int>(state.particles.size()) >= emitter.maxParticles) {
+        return;
+    }
+    Particle particle;
+    particle.lifetime = RandomRange(state.random, emitter.lifetimeMin, emitter.lifetimeMax);
+    particle.rotation = RandomRange(state.random, 0.0f, 6.2831853f);
+    const float rotationSign = RandomRange(state.random, 0.0f, 1.0f) < 0.5f ? -1.0f : 1.0f;
+    particle.rotationSpeed = emitter.rotationSpeed * 0.017453292f * rotationSign;
+
+    // 方向: 基準方向をランダムな軸で spreadAngle 以内だけ傾ける。
+    Core::Vec3 direction = emitter.direction.Normalized();
+    if (Core::Vec3Dot(direction, direction) < 0.0001f) {
+        direction = {0.0f, 1.0f, 0.0f};
+    }
+    const float spreadRadians = emitter.spreadAngle * 0.017453292f;
+    if (spreadRadians > 0.0f) {
+        // 方向に直交するランダムな軸を作る。
+        Core::Vec3 randomVector{RandomRange(state.random, -1.0f, 1.0f),
+                                RandomRange(state.random, -1.0f, 1.0f),
+                                RandomRange(state.random, -1.0f, 1.0f)};
+        Core::Vec3 axis = Core::Vec3Cross(direction, randomVector);
+        if (Core::Vec3Dot(axis, axis) < 0.0001f) {
+            axis = Core::Vec3Cross(direction, {1.0f, 0.0f, 0.0f});
+        }
+        axis = axis.Normalized();
+        const float angle = RandomRange(state.random, 0.0f, spreadRadians);
+        // ロドリゲスの回転公式。
+        const float cosAngle = std::cos(angle);
+        const float sinAngle = std::sin(angle);
+        direction = direction * cosAngle + Core::Vec3Cross(axis, direction) * sinAngle +
+                    axis * (Core::Vec3Dot(axis, direction) * (1.0f - cosAngle));
+    }
+    const float speed = RandomRange(state.random, emitter.speedMin, emitter.speedMax);
+    Core::Vec3 velocity = direction * speed;
+
+    if (emitter.worldSpace) {
+        const Core::Mat4 world = scene.GetWorldMatrix(entity);
+        particle.position = Core::Mat4TransformPoint(world, {0.0f, 0.0f, 0.0f});
+        particle.velocity = Core::Mat4TransformDirection(world, velocity);
+    } else {
+        particle.position = {0.0f, 0.0f, 0.0f};
+        particle.velocity = velocity;
+    }
+    state.particles.push_back(particle);
+}
+
+void ParticleSystem::EmitBurst(const Scene& scene, const Entity& entity, EmitterState& state,
+                               int count) {
+    for (int i = 0; i < count; ++i) {
+        SpawnParticle(scene, entity, state);
+    }
+}
+
+void ParticleSystem::Emit(const Scene& scene, std::uint32_t entityId, int count) {
+    const Entity* entity = scene.FindEntity(entityId);
+    if (!entity || !entity->particleEmitter || count <= 0) {
+        return;
+    }
+    EmitterState& state = GetState(entityId);
+    state.started = true;
+    EmitBurst(scene, *entity, state, count);
+}
+
+void ParticleSystem::SetEmission(std::uint32_t entityId, bool enabled) {
+    EmitterState& state = GetState(entityId);
+    state.emitting = enabled;
+    state.started = true;
+}
+
+const std::vector<Particle>* ParticleSystem::GetParticles(std::uint32_t entityId) const {
+    const auto it = m_states.find(entityId);
+    return it == m_states.end() ? nullptr : &it->second.particles;
+}
+
+float ParticleSystem::EvaluateSize(const ParticleEmitterComponent& emitter,
+                                   const Particle& particle) {
+    const float t = particle.lifetime > 0.0f
+                        ? std::clamp(particle.age / particle.lifetime, 0.0f, 1.0f)
+                        : 1.0f;
+    return emitter.startSize + (emitter.endSize - emitter.startSize) * t;
+}
+
+Core::Color ParticleSystem::EvaluateColor(const ParticleEmitterComponent& emitter,
+                                          const Particle& particle) {
+    const float t = particle.lifetime > 0.0f
+                        ? std::clamp(particle.age / particle.lifetime, 0.0f, 1.0f)
+                        : 1.0f;
+    return LerpColor(emitter.startColor, emitter.endColor, t);
+}
+
+void ParticleSystem::Update(const Scene& scene, float deltaTime) {
+    if (deltaTime <= 0.0f) {
+        return;
+    }
+    for (const Entity& entity : scene.GetEntities()) {
+        if (!entity.particleEmitter) {
+            continue;
+        }
+        const ParticleEmitterComponent& emitter = *entity.particleEmitter;
+        EmitterState& state = GetState(entity.id);
+        if (!state.started) {
+            // StartScene を経ていない場合（エディタで新規追加直後など）は開始扱いにする。
+            state.started = true;
+            state.emitting = emitter.playOnStart && emitter.loop;
+        }
+
+        if (state.emitting && emitter.loop) {
+            state.emissionAccumulator += emitter.emissionRate * deltaTime;
+            const int count = static_cast<int>(state.emissionAccumulator);
+            if (count > 0) {
+                state.emissionAccumulator -= static_cast<float>(count);
+                EmitBurst(scene, entity, state, count);
+            }
+        }
+
+        const Core::Vec3 gravity = emitter.gravity;
+        for (Particle& particle : state.particles) {
+            particle.age += deltaTime;
+            particle.velocity = particle.velocity + gravity * deltaTime;
+            particle.position = particle.position + particle.velocity * deltaTime;
+            particle.rotation += particle.rotationSpeed * deltaTime;
+        }
+        state.particles.erase(
+            std::remove_if(state.particles.begin(), state.particles.end(),
+                           [](const Particle& particle) {
+                               return particle.age >= particle.lifetime;
+                           }),
+            state.particles.end());
+    }
+}
+
+} // namespace MuDX::Engine

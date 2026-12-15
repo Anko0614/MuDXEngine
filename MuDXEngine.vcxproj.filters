@@ -48,6 +48,9 @@
     <ClCompile Include="src\Engine\AudioSystem.cpp">
       <Filter>Engine</Filter>
     </ClCompile>
+    <ClCompile Include="src\Engine\ParticleSystem.cpp">
+      <Filter>Engine</Filter>
+    </ClCompile>
     <ClCompile Include="src\Graphics\Buffer.cpp">
       <Filter>src\Graphics</Filter>
     </ClCompile>
@@ -108,6 +111,9 @@
       <Filter>Engine</Filter>
     </ClInclude>
     <ClInclude Include="src\Engine\AudioSystem.h">
+      <Filter>Engine</Filter>
+    </ClInclude>
+    <ClInclude Include="src\Engine\ParticleSystem.h">
       <Filter>Engine</Filter>
     </ClInclude>
     <ClInclude Include="src\Graphics\Buffer.h">

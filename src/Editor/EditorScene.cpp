@@ -562,6 +562,7 @@ void EditorScene::PickEntityAtMouse() {
 }
 
 void EditorScene::FrameUpdate(float deltaTime) {
+    m_particleSystem.Update(m_scene, deltaTime);
     if (!m_initialized) {
         return;
     }
@@ -728,12 +729,14 @@ void EditorScene::LoadSceneForPlay(const std::string& relativePath) {
         Core::LogError("Scene load failed: invalid scene file: " + target);
         m_scriptSystem.Start(m_scene, &m_engine->GetInput());
     m_engine->GetAudio().PlaySceneSources(m_scene);
+    m_particleSystem.StartScene(m_scene);
         return;
     }
     m_playScenePath = target;
     m_selectedId = 0;
     m_scriptSystem.Start(m_scene, &m_engine->GetInput());
     m_engine->GetAudio().PlaySceneSources(m_scene);
+    m_particleSystem.StartScene(m_scene);
     Core::LogInfo("Editor: scene loaded for play: " + target);
 }
 
@@ -1073,6 +1076,7 @@ void EditorScene::StartPlay() {
     }
     m_scriptSystem.Start(m_scene, &m_engine->GetInput());
     m_engine->GetAudio().PlaySceneSources(m_scene);
+    m_particleSystem.StartScene(m_scene);
     Core::LogInfo("Editor: play started");
 }
 
@@ -1113,6 +1117,7 @@ void EditorScene::RefreshAssetBaseDirectory() {
     m_scriptSystem.SetAssetBaseDirectory(GetProjectDirectory());
     m_engine->GetAudio().SetAssetBaseDirectory(GetProjectDirectory());
     m_scriptSystem.SetAudioSystem(&m_engine->GetAudio());
+    m_scriptSystem.SetParticleSystem(&m_particleSystem);
 }
 
 std::string EditorScene::ImportAssetFile(const std::wstring& sourcePath) {
@@ -1506,6 +1511,12 @@ void EditorScene::DrawMenuBar() {
                 Engine::Entity& entity = m_scene.CreateEntity("Sprite");
                 entity.transform.position = {0.0f, 0.5f, 0.0f};
                 entity.spriteRenderer = Engine::SpriteRendererComponent{};
+                m_selectedId = entity.id;
+            }
+            if (ImGui::MenuItem("Create Particle System")) {
+                Engine::Entity& entity = m_scene.CreateEntity("Particle System");
+                entity.transform.position = {0.0f, 0.5f, 0.0f};
+                entity.particleEmitter = Engine::ParticleEmitterComponent{};
                 m_selectedId = entity.id;
             }
             if (ImGui::MenuItem("Create Audio Source")) {
@@ -2014,6 +2025,75 @@ void EditorScene::DrawInspectorPanel() {
     }
     ImGui::PopID();
 
+    // ParticleEmitter。
+    ImGui::PushID("ParticleEmitter");
+    if (entity->particleEmitter) {
+        if (ImGui::CollapsingHeader("Particle Emitter", ImGuiTreeNodeFlags_DefaultOpen)) {
+            Engine::ParticleEmitterComponent& emitter = *entity->particleEmitter;
+            const std::string textureLabel = emitter.texturePath.empty()
+                                                 ? "(Default / Click to select)"
+                                                 : emitter.texturePath;
+            if (ImGui::Button(textureLabel.c_str())) {
+                const std::wstring path = ShowFileDialog(
+                    m_engine->GetWindow().GetHandle(), false, DialogKind::Texture, L"");
+                if (!path.empty()) {
+                    const std::string relative = ImportAssetFile(path);
+                    if (!relative.empty()) {
+                        emitter.texturePath = relative;
+                    }
+                }
+            }
+            if (ImGui::BeginDragDropTarget()) {
+                if (const ImGuiPayload* payload = ImGui::AcceptDragDropPayload("MUDX_ASSET")) {
+                    const std::string dropped(static_cast<const char*>(payload->Data),
+                                              static_cast<std::size_t>(payload->DataSize - 1));
+                    if (IsTexturePath(dropped)) {
+                        emitter.texturePath = dropped;
+                    }
+                }
+                ImGui::EndDragDropTarget();
+            }
+            ImGui::SameLine();
+            ImGui::TextUnformatted("Texture");
+            ImGui::DragInt("Max Particles", &emitter.maxParticles, 1.0f, 1, 10000);
+            ImGui::DragFloat("Emission Rate", &emitter.emissionRate, 0.5f, 0.0f, 10000.0f);
+            ImGui::DragInt("Burst Count", &emitter.burstCount, 1.0f, 0, 10000);
+            ImGui::DragFloat("Lifetime Min", &emitter.lifetimeMin, 0.02f, 0.01f, 100.0f);
+            ImGui::DragFloat("Lifetime Max", &emitter.lifetimeMax, 0.02f, 0.01f, 100.0f);
+            ImGui::DragFloat("Speed Min", &emitter.speedMin, 0.05f, 0.0f, 1000.0f);
+            ImGui::DragFloat("Speed Max", &emitter.speedMax, 0.05f, 0.0f, 1000.0f);
+            ImGui::DragFloat3("Direction", &emitter.direction.x, 0.05f);
+            ImGui::DragFloat("Spread Angle", &emitter.spreadAngle, 1.0f, 0.0f, 180.0f);
+            ImGui::DragFloat3("Gravity", &emitter.gravity.x, 0.05f);
+            ImGui::DragFloat("Start Size", &emitter.startSize, 0.01f, 0.0f, 100.0f);
+            ImGui::DragFloat("End Size", &emitter.endSize, 0.01f, 0.0f, 100.0f);
+            ImGui::ColorEdit4("Start Color", &emitter.startColor.r);
+            ImGui::ColorEdit4("End Color", &emitter.endColor.r);
+            ImGui::DragFloat("Rotation Speed", &emitter.rotationSpeed, 1.0f, -3600.0f, 3600.0f);
+            ImGui::Checkbox("Loop", &emitter.loop);
+            ImGui::SameLine();
+            ImGui::Checkbox("Play On Start", &emitter.playOnStart);
+            ImGui::SameLine();
+            ImGui::Checkbox("World Space", &emitter.worldSpace);
+            const char* blendModes[] = {"Alpha", "Additive"};
+            int blendIndex = static_cast<int>(emitter.blendMode);
+            if (ImGui::Combo("Blend Mode", &blendIndex, blendModes, 2)) {
+                emitter.blendMode = static_cast<Engine::ParticleBlendMode>(blendIndex);
+            }
+            ImGui::DragInt("Sorting Order", &emitter.sortingOrder, 1.0f, -100, 100);
+            if (ImGui::Button("Emit Burst")) {
+                m_particleSystem.Emit(m_scene, entity->id,
+                                      emitter.burstCount > 0 ? emitter.burstCount : 20);
+            }
+            if (ImGui::Button("Remove Particle Emitter")) {
+                entity->particleEmitter.reset();
+            }
+        }
+    } else if (ImGui::Button("Add Particle Emitter")) {
+        entity->particleEmitter = Engine::ParticleEmitterComponent{};
+    }
+    ImGui::PopID();
+
     // Light。
     if (entity->light) {
         if (ImGui::CollapsingHeader("Light", ImGuiTreeNodeFlags_DefaultOpen)) {
@@ -2408,10 +2488,11 @@ void EditorScene::Render() {
         Core::Mat4 view;
         Core::Mat4 projection;
         if (m_playing && m_scene.GetMainCameraProjection(aspect, view, projection)) {
-            m_sceneRenderer.Render(m_scene, view, projection, 0, false);
+            m_sceneRenderer.Render(m_scene, view, projection, 0, false, false, &m_particleSystem);
         } else {
             m_sceneRenderer.Render(m_scene, GetEditorView(), GetEditorProjection(aspect),
-                                   m_playing ? 0 : m_selectedId, !m_playing, m_viewport2D);
+                                   m_playing ? 0 : m_selectedId, !m_playing, m_viewport2D,
+                                   &m_particleSystem);
         }
         graphics.BindBackBuffer();
     }

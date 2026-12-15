@@ -114,6 +114,7 @@ private:
     Engine::Scene m_scene;
     Engine::SceneRenderer m_sceneRenderer;
     Engine::ScriptSystem m_scriptSystem;
+    Engine::ParticleSystem m_particleSystem;
     Engine::Camera m_editorCamera;
 
     bool m_initialized = false;

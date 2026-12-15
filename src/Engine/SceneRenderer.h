@@ -14,6 +14,7 @@
 #include "../Graphics/Texture.h"
 #include "Camera.h"
 #include "Font.h"
+#include "ParticleSystem.h"
 #include "Scene.h"
 
 namespace MuDX::Engine {
@@ -31,7 +32,8 @@ public:
     // selectedId が0なら選択枠なし。drawGrid でグリッドを描く
     // （gridOnXY が true ならXY平面、false なら地面XZ平面）。
     void Render(const Scene& scene, const Core::Mat4& view, const Core::Mat4& projection,
-                std::uint32_t selectedId, bool drawGrid, bool gridOnXY = false);
+                std::uint32_t selectedId, bool drawGrid, bool gridOnXY = false,
+                const ParticleSystem* particles = nullptr);
 
 private:
     struct Mesh {
@@ -45,6 +47,9 @@ private:
     // スプライトとテキスト（半透明）を奥から順に描く。不透明メッシュの後に呼ぶ。
     void DrawSprites(const Scene& scene, const Core::Mat4& view,
                      const Core::Mat4& viewProjection);
+    // パーティクル（ビルボード）を描く。スプライトの後に呼ぶ。
+    void DrawParticles(const Scene& scene, const ParticleSystem& particles,
+                       const Core::Mat4& view, const Core::Mat4& viewProjection);
 
     struct FontEntry {
         Font font;
@@ -67,12 +72,16 @@ private:
     Microsoft::WRL::ComPtr<ID3D11SamplerState> m_samplerState;
     Graphics::Texture m_whiteTexture;
     Graphics::Texture m_checkerTexture;
+    Graphics::Texture m_particleTexture; // 柔らかい円（既定のパーティクル画像）
 
     // スプライト用（ライティングなし、アルファブレンド）。
     Graphics::VertexShader m_spriteVertexShader;
     Graphics::PixelShader m_spritePixelShader;
     Graphics::ConstantBuffer m_spriteConstantBuffer;
     Microsoft::WRL::ComPtr<ID3D11BlendState> m_spriteBlendState;
+    Microsoft::WRL::ComPtr<ID3D11BlendState> m_additiveBlendState;
+    Graphics::VertexBuffer m_particleVertexBuffer;
+    Graphics::IndexBuffer m_particleIndexBuffer;
     Microsoft::WRL::ComPtr<ID3D11DepthStencilState> m_spriteDepthState;
     Microsoft::WRL::ComPtr<ID3D11RasterizerState> m_spriteRasterizerState;
 

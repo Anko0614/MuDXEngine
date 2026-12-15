@@ -29,6 +29,7 @@ private:
     Engine::Scene m_scene;
     Engine::SceneRenderer m_sceneRenderer;
     Engine::ScriptSystem m_scriptSystem;
+    Engine::ParticleSystem m_particleSystem;
     std::wstring m_baseDirectory;
     std::string m_currentScenePath;
 };

@@ -106,6 +106,36 @@ struct RigidbodyComponent {
     float bounciness = 0.0f; // 反発係数（0:跳ねない、1:完全反発）
 };
 
+enum class ParticleBlendMode {
+    Alpha = 0,    // 通常の半透明
+    Additive = 1, // 加算合成（光るエフェクト向け）
+};
+
+// パーティクル放出。カメラに向いた四角形（ビルボード）で描く。
+struct ParticleEmitterComponent {
+    std::string texturePath; // 空なら柔らかい円の既定テクスチャ
+    int maxParticles = 500;
+    float emissionRate = 20.0f; // 1秒あたりの放出数（loop時）
+    int burstCount = 0;         // 開始時・Emit時に一度に出す数
+    float lifetimeMin = 0.5f;
+    float lifetimeMax = 1.5f;
+    float speedMin = 1.0f;
+    float speedMax = 3.0f;
+    Core::Vec3 direction{0.0f, 1.0f, 0.0f}; // 放出方向（ローカル）
+    float spreadAngle = 30.0f;              // 方向のばらつき（度）
+    Core::Vec3 gravity{0.0f, -2.0f, 0.0f};  // 加速度（ワールド）
+    float startSize = 0.3f;
+    float endSize = 0.0f;
+    Core::Color startColor{1.0f, 0.85f, 0.3f, 1.0f};
+    Core::Color endColor{1.0f, 0.4f, 0.1f, 0.0f};
+    float rotationSpeed = 0.0f; // 度/秒（ランダムな向きで回る）
+    bool loop = true;           // 継続放出するか
+    bool playOnStart = true;    // シーン開始時に放出を始めるか
+    bool worldSpace = true;     // 放出後の粒子がエミッタの移動に追従しないか
+    ParticleBlendMode blendMode = ParticleBlendMode::Additive;
+    int sortingOrder = 10;
+};
+
 // 音声再生。playOnStart が true ならシーン開始時に自動再生する。
 struct AudioSourceComponent {
     std::string clipPath; // 音声ファイルの相対パス（WAV/MP3/OGG）
@@ -142,6 +172,7 @@ struct Entity {
     std::optional<RigidbodyComponent> rigidbody;
     std::optional<ScriptComponent> script;
     std::optional<AudioSourceComponent> audioSource;
+    std::optional<ParticleEmitterComponent> particleEmitter;
 };
 
 class Scene {
