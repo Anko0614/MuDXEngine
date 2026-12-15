@@ -219,10 +219,11 @@ std::string WideToUtf8(const std::wstring& wide) {
 }
 
 struct VertexKey {
-    std::uint32_t px, py, pz, nx, ny, nz, u, v;
+    std::uint32_t px, py, pz, nx, ny, nz, u, v, cr, cg, cb;
     bool operator==(const VertexKey& other) const {
         return px == other.px && py == other.py && pz == other.pz && nx == other.nx &&
-               ny == other.ny && nz == other.nz && u == other.u && v == other.v;
+               ny == other.ny && nz == other.nz && u == other.u && v == other.v &&
+               cr == other.cr && cg == other.cg && cb == other.cb;
     }
 };
 
@@ -236,6 +237,9 @@ struct VertexKeyHash {
         hash ^= key.nz * 40503u + (hash << 6) + (hash >> 2);
         hash ^= key.u * 2654435761u + (hash << 6) + (hash >> 2);
         hash ^= key.v * 40503u + (hash << 6) + (hash >> 2);
+        hash ^= key.cr * 2654435761u + (hash << 6) + (hash >> 2);
+        hash ^= key.cg * 40503u + (hash << 6) + (hash >> 2);
+        hash ^= key.cb * 2654435761u + (hash << 6) + (hash >> 2);
         return hash;
     }
 };
@@ -249,8 +253,9 @@ std::uint32_t FloatBits(float value) {
 } // namespace
 
 bool LoadFbxModel(const std::wstring& path, std::vector<ModelVertex>& outVertices,
-                  std::vector<std::uint32_t>& outIndices, ModelTextureInfo& outTexture) {
-    outTexture = {};
+                  std::vector<std::uint32_t>& outIndices,
+                  std::vector<ModelSubMesh>& outSubMeshes) {
+    outSubMeshes.clear();
 
     // ファイルをメモリへ読み込み、ufbxで解析する（日本語パスでも開けるよう自前で読む）。
     std::ifstream stream{std::filesystem::path(path), std::ios::binary};
@@ -280,6 +285,46 @@ bool LoadFbxModel(const std::wstring& path, std::vector<ModelVertex>& outVertice
         return false;
     }
 
+    // マテリアルのテクスチャ情報を取り出す。
+    const auto materialTexture = [](const ufbx_material* material) {
+        ModelTextureInfo info;
+        if (material == nullptr) {
+            return info;
+        }
+        const ufbx_texture* texture = material->pbr.base_color.texture;
+        if (texture == nullptr) {
+            texture = material->fbx.diffuse_color.texture;
+        }
+        if (texture == nullptr) {
+            return info;
+        }
+        if (texture->content.size > 0) {
+            const auto* bytes = static_cast<const std::uint8_t*>(texture->content.data);
+            info.embedded.assign(bytes, bytes + texture->content.size);
+        } else if (texture->relative_filename.length > 0) {
+            info.fileName.assign(texture->relative_filename.data,
+                                 texture->relative_filename.length);
+        } else if (texture->filename.length > 0) {
+            info.fileName.assign(texture->filename.data, texture->filename.length);
+        }
+        return info;
+    };
+
+    // マテリアルの拡散色を取り出す（頂点色として焼き込む）。
+    const auto materialColor = [](const ufbx_material* material) {
+        Core::Color color{1.0f, 1.0f, 1.0f, 1.0f};
+        if (material == nullptr) {
+            return color;
+        }
+        const ufbx_vec4& value = material->pbr.base_color.value_vec4;
+        color = {static_cast<float>(value.x), static_cast<float>(value.y),
+                 static_cast<float>(value.z), static_cast<float>(value.w)};
+        if (color.a <= 0.0f) {
+            color.a = 1.0f;
+        }
+        return color;
+    };
+
     outVertices.clear();
     outIndices.clear();
     std::unordered_map<VertexKey, std::uint32_t, VertexKeyHash> vertexCache;
@@ -288,7 +333,9 @@ bool LoadFbxModel(const std::wstring& path, std::vector<ModelVertex>& outVertice
         const VertexKey key{FloatBits(vertex.position.x), FloatBits(vertex.position.y),
                             FloatBits(vertex.position.z), FloatBits(vertex.normal.x),
                             FloatBits(vertex.normal.y),   FloatBits(vertex.normal.z),
-                            FloatBits(vertex.uv.x),       FloatBits(vertex.uv.y)};
+                            FloatBits(vertex.uv.x),       FloatBits(vertex.uv.y),
+                            FloatBits(vertex.color.r),    FloatBits(vertex.color.g),
+                            FloatBits(vertex.color.b)};
         const auto it = vertexCache.find(key);
         if (it != vertexCache.end()) {
             return it->second;
@@ -299,7 +346,22 @@ bool LoadFbxModel(const std::wstring& path, std::vector<ModelVertex>& outVertice
         return index;
     };
 
-    // 全ノードのメッシュをワールド変換込みで統合する。
+    // マテリアルごとにインデックスを集め、サブメッシュとして並べる。
+    struct MaterialGroup {
+        const ufbx_material* material = nullptr;
+        std::vector<std::uint32_t> indices;
+    };
+    std::vector<MaterialGroup> groups;
+    const auto groupFor = [&](const ufbx_material* material) -> MaterialGroup& {
+        for (MaterialGroup& group : groups) {
+            if (group.material == material) {
+                return group;
+            }
+        }
+        groups.push_back({material, {}});
+        return groups.back();
+    };
+
     for (std::size_t nodeIndex = 0; nodeIndex < scene->nodes.count; ++nodeIndex) {
         const ufbx_node* node = scene->nodes.data[nodeIndex];
         const ufbx_mesh* mesh = node->mesh;
@@ -309,60 +371,72 @@ bool LoadFbxModel(const std::wstring& path, std::vector<ModelVertex>& outVertice
         const ufbx_matrix normalMatrix = ufbx_matrix_for_normals(&node->geometry_to_world);
         const bool hasUv = mesh->vertex_uv.exists;
 
-        std::vector<std::uint32_t> triIndices;
-        for (std::size_t faceIndex = 0; faceIndex < mesh->faces.count; ++faceIndex) {
-            const ufbx_face face = mesh->faces.data[faceIndex];
-            triIndices.assign(face.num_indices * 3, 0);
-            const std::uint32_t numTris =
-                ufbx_triangulate_face(triIndices.data(), triIndices.size(), mesh, face);
-            for (std::uint32_t i = 0; i < numTris * 3; ++i) {
-                // 右手系→左手系変換で巻き方向が逆になるため、各三角形の2番目と3番目を入れ替える。
-                const std::uint32_t triBase = (i / 3) * 3;
-                const std::uint32_t vertexIndex =
-                    triIndices[triBase + (i % 3 == 0 ? 0 : (i % 3 == 1 ? 2 : 1))];
-                const ufbx_vec3 position = ufbx_transform_position(
-                    &node->geometry_to_world,
-                    ufbx_get_vertex_vec3(&mesh->vertex_position, vertexIndex));
-                const ufbx_vec3 normal = ufbx_transform_direction(
-                    &normalMatrix, ufbx_get_vertex_vec3(&mesh->vertex_normal, vertexIndex));
-                ModelVertex vertex;
-                vertex.position = {static_cast<float>(position.x), static_cast<float>(position.y),
-                                   static_cast<float>(position.z)};
-                vertex.normal = Core::Vec3{static_cast<float>(normal.x),
-                                           static_cast<float>(normal.y),
-                                           static_cast<float>(normal.z)}
-                                    .Normalized();
-                if (hasUv) {
-                    const ufbx_vec2 uv = ufbx_get_vertex_vec2(&mesh->vertex_uv, vertexIndex);
-                    // FBXは下原点、DirectXは上原点のためVを反転する。
-                    vertex.uv = {static_cast<float>(uv.x), 1.0f - static_cast<float>(uv.y)};
+        // マテリアルパートごとに面を処理する（パートが無い場合は全体を1つとして扱う）。
+        const std::size_t partCount = mesh->material_parts.count > 0 ? mesh->material_parts.count : 1;
+        for (std::size_t partIndex = 0; partIndex < partCount; ++partIndex) {
+            const ufbx_material* material = nullptr;
+            if (partIndex < mesh->materials.count) {
+                material = mesh->materials.data[partIndex];
+            }
+            MaterialGroup& group = groupFor(material);
+            const Core::Color color = materialColor(material);
+
+            const auto appendFace = [&](const ufbx_face& face) {
+                std::vector<std::uint32_t> triIndices(face.num_indices * 3, 0);
+                const std::uint32_t numTris =
+                    ufbx_triangulate_face(triIndices.data(), triIndices.size(), mesh, face);
+                for (std::uint32_t i = 0; i < numTris * 3; ++i) {
+                    // 右手系→左手系変換で巻き方向が逆になるため、各三角形の2番目と3番目を入れ替える。
+                    const std::uint32_t triBase = (i / 3) * 3;
+                    const std::uint32_t vertexIndex =
+                        triIndices[triBase + (i % 3 == 0 ? 0 : (i % 3 == 1 ? 2 : 1))];
+                    const ufbx_vec3 position = ufbx_transform_position(
+                        &node->geometry_to_world,
+                        ufbx_get_vertex_vec3(&mesh->vertex_position, vertexIndex));
+                    const ufbx_vec3 normal = ufbx_transform_direction(
+                        &normalMatrix, ufbx_get_vertex_vec3(&mesh->vertex_normal, vertexIndex));
+                    ModelVertex vertex;
+                    vertex.position = {static_cast<float>(position.x),
+                                       static_cast<float>(position.y),
+                                       static_cast<float>(position.z)};
+                    vertex.normal = Core::Vec3{static_cast<float>(normal.x),
+                                               static_cast<float>(normal.y),
+                                               static_cast<float>(normal.z)}
+                                        .Normalized();
+                    if (hasUv) {
+                        const ufbx_vec2 uv = ufbx_get_vertex_vec2(&mesh->vertex_uv, vertexIndex);
+                        // FBXは下原点、DirectXは上原点のためVを反転する。
+                        vertex.uv = {static_cast<float>(uv.x), 1.0f - static_cast<float>(uv.y)};
+                    }
+                    vertex.color = color;
+                    group.indices.push_back(getVertexIndex(vertex));
                 }
-                outIndices.push_back(getVertexIndex(vertex));
+            };
+
+            if (mesh->material_parts.count > 0) {
+                const ufbx_mesh_part& part = mesh->material_parts.data[partIndex];
+                for (std::size_t f = 0; f < part.face_indices.count; ++f) {
+                    appendFace(mesh->faces.data[part.face_indices.data[f]]);
+                }
+            } else {
+                for (std::size_t f = 0; f < mesh->faces.count; ++f) {
+                    appendFace(mesh->faces.data[f]);
+                }
             }
         }
     }
 
-    // 最初に見つかった拡散テクスチャを採用する（埋め込みがあれば優先）。
-    for (std::size_t i = 0; i < scene->materials.count && outTexture.fileName.empty() &&
-                            outTexture.embedded.empty();
-         ++i) {
-        const ufbx_material* material = scene->materials.data[i];
-        const ufbx_texture* texture = material->pbr.base_color.texture;
-        if (texture == nullptr) {
-            texture = material->fbx.diffuse_color.texture;
-        }
-        if (texture == nullptr) {
+    // グループ順にインデックスを並べ、サブメッシュ範囲を確定する。
+    for (const MaterialGroup& group : groups) {
+        if (group.indices.empty()) {
             continue;
         }
-        if (texture->content.size > 0) {
-            const auto* bytes = static_cast<const std::uint8_t*>(texture->content.data);
-            outTexture.embedded.assign(bytes, bytes + texture->content.size);
-        } else if (texture->relative_filename.length > 0) {
-            outTexture.fileName.assign(texture->relative_filename.data,
-                                       texture->relative_filename.length);
-        } else if (texture->filename.length > 0) {
-            outTexture.fileName.assign(texture->filename.data, texture->filename.length);
-        }
+        ModelSubMesh subMesh;
+        subMesh.indexOffset = static_cast<std::uint32_t>(outIndices.size());
+        subMesh.indexCount = static_cast<std::uint32_t>(group.indices.size());
+        subMesh.texture = materialTexture(group.material);
+        outSubMeshes.push_back(std::move(subMesh));
+        outIndices.insert(outIndices.end(), group.indices.begin(), group.indices.end());
     }
 
     ufbx_free_scene(scene);
@@ -371,7 +445,8 @@ bool LoadFbxModel(const std::wstring& path, std::vector<ModelVertex>& outVertice
         Core::LogError("LoadFbxModel: no geometry");
         return false;
     }
-    Core::LogInfo("LoadFbxModel: loaded " + std::to_string(outVertices.size()) + " vertices");
+    Core::LogInfo("LoadFbxModel: loaded " + std::to_string(outVertices.size()) + " vertices, " +
+                  std::to_string(outSubMeshes.size()) + " submeshes");
     return true;
 }
 
