@@ -17,7 +17,7 @@ struct WindowConfig {
     std::uint32_t height = 720;
 };
 
-// Win32 window wrapper. Owns the HWND and pumps messages.
+// Win32ウィンドウのラッパー。HWNDを所有し、メッセージを処理する。
 class Window {
 public:
     using ResizeCallback = std::function<void(std::uint32_t width, std::uint32_t height)>;
@@ -30,7 +30,7 @@ public:
 
     bool Create(const WindowConfig& config);
 
-    // Processes pending messages. Returns false when the window should close.
+    // 溜まっているメッセージを処理する。ウィンドウを閉じるべきときは false を返す。
     bool ProcessMessages();
 
     HWND GetHandle() const { return m_hwnd; }
@@ -42,7 +42,8 @@ public:
 
 private:
     static LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
-    LRESULT HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam);
+    // hwnd は引数で受け取る。生成直後の WM_NCCREATE 時点では m_hwnd がまだ未設定のため。
+    LRESULT HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
     HWND m_hwnd = nullptr;
     HINSTANCE m_instance = nullptr;
