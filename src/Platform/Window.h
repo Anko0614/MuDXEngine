@@ -15,6 +15,8 @@
 
 namespace MuDX::Platform {
 
+class Input;
+
 struct WindowConfig {
     std::wstring title = L"MuDXEngine";
     std::uint32_t width = 1280;
@@ -47,6 +49,8 @@ public:
 
     void SetResizeCallback(ResizeCallback callback) { m_resizeCallback = std::move(callback); }
     void SetMessageHook(MessageHook hook) { m_messageHook = std::move(hook); }
+    // 入力メッセージの受け取り先。フックの処理結果にかかわらず常に渡す。
+    void SetInput(Input* input) { m_input = input; }
     void SetTitle(const std::wstring& title) {
         if (m_hwnd) {
             SetWindowTextW(m_hwnd, title.c_str());
@@ -65,6 +69,7 @@ private:
     bool m_minimized = false;
     ResizeCallback m_resizeCallback;
     MessageHook m_messageHook;
+    Input* m_input = nullptr;
 };
 
 } // namespace MuDX::Platform

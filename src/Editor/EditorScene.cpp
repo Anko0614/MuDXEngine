@@ -280,27 +280,33 @@ bool EditorScene::Initialize(Engine::Engine& engine) {
 }
 
 void EditorScene::UpdateEditorCamera(float deltaTime) {
+    // ImGui のキャプチャ判定は今フレームの NewFrame 後の値を読む（1フレーム遅れなし）。
+    // キー・マウスの状態そのものは Platform::Input の今フレーム分を使う。
     ImGuiIO& io = ImGui::GetIO();
+    Platform::Input& input = m_engine->GetInput();
     const bool viewportHovered = !io.WantCaptureMouse;
-    const bool rightHeld = ImGui::IsMouseDown(ImGuiMouseButton_Right);
+    const bool rightHeld = input.IsMouseButtonDown(Platform::MouseButton::Right);
+    const bool middleHeld = input.IsMouseButtonDown(Platform::MouseButton::Middle);
+    const Core::Vec2 mouseDelta = input.GetMouseDelta();
 
     // ギズモのモード切替（W/E/R）。右ボタン飛行中と文字入力中は除く。
     if (viewportHovered && !rightHeld && !io.WantCaptureKeyboard) {
-        if (ImGui::IsKeyPressed(ImGuiKey_W)) m_gizmoOperation = 0;
-        if (ImGui::IsKeyPressed(ImGuiKey_E)) m_gizmoOperation = 1;
-        if (ImGui::IsKeyPressed(ImGuiKey_R)) m_gizmoOperation = 2;
+        if (input.IsKeyPressed(Platform::Key::W)) m_gizmoOperation = 0;
+        if (input.IsKeyPressed(Platform::Key::E)) m_gizmoOperation = 1;
+        if (input.IsKeyPressed(Platform::Key::R)) m_gizmoOperation = 2;
     }
 
     // Unity風: 右マウスを押している間だけ視点回転とWASD/QE移動が効く。
+    // 移動量は実フレーム時間で進めるため、描画速度によらず滑らかに動く。
     if (viewportHovered && rightHeld) {
-        const ImVec2 delta = io.MouseDelta;
-        m_editorCamera.Rotate(delta.x * 0.005f, -delta.y * 0.005f);
+        m_editorCamera.Rotate(mouseDelta.x * 0.005f, -mouseDelta.y * 0.005f);
 
-        constexpr float kSpeed = 8.0f;
+        const bool fast = input.IsKeyDown(Platform::Key::LeftShift) ||
+                          input.IsKeyDown(Platform::Key::RightShift);
+        const float speed = fast ? 24.0f : 8.0f;
         const Core::Vec3 forward = m_editorCamera.GetForward();
         const Core::Vec3 right = m_editorCamera.GetRight();
         Core::Vec3 move{};
-        Platform::Input& input = m_engine->GetInput();
         if (input.IsKeyDown(Platform::Key::W)) move = move + forward;
         if (input.IsKeyDown(Platform::Key::S)) move = move - forward;
         if (input.IsKeyDown(Platform::Key::D)) move = move + right;
@@ -308,25 +314,35 @@ void EditorScene::UpdateEditorCamera(float deltaTime) {
         if (input.IsKeyDown(Platform::Key::E)) move.y += 1.0f;
         if (input.IsKeyDown(Platform::Key::Q)) move.y -= 1.0f;
         if (move.Length() > 0.0f) {
-            m_editorCamera.Move(move.Normalized() * (kSpeed * deltaTime));
+            m_editorCamera.Move(move.Normalized() * (speed * deltaTime));
         }
+    } else if (viewportHovered && middleHeld) {
+        // 中マウスドラッグで平行移動（パン）。シーンがマウスについてくる向きに動かす。
+        // 遠くにいるほど速く動くよう、原点からの距離で速度を調整する。
+        const Core::Vec3 forward = m_editorCamera.GetForward();
+        const Core::Vec3 right = m_editorCamera.GetRight();
+        const Core::Vec3 up = Core::Vec3Cross(forward, right);
+        const float distance = m_editorCamera.GetPosition().Length();
+        const float panScale = 0.004f + distance * 0.0015f;
+        m_editorCamera.Move(right * (-mouseDelta.x * panScale) + up * (mouseDelta.y * panScale));
     }
     // ホイールの前後移動はViewport上ならいつでも効く（ギズモ操作中を除く）。
-    if (viewportHovered && !ImGuizmo::IsUsing() && io.MouseWheel != 0.0f) {
-        m_editorCamera.Move(m_editorCamera.GetForward() * (io.MouseWheel * 1.5f));
+    const float wheel = input.GetMouseWheelDelta();
+    if (viewportHovered && !ImGuizmo::IsUsing() && wheel != 0.0f) {
+        m_editorCamera.Move(m_editorCamera.GetForward() * (wheel * 1.5f));
     }
 }
 
 void EditorScene::PickEntityAtMouse() {
-    ImGuiIO& io = ImGui::GetIO();
     const ImGuiViewport* viewport = ImGui::GetMainViewport();
     const float width = viewport->Size.x;
     const float height = viewport->Size.y;
     if (width <= 0.0f || height <= 0.0f) {
         return;
     }
-    const float ndcX = ((io.MousePos.x - viewport->Pos.x) / width) * 2.0f - 1.0f;
-    const float ndcY = 1.0f - ((io.MousePos.y - viewport->Pos.y) / height) * 2.0f;
+    const Core::Vec2 mouse = m_engine->GetInput().GetMousePosition();
+    const float ndcX = ((mouse.x - viewport->Pos.x) / width) * 2.0f - 1.0f;
+    const float ndcY = 1.0f - ((mouse.y - viewport->Pos.y) / height) * 2.0f;
     const float aspect = width / height;
     const float tanHalf = std::tan(kEditorFovY * 0.5f);
 
@@ -393,25 +409,46 @@ void EditorScene::PickEntityAtMouse() {
     m_selectedId = bestId;
 }
 
-void EditorScene::Update(float deltaTime) {
+void EditorScene::FrameUpdate(float deltaTime) {
+    if (!m_initialized) {
+        return;
+    }
+
+    // ImGuiフレームをここで開始する。この直後に入力を読むことで、
+    // キャプチャ判定もキー・マウスも今フレームの値で判定できる。
+    // 以前は Render 側で NewFrame していたため、入力判定が1フレーム遅れていた。
+    ImGui_ImplDX11_NewFrame();
+    ImGui_ImplWin32_NewFrame();
+    ImGui::NewFrame();
+    ImGuizmo::BeginFrame();
+
     if (m_playing) {
-        m_scene.Update(deltaTime);
         return;
     }
 
     UpdateEditorCamera(deltaTime);
 
     ImGuiIO& io = ImGui::GetIO();
+    Platform::Input& input = m_engine->GetInput();
+    // ImGuizmo の IsOver/IsUsing は前フレームの描画結果を指すが、
+    // ギズモのホバー状態は急には変わらないため実用上問題ない。
     if (!io.WantCaptureMouse && !ImGuizmo::IsOver() && !ImGuizmo::IsUsing() &&
-        ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+        input.IsMouseButtonPressed(Platform::MouseButton::Left)) {
         PickEntityAtMouse();
     }
 
     // Deleteキーで選択中エンティティを削除する（文字入力中は除く）。
     if (m_selectedId != 0 && !io.WantCaptureKeyboard &&
-        ImGui::IsKeyPressed(ImGuiKey_Delete)) {
+        input.IsKeyPressed(Platform::Key::Delete)) {
         m_scene.DestroyEntity(m_selectedId);
         m_selectedId = 0;
+    }
+}
+
+void EditorScene::Update(float deltaTime) {
+    // 固定タイムステップ側はシミュレーション専用。入力処理は FrameUpdate に置く。
+    if (m_playing) {
+        m_scene.Update(deltaTime);
     }
 }
 
@@ -1167,6 +1204,9 @@ void EditorScene::UpdateWindowTitle() {
 }
 
 void EditorScene::Render() {
+    if (!m_initialized) {
+        return;
+    }
     // 3Dシーンを先に描き、その上にエディタUIを重ねる。
     Core::Mat4 view;
     float fovY = kEditorFovY;
@@ -1177,10 +1217,7 @@ void EditorScene::Render() {
                                m_playing ? 0 : m_selectedId, !m_playing);
     }
 
-    ImGui_ImplDX11_NewFrame();
-    ImGui_ImplWin32_NewFrame();
-    ImGui::NewFrame();
-    ImGuizmo::BeginFrame();
+    // ImGuiフレームは FrameUpdate で開始済み。ここでは描画だけを行う。
 
     const ImGuiID dockspaceId = ImGui::GetID("MuDXEditorDockSpace");
     ImGui::DockSpaceOverViewport(dockspaceId, ImGui::GetMainViewport(),
@@ -1210,7 +1247,7 @@ void EditorScene::Render() {
         {viewport->Pos.x + 12.0f, viewport->Pos.y + viewport->Size.y - 24.0f},
         IM_COL32(200, 210, 225, 200),
         m_playing ? "Playing: main camera view. Press Stop to return to editing."
-                  : "Viewport: Left-click = Select, W/E/R = Gizmo, Right-hold + WASD = Fly, Wheel = Dolly");
+                  : "Viewport: Left-click = Select, W/E/R = Gizmo, Right-hold + WASD = Fly (Shift = Fast), Middle-drag = Pan, Wheel = Dolly");
 
     UpdateWindowTitle();
 

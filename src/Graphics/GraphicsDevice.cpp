@@ -15,8 +15,10 @@ bool GraphicsDevice::Initialize(HWND hwnd, std::uint32_t width, std::uint32_t he
     m_width = width;
     m_height = height;
 
+    // フリップモデル（バッファ2枚）を使う。旧来の DISCARD（1枚）と違い、
+    // 描画済みフレームが表示待ちで滞留しにくく、入力から表示までの遅れが小さい。
     DXGI_SWAP_CHAIN_DESC swapChainDesc{};
-    swapChainDesc.BufferCount = 1;
+    swapChainDesc.BufferCount = 2;
     swapChainDesc.BufferDesc.Width = width;
     swapChainDesc.BufferDesc.Height = height;
     swapChainDesc.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -27,7 +29,7 @@ bool GraphicsDevice::Initialize(HWND hwnd, std::uint32_t width, std::uint32_t he
     swapChainDesc.SampleDesc.Count = 1;
     swapChainDesc.SampleDesc.Quality = 0;
     swapChainDesc.Windowed = TRUE;
-    swapChainDesc.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
+    swapChainDesc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
 
     UINT deviceFlags = 0;
 #ifdef _DEBUG
@@ -58,8 +60,33 @@ bool GraphicsDevice::Initialize(HWND hwnd, std::uint32_t width, std::uint32_t he
         &m_context);
 
     if (FAILED(hr)) {
-        Core::LogError("D3D11CreateDeviceAndSwapChain failed");
-        return false;
+        // フリップモデルが使えない古い環境では、従来方式で作り直す。
+        Core::LogInfo("Flip swap chain failed; falling back to discard swap chain");
+        swapChainDesc.BufferCount = 1;
+        swapChainDesc.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
+        hr = D3D11CreateDeviceAndSwapChain(
+            nullptr,
+            D3D_DRIVER_TYPE_HARDWARE,
+            nullptr,
+            deviceFlags,
+            featureLevels,
+            static_cast<UINT>(std::size(featureLevels)),
+            D3D11_SDK_VERSION,
+            &swapChainDesc,
+            &m_swapChain,
+            &m_device,
+            &featureLevel,
+            &m_context);
+        if (FAILED(hr)) {
+            Core::LogError("D3D11CreateDeviceAndSwapChain failed");
+            return false;
+        }
+    }
+
+    // 表示待ちフレームを1枚までに制限し、入力の遅れを抑える。
+    Microsoft::WRL::ComPtr<IDXGIDevice1> dxgiDevice;
+    if (SUCCEEDED(m_device.As(&dxgiDevice))) {
+        dxgiDevice->SetMaximumFrameLatency(1);
     }
 
     // Alt+Enter による全画面切り替えは当面無効化する。サイズ管理はエンジン側で行う。

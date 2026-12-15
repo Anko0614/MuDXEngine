@@ -25,38 +25,113 @@ enum class Key {
     D,
     Q,
     E,
+    R,
     Space,
     Escape,
     Enter,
+    Delete,
     Num1,
     Num2,
     Num3,
     F1,
     M,
+    LeftShift,
+    RightShift,
+    LeftControl,
+    RightControl,
+    LeftAlt,
+    RightAlt,
 };
 
-// キーボードとマウスの入力状態を毎フレーム取り込む。
-// 「押されているか」と「今フレームで押されたか」の両方を判定できる。
+// マウスボタン。
+enum class MouseButton {
+    Left,
+    Right,
+    Middle,
+};
+
+// キーボードとマウスの入力状態を管理する。
+//
+// 以前は GetAsyncKeyState のポーリングだったため、フレームの合間の短い
+// タップを取りこぼしたり、ウィンドウが非アクティブでも反応したりした。
+// 現在はウィンドウメッセージ（イベント駆動）で状態を更新し、
+// フレーム開始時に「今フレーム分」として確定する方式にしている。
+//
+// エッジ判定（押された瞬間・離された瞬間）は2種類ある。
+// - IsKeyPressed / IsKeyReleased: 描画フレーム単位。フレーム単位の処理
+//   （エディタのカメラやUIなど）で使う。ちょうど1フレームだけ true になる。
+// - IsKeyPressedStep / IsKeyReleasedStep: 固定タイムステップ用。
+//   ステップが1回も走らなかったフレームでは次フレームへ持ち越され、
+//   最初のステップで消費される。ゲームロジック側で取りこぼしを防ぐ。
 class Input {
 public:
     void Initialize(HWND hwnd);
-    void Update();
+
+    // ウィンドウメッセージを入力状態へ反映する（Window から呼ばれる）。
+    void HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
+
+    // フレーム開始時に呼ぶ。蓄積したイベントを今フレーム分として確定する。
+    void BeginFrame();
+    // 固定タイムステップが1回終わるたびにエンジンが呼ぶ。
+    // ステップ用エッジを消費し、2回目以降のステップでは見えなくする。
+    void ConsumeStepEdges();
 
     bool IsKeyDown(Key key) const;
     bool IsKeyPressed(Key key) const;
+    bool IsKeyReleased(Key key) const;
+    bool IsKeyPressedStep(Key key) const;
+    bool IsKeyReleasedStep(Key key) const;
 
     // マウス位置（ウィンドウのクライアント領域座標、ピクセル）。
     Core::Vec2 GetMousePosition() const;
-    // button: 0=左、1=右、2=中。
+    // このフレームのマウス移動量（ピクセル）。Raw Input が使える場合は
+    // そちらを優先し、Windows のポインタ加速の影響を受けない。
+    Core::Vec2 GetMouseDelta() const;
+    // このフレームのホイール回転量（ノッチ単位。手前に回すと負）。
+    float GetMouseWheelDelta() const;
+
+    bool IsMouseButtonDown(MouseButton button) const;
+    bool IsMouseButtonPressed(MouseButton button) const;
+    bool IsMouseButtonReleased(MouseButton button) const;
+
+    // 互換用。button: 0=左、1=右、2=中。
     bool IsMouseButtonDown(int button) const;
     bool IsMouseButtonPressed(int button) const;
 
 private:
     static int KeyToVirtualKey(Key key);
+    static int MouseButtonToVirtualKey(MouseButton button);
+    static MouseButton IntToMouseButton(int button);
+    // Shift/Ctrl/Alt は左右を区別できる仮想キーコードへ変換する。
+    static int NormalizeVirtualKey(WPARAM wParam, LPARAM lParam);
+
+    void SetKeyState(int vk, bool down);
+    void SetMouseButtonState(MouseButton button, bool down);
+    void UpdateCapture();
+    void UpdateMousePosition(LPARAM lParam);
+    void HandleRawInput(LPARAM lParam);
+    void ClearAllState();
+    void ResyncHeldState();
 
     HWND m_hwnd = nullptr;
-    bool m_current[256] = {};
-    bool m_previous[256] = {};
+
+    bool m_down[256] = {};            // 現在押されているか
+    bool m_pendingPressed[256] = {};  // 次の BeginFrame へ渡す押下エッジ
+    bool m_pendingReleased[256] = {}; // 次の BeginFrame へ渡す離上エッジ
+    bool m_framePressed[256] = {};    // 今フレームの押下エッジ
+    bool m_frameReleased[256] = {};   // 今フレームの離上エッジ
+    bool m_stepPressed[256] = {};     // 固定ステップ用の押下エッジ（持ち越しあり）
+    bool m_stepReleased[256] = {};    // 固定ステップ用の離上エッジ（持ち越しあり）
+
+    Core::Vec2 m_mousePosition{};
+    Core::Vec2 m_lastMousePosition{};
+    bool m_hasMousePosition = false;
+    Core::Vec2 m_pendingMouseDelta{}; // WM_MOUSEMOVE から蓄積した移動量
+    Core::Vec2 m_pendingRawDelta{};   // WM_INPUT（Raw Input）から蓄積した移動量
+    bool m_rawSeen = false;           // 蓄積中に Raw Input の移動があったか
+    Core::Vec2 m_frameMouseDelta{};
+    float m_pendingWheel = 0.0f;
+    float m_frameWheel = 0.0f;
 };
 
 } // namespace MuDX::Platform
