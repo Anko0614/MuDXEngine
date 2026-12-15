@@ -13,6 +13,9 @@
     <Filter Include="src\Platform">
       <UniqueIdentifier>{f6c1067b-8b5c-4b74-a352-b254310b8b0e}</UniqueIdentifier>
     </Filter>
+    <Filter Include="third_party\ufbx">
+      <UniqueIdentifier>{7c3e9a1d-5b2f-4e8a-9c6d-1a2b3c4d5e6f}</UniqueIdentifier>
+    </Filter>
     <Filter Include="third_party\nlohmann">
       <UniqueIdentifier>{85a4dc34-96ce-4a4d-9956-f59c6d4d826f}</UniqueIdentifier>
     </Filter>
@@ -139,6 +142,12 @@
     </ClInclude>
     <ClInclude Include="src\Platform\Window.h">
       <Filter>src\Platform</Filter>
+    </ClInclude>
+    <ClCompile Include="third_party\ufbx\ufbx.c">
+      <Filter>third_party\ufbx</Filter>
+    </ClCompile>
+    <ClInclude Include="third_party\ufbx\ufbx.h">
+      <Filter>third_party\ufbx</Filter>
     </ClInclude>
     <ClInclude Include="third_party\nlohmann\json.hpp">
       <Filter>third_party\nlohmann</Filter>

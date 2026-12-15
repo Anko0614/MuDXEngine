@@ -890,6 +890,10 @@ void SceneRenderer::Render(const Scene& scene, const Core::Mat4& view,
             texture = &m_checkerTexture;
         } else if (!entity.meshRenderer->texturePath.empty()) {
             texture = &GetTexture(entity.meshRenderer->texturePath);
+        } else if (mesh->hasEmbeddedTexture) {
+            texture = &mesh->embeddedTexture;
+        } else if (!mesh->texturePath.empty()) {
+            texture = &GetTexture(mesh->texturePath);
         }
         DrawMesh(*mesh, scene.GetWorldMatrix(entity), viewProjection, *texture,
                  entity.meshRenderer->color, entity.meshRenderer->uvRepeat,
@@ -1036,7 +1040,14 @@ SceneRenderer::Mesh& SceneRenderer::GetModelMesh(const std::string& relativePath
     }
     std::vector<ModelVertex> modelVertices;
     std::vector<std::uint32_t> indices;
-    if (!LoadObjModel(ResolveAssetPath(relativePath), modelVertices, indices)) {
+    ModelTextureInfo modelTexture;
+    const std::string extension =
+        std::filesystem::path(relativePath).extension().string();
+    const bool isFbx = extension == ".fbx" || extension == ".FBX";
+    const bool loaded =
+        isFbx ? LoadFbxModel(ResolveAssetPath(relativePath), modelVertices, indices, modelTexture)
+              : LoadObjModel(ResolveAssetPath(relativePath), modelVertices, indices);
+    if (!loaded) {
         Core::LogError("Model load failed: " + relativePath);
         m_failedAssets.insert(relativePath);
         return m_cubeMesh;
@@ -1051,6 +1062,30 @@ SceneRenderer::Mesh& SceneRenderer::GetModelMesh(const std::string& relativePath
         Core::LogError("Model buffer creation failed: " + relativePath);
         m_failedAssets.insert(relativePath);
         return m_cubeMesh;
+    }
+    // モデル側のテクスチャを解決する（埋め込み優先、次にモデルと同じフォルダのファイル）。
+    if (!modelTexture.embedded.empty()) {
+        if (mesh.embeddedTexture.LoadFromMemory(m_graphics->GetDevice(),
+                                                modelTexture.embedded.data(),
+                                                modelTexture.embedded.size())) {
+            mesh.hasEmbeddedTexture = true;
+        }
+    }
+    if (!mesh.hasEmbeddedTexture && !modelTexture.fileName.empty()) {
+        std::string normalized = modelTexture.fileName;
+        std::replace(normalized.begin(), normalized.end(), '\\', '/');
+        const std::filesystem::path modelDir =
+            std::filesystem::path(relativePath).parent_path();
+        const std::string candidate = (modelDir / normalized).generic_string();
+        const std::string candidateByName =
+            (modelDir / std::filesystem::path(normalized).filename()).generic_string();
+        if (std::filesystem::exists(ResolveAssetPath(candidate))) {
+            mesh.texturePath = candidate;
+        } else if (std::filesystem::exists(ResolveAssetPath(candidateByName))) {
+            mesh.texturePath = candidateByName;
+        } else {
+            Core::LogInfo("Model texture not found: " + modelTexture.fileName);
+        }
     }
     return m_modelCache.emplace(relativePath, std::move(mesh)).first->second;
 }

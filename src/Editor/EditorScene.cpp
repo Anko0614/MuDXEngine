@@ -153,7 +153,7 @@ std::wstring ShowFileDialog(HWND owner, bool saveDialog, DialogKind kind,
         dialog->SetFileTypes(static_cast<UINT>(std::size(filters)), filters);
     } else if (kind == DialogKind::Model) {
         const COMDLG_FILTERSPEC filters[] = {
-            {L"OBJ Model (*.obj)", L"*.obj"},
+            {L"3D Model (*.obj;*.fbx)", L"*.obj;*.fbx"},
             {L"All Files (*.*)", L"*.*"},
         };
         dialog->SetFileTypes(static_cast<UINT>(std::size(filters)), filters);
@@ -183,8 +183,8 @@ std::wstring ShowFileDialog(HWND owner, bool saveDialog, DialogKind kind,
         dialog->SetFileTypes(static_cast<UINT>(std::size(filters)), filters);
     } else if (kind == DialogKind::Asset) {
         const COMDLG_FILTERSPEC filters[] = {
-            {L"Assets (*.png;*.jpg;*.jpeg;*.bmp;*.obj;*.cs)",
-             L"*.png;*.jpg;*.jpeg;*.bmp;*.obj;*.cs"},
+            {L"Assets (*.png;*.jpg;*.jpeg;*.bmp;*.obj;*.fbx;*.cs)",
+             L"*.png;*.jpg;*.jpeg;*.bmp;*.obj;*.fbx;*.cs"},
             {L"All Files (*.*)", L"*.*"},
         };
         dialog->SetFileTypes(static_cast<UINT>(std::size(filters)), filters);
@@ -260,7 +260,7 @@ bool IsTexturePath(const std::string& path) {
 }
 
 bool IsModelPath(const std::string& path) {
-    return HasExtension(path, ".obj");
+    return HasExtension(path, ".obj") || HasExtension(path, ".fbx");
 }
 
 bool IsScriptPath(const std::string& path) {
@@ -1803,7 +1803,7 @@ void EditorScene::DrawInspectorPanel() {
             }
             if (entity->meshRenderer->mesh == Engine::MeshType::Custom) {
                 const std::string modelLabel = entity->meshRenderer->modelPath.empty()
-                                                   ? "(Drop .obj / Click to select)"
+                                                   ? "(Drop .obj / .fbx / Click to select)"
                                                    : entity->meshRenderer->modelPath;
                 if (ImGui::Button(modelLabel.c_str())) {
                     const std::wstring path = ShowFileDialog(

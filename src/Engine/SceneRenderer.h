@@ -39,6 +39,9 @@ private:
     struct Mesh {
         Graphics::VertexBuffer vertexBuffer;
         Graphics::IndexBuffer indexBuffer;
+        std::string texturePath;           // モデル側のテクスチャ（アセット基準の相対パス）
+        Graphics::Texture embeddedTexture; // FBX埋め込みテクスチャ
+        bool hasEmbeddedTexture = false;
     };
 
     void DrawMesh(Mesh& mesh, const Core::Mat4& world, const Core::Mat4& viewProjection,
