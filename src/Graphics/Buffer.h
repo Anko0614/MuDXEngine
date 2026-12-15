@@ -1,0 +1,35 @@
+#pragma once
+
+#include <cstdint>
+
+#include <d3d11.h>
+#include <wrl/client.h>
+
+namespace MuDX::Graphics {
+
+// 頂点バッファ。作成後は内容を変更しない静的バッファとして扱う。
+class VertexBuffer {
+public:
+    bool Create(ID3D11Device* device, const void* data, std::uint32_t stride, std::uint32_t count);
+    void Bind(ID3D11DeviceContext* context) const;
+    std::uint32_t GetCount() const { return m_count; }
+
+private:
+    Microsoft::WRL::ComPtr<ID3D11Buffer> m_buffer;
+    std::uint32_t m_stride = 0;
+    std::uint32_t m_count = 0;
+};
+
+// 定数バッファ。毎フレーム書き換える用途のため動的バッファとして作る。
+class ConstantBuffer {
+public:
+    bool Create(ID3D11Device* device, std::uint32_t size);
+    void Update(ID3D11DeviceContext* context, const void* data, std::uint32_t size);
+    void BindVertexShader(ID3D11DeviceContext* context, std::uint32_t slot) const;
+
+private:
+    Microsoft::WRL::ComPtr<ID3D11Buffer> m_buffer;
+    std::uint32_t m_size = 0;
+};
+
+} // namespace MuDX::Graphics
