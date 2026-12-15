@@ -1,0 +1,101 @@
+using System.Numerics;
+
+namespace MuDX.Scripting;
+
+/// <summary>
+/// シーン内のエンティティへの参照。
+/// 位置・回転・速度などはネイティブ側の実体を直接読み書きする。
+/// 削除済みのエンティティに対する操作は安全に無視される。
+/// </summary>
+public sealed class Entity : IEquatable<Entity>
+{
+    internal uint Id { get; }
+
+    internal Entity(uint id)
+    {
+        Id = id;
+    }
+
+    internal static Entity FromId(uint id) => new Entity(id);
+
+    /// <summary>エンティティ名。</summary>
+    public string Name => Native.GetEntityName(Id) ?? string.Empty;
+
+    /// <summary>エンティティがまだ存在するか。</summary>
+    public bool IsValid => Native.GetEntityName(Id) != null;
+
+    /// <summary>ワールド座標での位置。</summary>
+    public Vector3 Position
+    {
+        get => ToVector3(Native.GetPosition(Id));
+        set => Native.SetPosition(Id, FromVector3(value));
+    }
+
+    /// <summary>回転（度、XYZ各軸）。</summary>
+    public Vector3 Rotation
+    {
+        get => ToVector3(Native.GetRotation(Id));
+        set => Native.SetRotation(Id, FromVector3(value));
+    }
+
+    /// <summary>拡大率。</summary>
+    public Vector3 Scale
+    {
+        get => ToVector3(Native.GetScale(Id));
+        set => Native.SetScale(Id, FromVector3(value));
+    }
+
+    /// <summary>Rigidbodyの速度（Rigidbodyがない場合はゼロ）。</summary>
+    public Vector3 Velocity
+    {
+        get => ToVector3(Native.GetVelocity(Id));
+        set => Native.SetVelocity(Id, FromVector3(value));
+    }
+
+    /// <summary>ワールド座標で移動する。</summary>
+    public void Move(Vector3 delta) => Position += delta;
+
+    /// <summary>ワールド座標で移動する。</summary>
+    public void Move(float x, float y, float z) => Move(new Vector3(x, y, z));
+
+    /// <summary>回転を加える（度）。</summary>
+    public void Rotate(Vector3 degrees) => Rotation += degrees;
+
+    /// <summary>回転を加える（度）。</summary>
+    public void Rotate(float x, float y, float z) => Rotate(new Vector3(x, y, z));
+
+    /// <summary>メッシュ/スプライトの色を設定する（各成分0〜1、aは透明度）。</summary>
+    public void SetColor(float r, float g, float b, float a) => Native.SetColor(Id, r, g, b, a);
+
+    /// <summary>Rigidbodyの速度に加算する。</summary>
+    public void AddVelocity(Vector3 delta) => Velocity += delta;
+
+    /// <summary>エンティティを削除する（子エンティティも一緒に消える）。</summary>
+    public void Destroy() => Native.DestroyEntity(Id);
+
+    /// <summary>名前でエンティティを探す。見つからない場合は null。</summary>
+    public static Entity? Find(string name)
+    {
+        uint id = Native.FindEntity(name);
+        return id == 0 ? null : new Entity(id);
+    }
+
+    /// <summary>新しいエンティティを作る。</summary>
+    public static Entity Create(string name)
+    {
+        return new Entity(Native.CreateEntity(name));
+    }
+
+    public bool Equals(Entity? other) => other != null && Id == other.Id;
+
+    public override bool Equals(object? obj) => Equals(obj as Entity);
+
+    public override int GetHashCode() => Id.GetHashCode();
+
+    public override string ToString() => Name;
+
+    private static Vector3 ToVector3(NativeVec3 value) => new Vector3(value.X, value.Y, value.Z);
+
+    private static NativeVec3 FromVector3(Vector3 value) =>
+        new NativeVec3 { X = value.X, Y = value.Y, Z = value.Z };
+}

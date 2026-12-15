@@ -1,6 +1,7 @@
 #include "Scene.h"
 
 #include <algorithm>
+#include <cmath>
 
 #include "../Core/Log.h"
 #include "nlohmann/json.hpp"
@@ -21,7 +22,12 @@ Core::Vec3 Vec3FromJson(const Json& json, Core::Vec3 fallback) {
         !json[2].is_number()) {
         return fallback;
     }
-    return {json[0].get<float>(), json[1].get<float>(), json[2].get<float>()};
+    const Core::Vec3 value{json[0].get<float>(), json[1].get<float>(), json[2].get<float>()};
+    // 1e300 のような値が float 変換で inf になる場合があるため、有限性を確認する。
+    if (!std::isfinite(value.x) || !std::isfinite(value.y) || !std::isfinite(value.z)) {
+        return fallback;
+    }
+    return value;
 }
 
 Json Vec2ToJson(Core::Vec2 v) {
@@ -32,7 +38,11 @@ Core::Vec2 Vec2FromJson(const Json& json, Core::Vec2 fallback) {
     if (!json.is_array() || json.size() < 2 || !json[0].is_number() || !json[1].is_number()) {
         return fallback;
     }
-    return {json[0].get<float>(), json[1].get<float>()};
+    const Core::Vec2 value{json[0].get<float>(), json[1].get<float>()};
+    if (!std::isfinite(value.x) || !std::isfinite(value.y)) {
+        return fallback;
+    }
+    return value;
 }
 
 Json ColorToJson(Core::Color c) {
@@ -44,7 +54,13 @@ Core::Color ColorFromJson(const Json& json, Core::Color fallback) {
         !json[2].is_number() || !json[3].is_number()) {
         return fallback;
     }
-    return {json[0].get<float>(), json[1].get<float>(), json[2].get<float>(), json[3].get<float>()};
+    const Core::Color value{json[0].get<float>(), json[1].get<float>(), json[2].get<float>(),
+                            json[3].get<float>()};
+    if (!std::isfinite(value.r) || !std::isfinite(value.g) || !std::isfinite(value.b) ||
+        !std::isfinite(value.a)) {
+        return fallback;
+    }
+    return value;
 }
 
 const char* MeshTypeToString(MeshType type) {
@@ -104,6 +120,10 @@ void Scene::DestroyEntity(std::uint32_t id) {
 void Scene::Clear() {
     m_entities.clear();
     m_nextId = 1;
+    // 接触状態も初期化する（残すと再Play時に接触開始イベントが発火しなくなる）。
+    m_collisionEvents.clear();
+    m_activePairs.clear();
+    m_prevColliderCenters.clear();
 }
 
 Entity* Scene::FindEntity(std::uint32_t id) {
@@ -156,6 +176,10 @@ Core::Vec3 Scene::GetWorldPosition(const Entity& entity) const {
 }
 
 void Scene::SetWorldPosition(Entity& entity, Core::Vec3 worldPosition) {
+    if (!std::isfinite(worldPosition.x) || !std::isfinite(worldPosition.y) ||
+        !std::isfinite(worldPosition.z)) {
+        return; // 非有限の座標は無視する（NaN伝播の防止）
+    }
     if (const Entity* parent = FindEntity(entity.parentId)) {
         entity.transform.position =
             Core::Mat4TransformPoint(Core::Mat4Inverse(GetWorldMatrix(*parent)), worldPosition);
@@ -233,17 +257,38 @@ namespace {
 // 物理用のワールド空間コライダ。
 struct WorldCollider {
     Entity* entity = nullptr;
+    Entity* body = nullptr; // 自分または祖先のRigidbody所有者（押し戻し先）
     Core::Vec3 center{};
     Core::Vec3 halfExtents{}; // Box用
     float radius = 0.0f;      // Sphere用
     bool isSphere = false;
     bool isTrigger = false;
-    bool isDynamic = false; // Rigidbodyあり
+    bool isDynamic = false;   // bodyあり、または物理外で移動した（キネマティック）
+    bool isValid = true;      // 非有限値を含む場合は判定から外す
 };
 
-WorldCollider MakeWorldCollider(const Scene& scene, Entity& entity) {
+bool IsFiniteVec3(Core::Vec3 v) {
+    return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
+}
+
+// 自分または祖先のうち、Rigidbodyを持つ最も近いエンティティを探す。
+Entity* FindBody(Scene& scene, Entity& entity) {
+    for (Entity* current = &entity; current; current = scene.FindEntity(current->parentId)) {
+        if (current->rigidbody) {
+            return current;
+        }
+        if (current->parentId == 0) {
+            break;
+        }
+    }
+    return nullptr;
+}
+
+WorldCollider MakeWorldCollider(Scene& scene, Entity& entity,
+                                const std::set<std::uint32_t>& movedIds) {
     WorldCollider result;
     result.entity = &entity;
+    result.body = FindBody(scene, entity);
     const Core::Mat4 world = scene.GetWorldMatrix(entity);
     result.center = Core::Mat4TransformPoint(world, entity.collider->offset);
     const Core::Vec3 scale{
@@ -252,12 +297,24 @@ WorldCollider MakeWorldCollider(const Scene& scene, Entity& entity) {
         Core::Vec3{world.m[2][0], world.m[2][1], world.m[2][2]}.Length(),
     };
     result.isSphere = entity.collider->shape == ColliderShape::Sphere;
-    result.halfExtents = {entity.collider->size.x * 0.5f * scale.x,
-                          entity.collider->size.y * 0.5f * scale.y,
-                          entity.collider->size.z * 0.5f * scale.z};
+    // 回転と非一様スケールを含めた真のAABB（|回転×スケール| × 半幅）。
+    const Core::Vec3 half{entity.collider->size.x * 0.5f, entity.collider->size.y * 0.5f,
+                          entity.collider->size.z * 0.5f};
+    result.halfExtents = {
+        half.x * std::abs(world.m[0][0]) + half.y * std::abs(world.m[1][0]) +
+            half.z * std::abs(world.m[2][0]),
+        half.x * std::abs(world.m[0][1]) + half.y * std::abs(world.m[1][1]) +
+            half.z * std::abs(world.m[2][1]),
+        half.x * std::abs(world.m[0][2]) + half.y * std::abs(world.m[1][2]) +
+            half.z * std::abs(world.m[2][2]),
+    };
     result.radius = entity.collider->radius * std::max({scale.x, scale.y, scale.z});
     result.isTrigger = entity.collider->isTrigger;
-    result.isDynamic = entity.rigidbody.has_value();
+    // Rigidbodyがなくても、物理外（スクリプト等）で動いたコライダは解決対象にする。
+    // 移動判定はステップ開始時に一度だけ行う（解決で戻された位置で判定が消えないように）。
+    result.isDynamic = result.body != nullptr || movedIds.count(entity.id) != 0;
+    result.isValid = IsFiniteVec3(result.center) && IsFiniteVec3(result.halfExtents) &&
+                     std::isfinite(result.radius);
     return result;
 }
 
@@ -275,11 +332,11 @@ Core::Vec3 AxisVector(int axis, float sign) {
 
 // 球aと球b。normal は a を押し出す向き。
 bool CollideSphereSphere(const WorldCollider& a, const WorldCollider& b, Core::Vec3& normal,
-                         float& penetration) {
+                         float& penetration, float slack) {
     const Core::Vec3 delta = a.center - b.center;
     const float distance = delta.Length();
     const float radiusSum = a.radius + b.radius;
-    if (distance >= radiusSum) {
+    if (distance >= radiusSum + slack) {
         return false;
     }
     normal = distance > 1e-6f ? delta * (1.0f / distance) : Core::Vec3{0.0f, 1.0f, 0.0f};
@@ -289,7 +346,7 @@ bool CollideSphereSphere(const WorldCollider& a, const WorldCollider& b, Core::V
 
 // ボックスaとボックスb（軸平行）。normal は a を押し出す向き。
 bool CollideBoxBox(const WorldCollider& a, const WorldCollider& b, Core::Vec3& normal,
-                   float& penetration) {
+                   float& penetration, float slack) {
     const Core::Vec3 delta = a.center - b.center;
     float minOverlap = 1e9f;
     int minAxis = 1;
@@ -297,7 +354,7 @@ bool CollideBoxBox(const WorldCollider& a, const WorldCollider& b, Core::Vec3& n
         const float overlap = ComponentAt(a.halfExtents, axis) +
                               ComponentAt(b.halfExtents, axis) -
                               std::abs(ComponentAt(delta, axis));
-        if (overlap <= 0.0f) {
+        if (overlap <= -slack) {
             return false;
         }
         if (overlap < minOverlap) {
@@ -313,7 +370,7 @@ bool CollideBoxBox(const WorldCollider& a, const WorldCollider& b, Core::Vec3& n
 
 // 球とボックス。normal は球を押し出す向き。
 bool CollideSphereBox(const WorldCollider& sphere, const WorldCollider& box, Core::Vec3& normal,
-                      float& penetration) {
+                      float& penetration, float slack) {
     const Core::Vec3 boxMin = box.center - box.halfExtents;
     const Core::Vec3 boxMax = box.center + box.halfExtents;
     const Core::Vec3 closest{std::clamp(sphere.center.x, boxMin.x, boxMax.x),
@@ -322,7 +379,7 @@ bool CollideSphereBox(const WorldCollider& sphere, const WorldCollider& box, Cor
     const Core::Vec3 delta = sphere.center - closest;
     const float distance = delta.Length();
     if (distance > 1e-6f) {
-        if (distance >= sphere.radius) {
+        if (distance >= sphere.radius + slack) {
             return false;
         }
         normal = delta * (1.0f / distance);
@@ -349,17 +406,20 @@ bool CollideSphereBox(const WorldCollider& sphere, const WorldCollider& box, Cor
 
 // aとbの衝突。normal は a を押し出す向き。
 bool ComputeCollision(const WorldCollider& a, const WorldCollider& b, Core::Vec3& normal,
-                      float& penetration) {
+                      float& penetration, float slack = 0.0f) {
+    if (!a.isValid || !b.isValid) {
+        return false;
+    }
     if (a.isSphere && b.isSphere) {
-        return CollideSphereSphere(a, b, normal, penetration);
+        return CollideSphereSphere(a, b, normal, penetration, slack);
     }
     if (!a.isSphere && !b.isSphere) {
-        return CollideBoxBox(a, b, normal, penetration);
+        return CollideBoxBox(a, b, normal, penetration, slack);
     }
     if (a.isSphere) {
-        return CollideSphereBox(a, b, normal, penetration);
+        return CollideSphereBox(a, b, normal, penetration, slack);
     }
-    const bool hit = CollideSphereBox(b, a, normal, penetration);
+    const bool hit = CollideSphereBox(b, a, normal, penetration, slack);
     normal = normal * -1.0f;
     return hit;
 }
@@ -378,39 +438,167 @@ void ApplyVelocityResponse(Entity& entity, Core::Vec3 outwardNormal) {
 } // namespace
 
 void Scene::StepPhysics(float deltaTime) {
-    constexpr float kGravity = -9.8f;
     m_collisionEvents.clear();
-    if (deltaTime <= 0.0f) {
+    if (deltaTime <= 0.0f || !std::isfinite(deltaTime)) {
         return;
     }
-
-    // 重力と速度で動かす（ColliderのないRigidbodyは自由落下のみ）。
+    // 物理外で移動したコライダ（スクリプトの move 等）をステップ開始時に検出する。
+    // 初回ステップ（前回位置なし）は基準作りとして移動扱いにしない。
+    m_stepMovedIds.clear();
+    if (!m_prevColliderCenters.empty()) {
+        for (Entity& entity : m_entities) {
+            if (!entity.collider) {
+                continue;
+            }
+            const Core::Mat4 world = GetWorldMatrix(entity);
+            const Core::Vec3 center =
+                Core::Mat4TransformPoint(world, entity.collider->offset);
+            const auto it = m_prevColliderCenters.find(entity.id);
+            if (it == m_prevColliderCenters.end() ||
+                (center - it->second).Length() > 1e-6f) {
+                m_stepMovedIds.insert(entity.id);
+            }
+        }
+    }
+    // 高速で動く物体が薄い壁をすり抜けないよう、速度とコライダ寸法から分割数を決める。
+    float maxSpeed = 0.0f;
+    for (const Entity& entity : m_entities) {
+        if (entity.rigidbody && IsFiniteVec3(entity.rigidbody->velocity)) {
+            maxSpeed = std::max(maxSpeed, entity.rigidbody->velocity.Length());
+        }
+    }
+    float minExtent = 1.0f;
     for (Entity& entity : m_entities) {
+        if (entity.collider) {
+            const WorldCollider collider = MakeWorldCollider(*this, entity, m_stepMovedIds);
+            const float extent = collider.isSphere
+                                     ? collider.radius
+                                     : std::min({collider.halfExtents.x, collider.halfExtents.y,
+                                                 collider.halfExtents.z});
+            if (std::isfinite(extent) && extent > 0.0f) {
+                minExtent = std::min(minExtent, extent);
+            }
+        }
+    }
+    const int baselineSubsteps =
+        std::clamp(static_cast<int>(std::ceil(deltaTime * 240.0f)), 1, 64);
+    const int speedSubsteps = std::clamp(
+        static_cast<int>(std::ceil(maxSpeed * deltaTime / std::max(0.05f, minExtent * 0.5f))),
+        1, 64);
+    const int substeps = std::max(baselineSubsteps, speedSubsteps);
+    const float subDeltaTime = deltaTime / static_cast<float>(substeps);
+
+    std::map<std::pair<std::uint32_t, std::uint32_t>, bool> seenPairs;
+    for (int substep = 0; substep < substeps; ++substep) {
+        StepPhysicsSubstep(subDeltaTime, seenPairs);
+    }
+
+    // 解決後の最終状態で接触集合を作り直し、前ステップとの差分で接触開始を通知する。
+    // （解決で生じた接触や、ちょうど触れた状態の接触を取りこぼさないため）
+    std::vector<WorldCollider> colliders;
+    for (Entity& entity : m_entities) {
+        if (entity.collider) {
+            colliders.push_back(MakeWorldCollider(*this, entity, m_stepMovedIds));
+        }
+    }
+    constexpr float kContactSlack = 0.001f;
+    std::set<std::pair<std::uint32_t, std::uint32_t>> finalPairs;
+    std::map<std::pair<std::uint32_t, std::uint32_t>, bool> finalPairTriggers;
+    for (std::size_t i = 0; i < colliders.size(); ++i) {
+        for (std::size_t j = i + 1; j < colliders.size(); ++j) {
+            const WorldCollider& a = colliders[i];
+            const WorldCollider& b = colliders[j];
+            if (a.body && a.body == b.body) {
+                continue; // 同じ剛体の中のコライダ同士は判定しない
+            }
+            if (!a.isDynamic && !b.isDynamic) {
+                continue; // どちらも動いていないペアは接触イベントの対象外
+            }
+            Core::Vec3 normal;
+            float penetration = 0.0f;
+            if (!ComputeCollision(a, b, normal, penetration, kContactSlack)) {
+                continue;
+            }
+            const auto key = std::make_pair(std::min(a.entity->id, b.entity->id),
+                                            std::max(a.entity->id, b.entity->id));
+            finalPairs.insert(key);
+            finalPairTriggers[key] = a.isTrigger || b.isTrigger;
+        }
+    }
+    // ステップ中に通過した接触（最終状態では離れている）も1回だけ通知する。
+    for (const auto& [key, isTrigger] : seenPairs) {
+        if (m_activePairs.count(key) == 0) {
+            m_collisionEvents.push_back({key.first, key.second, isTrigger});
+        }
+    }
+    for (const auto& [key, isTrigger] : finalPairTriggers) {
+        if (m_activePairs.count(key) == 0 && seenPairs.count(key) == 0) {
+            m_collisionEvents.push_back({key.first, key.second, isTrigger});
+        }
+    }
+    m_activePairs = std::move(finalPairs);
+
+    // 次ステップのスクリプト移動検出用に、解決後の中心を控える。
+    m_prevColliderCenters.clear();
+    for (const WorldCollider& collider : colliders) {
+        if (collider.isValid) {
+            m_prevColliderCenters[collider.entity->id] = collider.center;
+        }
+    }
+}
+
+void Scene::StepPhysicsSubstep(
+    float deltaTime, std::map<std::pair<std::uint32_t, std::uint32_t>, bool>& seenPairs) {
+    constexpr float kGravity = -9.8f;
+
+    // 重力と速度で動かす。親子の剛体で重力が二重にならないよう、
+    // 開始時点のワールド位置を控えてから「開始位置 + 自分の速度×dt」へ置く。
+    std::vector<Core::Vec3> beforePositions;
+    beforePositions.reserve(m_entities.size());
+    for (const Entity& entity : m_entities) {
+        beforePositions.push_back(GetWorldPosition(entity));
+    }
+    for (std::size_t i = 0; i < m_entities.size(); ++i) {
+        Entity& entity = m_entities[i];
         if (!entity.rigidbody) {
+            continue;
+        }
+        if (!IsFiniteVec3(entity.rigidbody->velocity)) {
+            entity.rigidbody->velocity = {}; // 非有限の速度は止めて回復する
             continue;
         }
         if (entity.rigidbody->useGravity) {
             entity.rigidbody->velocity.y += kGravity * deltaTime;
         }
-        SetWorldPosition(entity,
-                         GetWorldPosition(entity) + entity.rigidbody->velocity * deltaTime);
+        SetWorldPosition(entity, beforePositions[i] + entity.rigidbody->velocity * deltaTime);
     }
 
-    std::set<std::pair<std::uint32_t, std::uint32_t>> currentPairs;
     // 解決を2回繰り返して、角に挟まった場合の押し戻し不足を減らす。
     for (int pass = 0; pass < 2; ++pass) {
         std::vector<WorldCollider> colliders;
         for (Entity& entity : m_entities) {
             if (entity.collider) {
-                colliders.push_back(MakeWorldCollider(*this, entity));
+                colliders.push_back(MakeWorldCollider(*this, entity, m_stepMovedIds));
             }
         }
+        const auto refreshCenters = [this, &colliders](Entity* movedBody) {
+            // 押し戻しで動いた剛体とその子孫のコライダ中心を作り直す。
+            for (WorldCollider& collider : colliders) {
+                if (collider.body == movedBody || collider.entity == movedBody) {
+                    const Core::Mat4 world = GetWorldMatrix(*collider.entity);
+                    collider.center =
+                        Core::Mat4TransformPoint(world, collider.entity->collider->offset);
+                }
+            }
+        };
         for (std::size_t i = 0; i < colliders.size(); ++i) {
             for (std::size_t j = i + 1; j < colliders.size(); ++j) {
                 WorldCollider& a = colliders[i];
                 WorldCollider& b = colliders[j];
-                const bool triggerPair = a.isTrigger || b.isTrigger;
-                if (!a.isDynamic && !b.isDynamic && !triggerPair) {
+                if (a.body && a.body == b.body) {
+                    continue; // 同じ剛体の中のコライダ同士は判定しない
+                }
+                if (!a.isDynamic && !b.isDynamic) {
                     continue; // 静的同士は判定不要
                 }
                 Core::Vec3 normal;
@@ -418,39 +606,45 @@ void Scene::StepPhysics(float deltaTime) {
                 if (!ComputeCollision(a, b, normal, penetration)) {
                     continue;
                 }
+                const bool triggerPair = a.isTrigger || b.isTrigger;
                 if (pass == 0) {
                     const auto key = std::make_pair(std::min(a.entity->id, b.entity->id),
                                                     std::max(a.entity->id, b.entity->id));
-                    currentPairs.insert(key);
-                    if (m_activePairs.count(key) == 0) {
-                        m_collisionEvents.push_back({a.entity->id, b.entity->id, triggerPair});
-                    }
+                    seenPairs[key] = triggerPair;
                 }
                 if (triggerPair) {
                     continue; // トリガーは押し戻さない
                 }
-                // 押し戻し（動的同士は半分ずつ）。
+                // 押し戻し先は剛体の所有者（子コライダの場合は親）。キネマティックは自分。
+                Entity* targetA = a.body ? a.body : a.entity;
+                Entity* targetB = b.body ? b.body : b.entity;
                 if (a.isDynamic && b.isDynamic) {
-                    SetWorldPosition(*a.entity,
-                                     GetWorldPosition(*a.entity) + normal * (penetration * 0.5f));
-                    SetWorldPosition(*b.entity,
-                                     GetWorldPosition(*b.entity) - normal * (penetration * 0.5f));
+                    SetWorldPosition(*targetA,
+                                     GetWorldPosition(*targetA) + normal * (penetration * 0.5f));
+                    SetWorldPosition(*targetB,
+                                     GetWorldPosition(*targetB) - normal * (penetration * 0.5f));
                 } else if (a.isDynamic) {
-                    SetWorldPosition(*a.entity,
-                                     GetWorldPosition(*a.entity) + normal * penetration);
+                    SetWorldPosition(*targetA,
+                                     GetWorldPosition(*targetA) + normal * penetration);
                 } else if (b.isDynamic) {
-                    SetWorldPosition(*b.entity,
-                                     GetWorldPosition(*b.entity) - normal * penetration);
+                    SetWorldPosition(*targetB,
+                                     GetWorldPosition(*targetB) - normal * penetration);
                 }
-                ApplyVelocityResponse(*a.entity, normal);
-                ApplyVelocityResponse(*b.entity, normal * -1.0f);
-                // 押し戻し後の位置で次のペア判定ができるよう中心を更新する。
-                a.center = a.center + normal * (a.isDynamic ? penetration * (b.isDynamic ? 0.5f : 1.0f) : 0.0f);
-                b.center = b.center - normal * (b.isDynamic ? penetration * (a.isDynamic ? 0.5f : 1.0f) : 0.0f);
+                if (a.body) {
+                    ApplyVelocityResponse(*a.body, normal);
+                }
+                if (b.body) {
+                    ApplyVelocityResponse(*b.body, normal * -1.0f);
+                }
+                if (a.isDynamic) {
+                    refreshCenters(targetA);
+                }
+                if (b.isDynamic) {
+                    refreshCenters(targetB);
+                }
             }
         }
     }
-    m_activePairs = std::move(currentPairs);
 }
 
 std::string Scene::Serialize() const {
@@ -529,7 +723,8 @@ std::string Scene::Serialize() const {
         }
         root["entities"].push_back(std::move(item));
     }
-    return root.dump(2);
+    // 万一UTF-8でない文字列が混ざっても例外で落ちないよう、置換して出力する。
+    return root.dump(2, ' ', false, Json::error_handler_t::replace);
 }
 
 bool Scene::Deserialize(const std::string& jsonText) {
@@ -599,6 +794,12 @@ bool Scene::Deserialize(const std::string& jsonText) {
                         ColliderShapeFromString(item["collider"].value("shape", std::string("Box")));
                     collider.size = Vec3FromJson(item["collider"].value("size", Json()), {1.0f, 1.0f, 1.0f});
                     collider.radius = item["collider"].value("radius", 0.5f);
+                    collider.size = {std::max(collider.size.x, 0.0f),
+                                     std::max(collider.size.y, 0.0f),
+                                     std::max(collider.size.z, 0.0f)};
+                    if (!std::isfinite(collider.radius) || collider.radius < 0.0f) {
+                        collider.radius = 0.5f;
+                    }
                     collider.offset = Vec3FromJson(item["collider"].value("offset", Json()), {});
                     collider.isTrigger = item["collider"].value("trigger", false);
                     entity.collider = collider;
@@ -608,6 +809,10 @@ bool Scene::Deserialize(const std::string& jsonText) {
                     rigidbody.velocity = Vec3FromJson(item["rigidbody"].value("velocity", Json()), {});
                     rigidbody.useGravity = item["rigidbody"].value("gravity", true);
                     rigidbody.bounciness = item["rigidbody"].value("bounciness", 0.0f);
+                    if (!std::isfinite(rigidbody.bounciness)) {
+                        rigidbody.bounciness = 0.0f;
+                    }
+                    rigidbody.bounciness = std::clamp(rigidbody.bounciness, 0.0f, 1.0f);
                     entity.rigidbody = rigidbody;
                 }
                 if (item.contains("script")) {
@@ -663,6 +868,10 @@ bool Scene::Deserialize(const std::string& jsonText) {
         name = root.value("name", std::string("Untitled"));
         m_entities = std::move(loaded);
         m_nextId = maxId + 1;
+        // シーンを差し替えたら接触状態も初期化する（Stop→Playで接触開始が再発火するように）。
+        m_collisionEvents.clear();
+        m_activePairs.clear();
+        m_prevColliderCenters.clear();
         return true;
     } catch (const std::exception&) {
         Core::LogError("Scene deserialize failed: invalid value types");

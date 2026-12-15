@@ -39,6 +39,7 @@ const char* MeshTypeName(Engine::MeshType type) {
     case Engine::MeshType::Plane: return "Plane";
     case Engine::MeshType::Cylinder: return "Cylinder";
     case Engine::MeshType::Sphere: return "Sphere";
+    case Engine::MeshType::Custom: return "Custom (OBJ)";
     }
     return "Cube";
 }
@@ -155,14 +156,14 @@ std::wstring ShowFileDialog(HWND owner, bool saveDialog, DialogKind kind,
         dialog->SetFileTypes(static_cast<UINT>(std::size(filters)), filters);
     } else if (kind == DialogKind::Script) {
         const COMDLG_FILTERSPEC filters[] = {
-            {L"Lua Script (*.lua)", L"*.lua"},
+            {L"C# Script (*.cs)", L"*.cs"},
             {L"All Files (*.*)", L"*.*"},
         };
         dialog->SetFileTypes(static_cast<UINT>(std::size(filters)), filters);
     } else if (kind == DialogKind::Asset) {
         const COMDLG_FILTERSPEC filters[] = {
-            {L"Assets (*.png;*.jpg;*.jpeg;*.bmp;*.obj;*.lua)",
-             L"*.png;*.jpg;*.jpeg;*.bmp;*.obj;*.lua"},
+            {L"Assets (*.png;*.jpg;*.jpeg;*.bmp;*.obj;*.cs)",
+             L"*.png;*.jpg;*.jpeg;*.bmp;*.obj;*.cs"},
             {L"All Files (*.*)", L"*.*"},
         };
         dialog->SetFileTypes(static_cast<UINT>(std::size(filters)), filters);
@@ -242,7 +243,7 @@ bool IsModelPath(const std::string& path) {
 }
 
 bool IsScriptPath(const std::string& path) {
-    return HasExtension(path, ".lua");
+    return HasExtension(path, ".cs");
 }
 
 } // namespace
@@ -660,10 +661,51 @@ void EditorScene::BuildGame() {
         return;
     }
 
-    // シーンが参照するアセットを相対パスを保ってコピーする。
+    // C#スクリプトをコンパイルし、実行に必要なファイルを同梱する。
     namespace fs = std::filesystem;
-    const fs::path sceneDir(GetSceneDirectory());
     const fs::path outputDir(folder);
+    bool hasScripts = false;
+    for (const Engine::Entity& entity : m_scene.GetEntities()) {
+        if (entity.script && !entity.script->scriptPath.empty()) {
+            hasScripts = true;
+            break;
+        }
+    }
+    if (hasScripts) {
+        if (!m_scriptSystem.CompileScripts(m_scene)) {
+            ShowResult("Build Failed",
+                       "C# script compilation failed. See the Console for details.");
+            return;
+        }
+        const fs::path exeDir(GetExeDirectory());
+        const auto copyScriptingFile = [&outputDir](const fs::path& source) {
+            return CopyFileW(source.wstring().c_str(),
+                             (outputDir / source.filename()).wstring().c_str(), FALSE) != FALSE;
+        };
+        bool copiedScripting = copyScriptingFile(fs::path(m_scriptSystem.GetCompiledAssemblyPath()));
+        // スクリプト実行基盤（MuDX.Scriptingと依存DLL）をexeの隣からコピーする。
+        std::error_code error;
+        for (const auto& entry : fs::directory_iterator(exeDir, error)) {
+            const std::string name = entry.path().filename().string();
+            const bool isScriptingFile =
+                name.rfind("MuDX.Scripting.", 0) == 0 ||
+                name.rfind("Microsoft.CodeAnalysis", 0) == 0 ||
+                name == "System.Collections.Immutable.dll" ||
+                name == "System.Reflection.Metadata.dll";
+            if (entry.is_regular_file() && isScriptingFile) {
+                copiedScripting = copyScriptingFile(entry.path()) && copiedScripting;
+            }
+        }
+        if (!copiedScripting) {
+            ShowResult("Build Failed",
+                       "Could not copy scripting files. Build the MuDX.Scripting project "
+                       "so its output is next to the editor.");
+            return;
+        }
+    }
+
+    // シーンが参照するアセットを相対パスを保ってコピーする（.csはコンパイル済みDLLで代替）。
+    const fs::path sceneDir(GetSceneDirectory());
     std::set<std::string> assetPaths;
     for (const Engine::Entity& entity : m_scene.GetEntities()) {
         if (entity.meshRenderer) {
@@ -676,9 +718,6 @@ void EditorScene::BuildGame() {
         }
         if (entity.spriteRenderer && !entity.spriteRenderer->texturePath.empty()) {
             assetPaths.insert(entity.spriteRenderer->texturePath);
-        }
-        if (entity.script && !entity.script->scriptPath.empty()) {
-            assetPaths.insert(entity.script->scriptPath);
         }
     }
     int copiedAssets = 0;
@@ -704,6 +743,9 @@ void EditorScene::BuildGame() {
         "Run the .exe there to play. scene.json and assets must stay next to it.\n"
         "Assets copied: " +
         std::to_string(copiedAssets);
+    if (hasScripts) {
+        message += "\nThis game uses C# scripts, so the .NET 8 runtime is required to run it.";
+    }
     if (failedAssets > 0) {
         message += " (failed: " + std::to_string(failedAssets) + ", see Console)";
     }
@@ -778,10 +820,12 @@ std::string EditorScene::ImportAssetFile(const std::wstring& sourcePath) {
 void EditorScene::CreateEntityFromAsset(const std::string& relativePath) {
     if (IsScriptPath(relativePath)) {
         // スクリプトアセットはスクリプト付きエンティティとして配置する。
-        const std::string stem =
+        // path::string() はWindowsではANSIコードページ変換になるため、日本語ファイル名でも
+        // UTF-8のまま扱えるようワイド文字列経由で変換する。
+        const std::string stem = WideToUtf8(
             std::filesystem::path(std::u8string(relativePath.begin(), relativePath.end()))
                 .stem()
-                .string();
+                .generic_wstring());
         Engine::Entity& entity = m_scene.CreateEntity(stem.empty() ? "Script" : stem);
         Engine::ScriptComponent script;
         script.scriptPath = relativePath;
@@ -848,46 +892,62 @@ void EditorScene::CreateScriptForEntity(Engine::Entity& entity) {
     std::error_code error;
     fs::create_directories(assetsDir, error);
 
-    // エンティティ名からファイル名を作る（使えない文字は _ に置き換える）。
+    // エンティティ名からC#のクラス名として使えるファイル名を作る（PascalCase）。
     std::string fileStem;
+    bool capitalizeNext = true;
     for (char c : entity.name) {
-        const bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
-                        (c >= '0' && c <= '9') || c == '_' || c == '-';
-        fileStem += ok ? c : '_';
+        const bool isAlpha = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+        const bool isDigit = c >= '0' && c <= '9';
+        if (isAlpha || isDigit) {
+            if (capitalizeNext && c >= 'a' && c <= 'z') {
+                c = static_cast<char>(c - 'a' + 'A');
+            }
+            fileStem += c;
+            capitalizeNext = false;
+        } else {
+            capitalizeNext = true;
+        }
     }
-    if (fileStem.empty()) {
-        fileStem = "script";
+    if (fileStem.empty() || (fileStem[0] >= '0' && fileStem[0] <= '9')) {
+        fileStem = "Script" + fileStem;
     }
+    std::string className = fileStem;
     fs::path destination = assetsDir / fs::path(std::u8string(fileStem.begin(), fileStem.end()) +
-                                                std::u8string(u8".lua"));
+                                                std::u8string(u8".cs"));
     for (int suffix = 1; fs::exists(destination); ++suffix) {
-        const std::string suffixText = std::to_string(suffix);
-        destination = assetsDir / fs::path(std::u8string(fileStem.begin(), fileStem.end()) +
-                                           std::u8string(u8"_") +
-                                           std::u8string(suffixText.begin(), suffixText.end()) +
-                                           std::u8string(u8".lua"));
+        className = fileStem + std::to_string(suffix);
+        destination = assetsDir / fs::path(std::u8string(className.begin(), className.end()) +
+                                           std::u8string(u8".cs"));
     }
 
     const std::string templateText =
-        "-- MuDXEngine スクリプト: " + entity.name + "\n"
-        "-- self: このエンティティ / input: キー入力 / log(): Consoleへ出力\n"
+        "using MuDX.Scripting;\n"
         "\n"
-        "function on_start()\n"
-        "    log(self.name .. \" started\")\n"
-        "end\n"
+        "// MuDXEngine スクリプト: " + entity.name + "\n"
+        "// Entity: このエンティティ / Input: キー入力 / Debug.Log: Consoleへ出力\n"
+        "public class " + className + " : ScriptBehaviour\n"
+        "{\n"
+        "    public override void OnStart()\n"
+        "    {\n"
+        "        Debug.Log(Name + \" started\");\n"
+        "    }\n"
         "\n"
-        "function on_update(dt)\n"
-        "    -- 例: WASDで移動する\n"
-        "    -- if input.is_key_down(\"W\") then self:move(0, 0, 3 * dt) end\n"
-        "end\n"
+        "    public override void OnUpdate(float deltaTime)\n"
+        "    {\n"
+        "        // 例: WASDで移動する\n"
+        "        // if (Input.GetKey(KeyCode.W)) Entity.Move(0, 0, 3 * deltaTime);\n"
+        "    }\n"
         "\n"
-        "function on_collision(other)\n"
-        "    -- トリガーでないコライダに当たったときに呼ばれる\n"
-        "end\n"
+        "    public override void OnCollision(Entity other)\n"
+        "    {\n"
+        "        // トリガーでないコライダに当たったときに呼ばれる\n"
+        "    }\n"
         "\n"
-        "function on_trigger(other)\n"
-        "    -- トリガーに触れたときに呼ばれる\n"
-        "end\n";
+        "    public override void OnTrigger(Entity other)\n"
+        "    {\n"
+        "        // トリガーに触れたときに呼ばれる\n"
+        "    }\n"
+        "}\n";
     if (!WriteTextFile(destination.wstring(), templateText)) {
         ShowResult("Create Script Failed", "Could not write the script file.");
         return;
@@ -904,7 +964,13 @@ void EditorScene::OpenScriptFile(const std::string& relativePath) {
     const std::filesystem::path path =
         std::filesystem::path(GetSceneDirectory()) /
         std::filesystem::path(std::u8string(relativePath.begin(), relativePath.end()));
-    ShellExecuteW(nullptr, L"open", path.wstring().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    const auto result = reinterpret_cast<std::intptr_t>(
+        ShellExecuteW(nullptr, L"open", path.wstring().c_str(), nullptr, nullptr, SW_SHOWNORMAL));
+    if (result <= 32) {
+        // 拡張子に関連付けがない環境ではメモ帳で開く。
+        ShellExecuteW(nullptr, L"open", L"notepad.exe", path.wstring().c_str(), nullptr,
+                      SW_SHOWNORMAL);
+    }
 }
 
 void EditorScene::BuildDefaultDockLayout(unsigned int dockspaceId) {
@@ -1494,7 +1560,7 @@ void EditorScene::DrawInspectorPanel() {
     if (entity->script) {
         if (ImGui::CollapsingHeader("Script", ImGuiTreeNodeFlags_DefaultOpen)) {
             const std::string scriptLabel = entity->script->scriptPath.empty()
-                                                ? "(Drop .lua / Click to select)"
+                                                ? "(Drop .cs / Click to select)"
                                                 : entity->script->scriptPath;
             if (ImGui::Button(scriptLabel.c_str())) {
                 const std::wstring path = ShowFileDialog(

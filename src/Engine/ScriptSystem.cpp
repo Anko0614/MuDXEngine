@@ -1,23 +1,31 @@
 #include "ScriptSystem.h"
 
 #include <algorithm>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
-#include <optional>
-#include <tuple>
+#include <string>
 #include <vector>
 
 #include "../Core/Log.h"
 #include "../Core/Math.h"
 
-#define SOL_ALL_SAFETIES_ON 1
-#if defined(_MSC_VER)
-#pragma warning(push, 0)
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
 #endif
-#include <sol/sol.hpp>
-#if defined(_MSC_VER)
-#pragma warning(pop)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <Windows.h>
+#define MUDX_CDECL __cdecl
+#else
+#include <dlfcn.h>
+#include <unistd.h>
+#define MUDX_CDECL
 #endif
 
 namespace MuDX::Engine {
@@ -27,39 +35,617 @@ namespace {
 constexpr float kDegToRad = 3.14159265f / 180.0f;
 constexpr float kRadToDeg = 180.0f / 3.14159265f;
 
+// ---- マネージド側（MuDX.Scripting）との共有定義 ----
+// レイアウトは MuDX.Scripting/NativeApi.cs と一致させること。
+
+struct NativeVec3 {
+    float x;
+    float y;
+    float z;
+};
+
+struct NativeApiTable {
+    void (MUDX_CDECL* Log)(const char*);
+    void (MUDX_CDECL* LogError)(const char*);
+    int (MUDX_CDECL* GetEntityName)(std::uint32_t, char*, int);
+    std::uint32_t (MUDX_CDECL* FindEntity)(const char*);
+    std::uint32_t (MUDX_CDECL* CreateEntity)(const char*);
+    void (MUDX_CDECL* DestroyEntity)(std::uint32_t);
+    NativeVec3 (MUDX_CDECL* GetPosition)(std::uint32_t);
+    void (MUDX_CDECL* SetPosition)(std::uint32_t, NativeVec3);
+    NativeVec3 (MUDX_CDECL* GetRotation)(std::uint32_t);
+    void (MUDX_CDECL* SetRotation)(std::uint32_t, NativeVec3);
+    NativeVec3 (MUDX_CDECL* GetScale)(std::uint32_t);
+    void (MUDX_CDECL* SetScale)(std::uint32_t, NativeVec3);
+    void (MUDX_CDECL* SetColor)(std::uint32_t, float, float, float, float);
+    NativeVec3 (MUDX_CDECL* GetVelocity)(std::uint32_t);
+    void (MUDX_CDECL* SetVelocity)(std::uint32_t, NativeVec3);
+    int (MUDX_CDECL* IsKeyDown)(int);
+    int (MUDX_CDECL* IsKeyPressed)(int);
+    int (MUDX_CDECL* IsMouseDown)(int);
+};
+
+// ネイティブAPIが参照する実行中コンテキスト（単一スレッドのゲームループ前提）。
+struct ScriptContext {
+    Scene* scene = nullptr;
+    const Platform::Input* input = nullptr;
+    std::vector<std::uint32_t>* pendingDestroy = nullptr;
+};
+
+ScriptContext g_context;
+
+Entity* ResolveEntity(std::uint32_t id) {
+    return g_context.scene ? g_context.scene->FindEntity(id) : nullptr;
+}
+
+void MUDX_CDECL NativeLog(const char* message) {
+    Core::LogInfo(message ? message : "");
+}
+
+void MUDX_CDECL NativeLogError(const char* message) {
+    Core::LogError(message ? message : "");
+}
+
+int MUDX_CDECL NativeGetEntityName(std::uint32_t id, char* buffer, int capacity) {
+    const Entity* entity = ResolveEntity(id);
+    if (!entity || !buffer || capacity <= 0) {
+        return -1;
+    }
+    const std::size_t length =
+        std::min(entity->name.size(), static_cast<std::size_t>(capacity - 1));
+    std::memcpy(buffer, entity->name.data(), length);
+    buffer[length] = '\0';
+    return static_cast<int>(length);
+}
+
+std::uint32_t MUDX_CDECL NativeFindEntity(const char* name) {
+    if (!g_context.scene || !name) {
+        return 0;
+    }
+    for (const Entity& entity : g_context.scene->GetEntities()) {
+        if (entity.name == name) {
+            return entity.id;
+        }
+    }
+    return 0;
+}
+
+std::uint32_t MUDX_CDECL NativeCreateEntity(const char* name) {
+    if (!g_context.scene) {
+        return 0;
+    }
+    return g_context.scene->CreateEntity(name ? name : "Entity").id;
+}
+
+void MUDX_CDECL NativeDestroyEntity(std::uint32_t id) {
+    if (g_context.pendingDestroy) {
+        g_context.pendingDestroy->push_back(id);
+    }
+}
+
+NativeVec3 MUDX_CDECL NativeGetPosition(std::uint32_t id) {
+    const Entity* entity = ResolveEntity(id);
+    if (!entity) {
+        return {};
+    }
+    const Core::Vec3 position = g_context.scene->GetWorldPosition(*entity);
+    return {position.x, position.y, position.z};
+}
+
+void MUDX_CDECL NativeSetPosition(std::uint32_t id, NativeVec3 value) {
+    if (Entity* entity = ResolveEntity(id)) {
+        g_context.scene->SetWorldPosition(*entity, {value.x, value.y, value.z});
+    }
+}
+
+NativeVec3 MUDX_CDECL NativeGetRotation(std::uint32_t id) {
+    const Entity* entity = ResolveEntity(id);
+    if (!entity) {
+        return {};
+    }
+    const Core::Vec3 rotation = entity->transform.rotation * kRadToDeg;
+    return {rotation.x, rotation.y, rotation.z};
+}
+
+void MUDX_CDECL NativeSetRotation(std::uint32_t id, NativeVec3 value) {
+    if (Entity* entity = ResolveEntity(id)) {
+        entity->transform.rotation = {value.x * kDegToRad, value.y * kDegToRad,
+                                      value.z * kDegToRad};
+    }
+}
+
+NativeVec3 MUDX_CDECL NativeGetScale(std::uint32_t id) {
+    const Entity* entity = ResolveEntity(id);
+    if (!entity) {
+        return {1.0f, 1.0f, 1.0f};
+    }
+    const Core::Vec3 scale = entity->transform.scale;
+    return {scale.x, scale.y, scale.z};
+}
+
+void MUDX_CDECL NativeSetScale(std::uint32_t id, NativeVec3 value) {
+    if (Entity* entity = ResolveEntity(id)) {
+        entity->transform.scale = {value.x, value.y, value.z};
+    }
+}
+
+void MUDX_CDECL NativeSetColor(std::uint32_t id, float r, float g, float b, float a) {
+    if (Entity* entity = ResolveEntity(id)) {
+        if (entity->meshRenderer) {
+            entity->meshRenderer->color = {r, g, b, a};
+        }
+        if (entity->spriteRenderer) {
+            entity->spriteRenderer->color = {r, g, b, a};
+        }
+    }
+}
+
+NativeVec3 MUDX_CDECL NativeGetVelocity(std::uint32_t id) {
+    const Entity* entity = ResolveEntity(id);
+    if (!entity || !entity->rigidbody) {
+        return {};
+    }
+    const Core::Vec3 velocity = entity->rigidbody->velocity;
+    return {velocity.x, velocity.y, velocity.z};
+}
+
+void MUDX_CDECL NativeSetVelocity(std::uint32_t id, NativeVec3 value) {
+    if (Entity* entity = ResolveEntity(id); entity && entity->rigidbody) {
+        entity->rigidbody->velocity = {value.x, value.y, value.z};
+    }
+}
+
+// KeyCode（MuDX.Scripting/Input.cs）の数値から入力を引く。
+bool QueryKey(int code, bool pressed) {
+    if (!g_context.input) {
+        return false;
+    }
+    using Platform::Key;
+    const auto check = [pressed](Key key) {
+        return pressed ? g_context.input->IsKeyPressedStep(key) : g_context.input->IsKeyDown(key);
+    };
+    switch (code) {
+    case 0: return check(Key::Left);
+    case 1: return check(Key::Right);
+    case 2: return check(Key::Up);
+    case 3: return check(Key::Down);
+    case 4: return check(Key::W);
+    case 5: return check(Key::A);
+    case 6: return check(Key::S);
+    case 7: return check(Key::D);
+    case 8: return check(Key::Q);
+    case 9: return check(Key::E);
+    case 10: return check(Key::R);
+    case 11: return check(Key::Space);
+    case 12: return check(Key::Escape);
+    case 13: return check(Key::Enter);
+    case 14: return check(Key::Delete);
+    case 15: return check(Key::Num1);
+    case 16: return check(Key::Num2);
+    case 17: return check(Key::Num3);
+    case 18: return check(Key::F1);
+    case 19: return check(Key::M);
+    case 20: return check(Key::LeftShift) || check(Key::RightShift);
+    case 21: return check(Key::LeftControl) || check(Key::RightControl);
+    case 22: return check(Key::LeftAlt) || check(Key::RightAlt);
+    default: return false;
+    }
+}
+
+int MUDX_CDECL NativeIsKeyDown(int code) {
+    return QueryKey(code, false) ? 1 : 0;
+}
+
+int MUDX_CDECL NativeIsKeyPressed(int code) {
+    return QueryKey(code, true) ? 1 : 0;
+}
+
+int MUDX_CDECL NativeIsMouseDown(int code) {
+    if (!g_context.input) {
+        return 0;
+    }
+    switch (code) {
+    case 0: return g_context.input->IsMouseButtonDown(Platform::MouseButton::Left) ? 1 : 0;
+    case 1: return g_context.input->IsMouseButtonDown(Platform::MouseButton::Right) ? 1 : 0;
+    case 2: return g_context.input->IsMouseButtonDown(Platform::MouseButton::Middle) ? 1 : 0;
+    default: return 0;
+    }
+}
+
+NativeApiTable MakeNativeApiTable() {
+    NativeApiTable table{};
+    table.Log = &NativeLog;
+    table.LogError = &NativeLogError;
+    table.GetEntityName = &NativeGetEntityName;
+    table.FindEntity = &NativeFindEntity;
+    table.CreateEntity = &NativeCreateEntity;
+    table.DestroyEntity = &NativeDestroyEntity;
+    table.GetPosition = &NativeGetPosition;
+    table.SetPosition = &NativeSetPosition;
+    table.GetRotation = &NativeGetRotation;
+    table.SetRotation = &NativeSetRotation;
+    table.GetScale = &NativeGetScale;
+    table.SetScale = &NativeSetScale;
+    table.SetColor = &NativeSetColor;
+    table.GetVelocity = &NativeGetVelocity;
+    table.SetVelocity = &NativeSetVelocity;
+    table.IsKeyDown = &NativeIsKeyDown;
+    table.IsKeyPressed = &NativeIsKeyPressed;
+    table.IsMouseDown = &NativeIsMouseDown;
+    return table;
+}
+
+// ---- hostfxr（.NETランタイムのホスティング） ----
+
+#if defined(_WIN32)
+using char_t = wchar_t;
+#else
+using char_t = char;
+#endif
+
+using hostfxr_handle = void*;
+struct hostfxr_initialize_parameters {
+    std::size_t size;
+    const char_t* host_path;
+    const char_t* dotnet_root;
+};
+using hostfxr_initialize_for_runtime_config_fn = std::int32_t (*)(
+    const char_t*, const hostfxr_initialize_parameters*, hostfxr_handle*);
+using hostfxr_get_runtime_delegate_fn = std::int32_t (*)(hostfxr_handle, std::int32_t, void**);
+using hostfxr_close_fn = std::int32_t (*)(hostfxr_handle);
+using load_assembly_fn = std::int32_t (*)(const char_t*, void*, void*);
+using get_function_pointer_fn = std::int32_t (*)(const char_t*, const char_t*, const char_t*,
+                                                 void*, void*, void**);
+
+constexpr std::int32_t kDelegateGetFunctionPointer = 6;
+constexpr std::int32_t kDelegateLoadAssembly = 7;
+
+std::basic_string<char_t> ToCharT(const std::filesystem::path& path) {
+#if defined(_WIN32)
+    return path.wstring();
+#else
+    return path.string();
+#endif
+}
+
+std::basic_string<char_t> ToCharT(const char* text) {
+#if defined(_WIN32)
+    std::basic_string<char_t> result;
+    while (*text) {
+        result.push_back(static_cast<char_t>(*text++));
+    }
+    return result;
+#else
+    return std::string(text);
+#endif
+}
+
+std::filesystem::path GetExeDirectory() {
+#if defined(_WIN32)
+    wchar_t buffer[MAX_PATH] = {};
+    const DWORD length = GetModuleFileNameW(nullptr, buffer, MAX_PATH);
+    if (length == 0) {
+        return std::filesystem::current_path();
+    }
+    return std::filesystem::path(buffer).parent_path();
+#else
+    char buffer[4096] = {};
+    const ssize_t length = readlink("/proc/self/exe", buffer, sizeof(buffer) - 1);
+    if (length <= 0) {
+        return std::filesystem::current_path();
+    }
+    return std::filesystem::path(std::string(buffer, static_cast<std::size_t>(length)))
+        .parent_path();
+#endif
+}
+
+// バージョンフォルダ名（例: 8.0.34）を数値比較できる形にする。
+std::vector<int> ParseVersion(const std::string& text) {
+    std::vector<int> parts;
+    std::size_t start = 0;
+    while (start < text.size()) {
+        const std::size_t dot = text.find('.', start);
+        const std::string part = text.substr(start, dot == std::string::npos ? dot : dot - start);
+        try {
+            parts.push_back(std::stoi(part));
+        } catch (...) {
+            parts.push_back(0);
+        }
+        if (dot == std::string::npos) {
+            break;
+        }
+        start = dot + 1;
+    }
+    return parts;
+}
+
+std::filesystem::path FindHostfxrInRoot(const std::filesystem::path& dotnetRoot) {
+    const std::filesystem::path fxrDir = dotnetRoot / "host" / "fxr";
+    std::error_code error;
+    if (!std::filesystem::is_directory(fxrDir, error)) {
+        return {};
+    }
+    std::filesystem::path best;
+    std::vector<int> bestVersion;
+    for (const auto& entry : std::filesystem::directory_iterator(fxrDir, error)) {
+        if (!entry.is_directory()) {
+            continue;
+        }
+#if defined(_WIN32)
+        const std::filesystem::path candidate = entry.path() / "hostfxr.dll";
+#else
+        const std::filesystem::path candidate = entry.path() / "libhostfxr.so";
+#endif
+        if (!std::filesystem::exists(candidate)) {
+            continue;
+        }
+        const std::vector<int> version = ParseVersion(entry.path().filename().string());
+        if (best.empty() || version > bestVersion) {
+            best = candidate;
+            bestVersion = version;
+        }
+    }
+    return best;
+}
+
+std::filesystem::path FindHostfxr() {
+    const std::filesystem::path exeDir = GetExeDirectory();
+    // 自己完結配置（exeの隣にランタイムがある場合）を優先する。
+#if defined(_WIN32)
+    if (std::filesystem::exists(exeDir / "hostfxr.dll")) {
+        return exeDir / "hostfxr.dll";
+    }
+#else
+    if (std::filesystem::exists(exeDir / "libhostfxr.so")) {
+        return exeDir / "libhostfxr.so";
+    }
+#endif
+    if (const char* envRoot = std::getenv("DOTNET_ROOT")) {
+        std::filesystem::path found = FindHostfxrInRoot(envRoot);
+        if (!found.empty()) {
+            return found;
+        }
+    }
+#if defined(_WIN32)
+    std::vector<std::filesystem::path> roots;
+    if (const char* programFiles = std::getenv("ProgramW6432")) {
+        roots.push_back(std::filesystem::path(programFiles) / "dotnet");
+    }
+    if (const char* programFiles = std::getenv("ProgramFiles")) {
+        roots.push_back(std::filesystem::path(programFiles) / "dotnet");
+    }
+    roots.push_back(std::filesystem::path(L"C:\\Program Files\\dotnet"));
+    for (const std::filesystem::path& root : roots) {
+        std::filesystem::path found = FindHostfxrInRoot(root);
+        if (!found.empty()) {
+            return found;
+        }
+    }
+#else
+    for (const char* root : {"/usr/share/dotnet", "/usr/lib/dotnet", "/usr/local/share/dotnet"}) {
+        std::filesystem::path found = FindHostfxrInRoot(root);
+        if (!found.empty()) {
+            return found;
+        }
+    }
+    if (const char* home = std::getenv("HOME")) {
+        std::filesystem::path found =
+            FindHostfxrInRoot(std::filesystem::path(home) / ".dotnet");
+        if (!found.empty()) {
+            return found;
+        }
+    }
+#endif
+    return {};
+}
+
+void* LoadLibraryAt(const std::filesystem::path& path) {
+#if defined(_WIN32)
+    return static_cast<void*>(LoadLibraryW(path.wstring().c_str()));
+#else
+    return dlopen(path.string().c_str(), RTLD_NOW | RTLD_LOCAL);
+#endif
+}
+
+void* GetSymbol(void* library, const char* name) {
+#if defined(_WIN32)
+    return reinterpret_cast<void*>(
+        GetProcAddress(static_cast<HMODULE>(library), name));
+#else
+    return dlsym(library, name);
+#endif
+}
+
+// マネージド側 Host の関数ポインタ群。
+struct HostFunctions {
+    void (MUDX_CDECL* Initialize)(NativeApiTable*) = nullptr;
+    int (MUDX_CDECL* CompileScripts)(const char*, const char*) = nullptr;
+    int (MUDX_CDECL* LoadScripts)(const char*) = nullptr;
+    int (MUDX_CDECL* CreateBehaviour)(std::uint32_t, const char*) = nullptr;
+    int (MUDX_CDECL* CallStart)(int) = nullptr;
+    int (MUDX_CDECL* CallUpdate)(int, float) = nullptr;
+    int (MUDX_CDECL* CallCollision)(int, std::uint32_t, int) = nullptr;
+    void (MUDX_CDECL* DestroyBehaviour)(int) = nullptr;
+    void (MUDX_CDECL* UnloadScripts)() = nullptr;
+};
+
+struct RuntimeHost {
+    bool initialized = false;
+    bool failed = false;
+    hostfxr_handle context = nullptr;
+    HostFunctions host;
+
+    bool EnsureInitialized() {
+        if (initialized) {
+            return true;
+        }
+        if (failed) {
+            return false;
+        }
+        if (!Initialize()) {
+            failed = true;
+            return false;
+        }
+        initialized = true;
+        return true;
+    }
+
+    bool Initialize() {
+        const std::filesystem::path exeDir = GetExeDirectory();
+        const std::filesystem::path runtimeConfig = exeDir / "MuDX.Scripting.runtimeconfig.json";
+        const std::filesystem::path scriptingAssembly = exeDir / "MuDX.Scripting.dll";
+        if (!std::filesystem::exists(runtimeConfig) || !std::filesystem::exists(scriptingAssembly)) {
+            Core::LogError(
+                "Scripting files (MuDX.Scripting.dll) not found next to the executable. "
+                "Build the MuDX.Scripting project so its output is copied beside the exe.");
+            return false;
+        }
+        const std::filesystem::path hostfxrPath = FindHostfxr();
+        if (hostfxrPath.empty()) {
+            Core::LogError(
+                ".NET runtime not found. Install the .NET 8 runtime from "
+                "https://dotnet.microsoft.com/download/dotnet/8.0 to run C# scripts.");
+            return false;
+        }
+        void* library = LoadLibraryAt(hostfxrPath);
+        if (!library) {
+            Core::LogError("Failed to load hostfxr for C# scripting.");
+            return false;
+        }
+        const auto initializeFn = reinterpret_cast<hostfxr_initialize_for_runtime_config_fn>(
+            GetSymbol(library, "hostfxr_initialize_for_runtime_config"));
+        const auto getDelegateFn = reinterpret_cast<hostfxr_get_runtime_delegate_fn>(
+            GetSymbol(library, "hostfxr_get_runtime_delegate"));
+        if (!initializeFn || !getDelegateFn) {
+            Core::LogError("hostfxr is missing required entry points.");
+            return false;
+        }
+        const std::basic_string<char_t> runtimeConfigText = ToCharT(runtimeConfig);
+        const std::int32_t initResult = initializeFn(runtimeConfigText.c_str(), nullptr, &context);
+        if (initResult != 0 || !context) {
+            Core::LogError(
+                ".NET runtime initialization failed. Install the .NET 8 runtime from "
+                "https://dotnet.microsoft.com/download/dotnet/8.0 to run C# scripts.");
+            return false;
+        }
+        // MuDX.Scripting は既定ロードコンテキストへ読み込む。
+        // （load_assembly_and_get_function_pointer は分離コンテキストに入るため、
+        //   スクリプト側の型同一性が崩れてしまう）
+        load_assembly_fn loadAssemblyFn = nullptr;
+        get_function_pointer_fn getFunctionPointerFn = nullptr;
+        const std::int32_t loadDelegateResult =
+            getDelegateFn(context, kDelegateLoadAssembly,
+                          reinterpret_cast<void**>(&loadAssemblyFn));
+        const std::int32_t getPointerDelegateResult =
+            getDelegateFn(context, kDelegateGetFunctionPointer,
+                          reinterpret_cast<void**>(&getFunctionPointerFn));
+        if (loadDelegateResult != 0 || !loadAssemblyFn || getPointerDelegateResult != 0 ||
+            !getFunctionPointerFn) {
+            Core::LogError("Failed to obtain the .NET assembly loader delegates.");
+            return false;
+        }
+        const std::basic_string<char_t> assemblyText = ToCharT(scriptingAssembly);
+        if (loadAssemblyFn(assemblyText.c_str(), nullptr, nullptr) != 0) {
+            Core::LogError("Failed to load MuDX.Scripting.dll into the .NET runtime.");
+            return false;
+        }
+
+        const std::basic_string<char_t> typeName = ToCharT("MuDX.Scripting.Host, MuDX.Scripting");
+        const auto loadMethod = [&](const char* methodName, void** outPointer) {
+            const std::basic_string<char_t> methodText = ToCharT(methodName);
+            const std::int32_t result = getFunctionPointerFn(
+                typeName.c_str(), methodText.c_str(),
+                reinterpret_cast<const char_t*>(static_cast<std::intptr_t>(-1)), nullptr, nullptr,
+                outPointer);
+            return result == 0 && *outPointer != nullptr;
+        };
+        bool ok = true;
+        ok = loadMethod("Initialize", reinterpret_cast<void**>(&host.Initialize)) && ok;
+        ok = loadMethod("CompileScripts", reinterpret_cast<void**>(&host.CompileScripts)) && ok;
+        ok = loadMethod("LoadScripts", reinterpret_cast<void**>(&host.LoadScripts)) && ok;
+        ok = loadMethod("CreateBehaviour", reinterpret_cast<void**>(&host.CreateBehaviour)) && ok;
+        ok = loadMethod("CallStart", reinterpret_cast<void**>(&host.CallStart)) && ok;
+        ok = loadMethod("CallUpdate", reinterpret_cast<void**>(&host.CallUpdate)) && ok;
+        ok = loadMethod("CallCollision", reinterpret_cast<void**>(&host.CallCollision)) && ok;
+        ok = loadMethod("DestroyBehaviour", reinterpret_cast<void**>(&host.DestroyBehaviour)) && ok;
+        ok = loadMethod("UnloadScripts", reinterpret_cast<void**>(&host.UnloadScripts)) && ok;
+        if (!ok) {
+            Core::LogError("Failed to load MuDX.Scripting entry points.");
+            return false;
+        }
+
+        static NativeApiTable table = MakeNativeApiTable();
+        host.Initialize(&table);
+        Core::LogInfo("C# scripting runtime initialized");
+        return true;
+    }
+};
+
+RuntimeHost& GetRuntimeHost() {
+    static RuntimeHost host;
+    return host;
+}
+
+std::string PathToUtf8(const std::filesystem::path& path) {
+    const std::u8string text = path.u8string();
+    return std::string(text.begin(), text.end());
+}
+
+std::filesystem::path PathFromUtf8(const std::string& text) {
+    return std::filesystem::path(std::u8string(text.begin(), text.end()));
+}
+
+std::uint64_t HashSources(const std::vector<std::filesystem::path>& paths) {
+    // FNV-1a（パスと内容）でコンパイル要否を判定する。
+    std::uint64_t hash = 1469598103934665603ull;
+    const auto mix = [&hash](const char* data, std::size_t size) {
+        for (std::size_t i = 0; i < size; ++i) {
+            hash ^= static_cast<unsigned char>(data[i]);
+            hash *= 1099511628211ull;
+        }
+    };
+    for (const std::filesystem::path& path : paths) {
+        const std::string pathText = PathToUtf8(path);
+        mix(pathText.data(), pathText.size());
+        std::ifstream stream(path, std::ios::binary);
+        const std::string content((std::istreambuf_iterator<char>(stream)),
+                                  std::istreambuf_iterator<char>());
+        mix(content.data(), content.size());
+    }
+    return hash;
+}
+
 } // namespace
 
 struct ScriptSystem::Impl {
-    // Luaへ渡すエンティティ参照。IDで毎回解決するため、削除後も安全に無効化できる。
-    struct EntityHandle {
-        Impl* impl = nullptr;
-        std::uint32_t id = 0;
-
-        Entity* Resolve() const {
-            return impl && impl->scene ? impl->scene->FindEntity(id) : nullptr;
-        }
-    };
-
     struct Instance {
         std::uint32_t entityId = 0;
-        sol::environment env;
+        int handle = -1;
         bool disabled = false;
     };
 
-    std::unique_ptr<sol::state> lua;
-    Scene* scene = nullptr;
-    const Platform::Input* input = nullptr;
+    Mode mode = Mode::CompileSources;
     std::wstring assetBaseDirectory;
+    Scene* scene = nullptr;
     std::vector<Instance> instances;
     std::vector<std::uint32_t> pendingDestroy;
+    std::uint64_t lastCompileHash = 0;
+    bool scriptsLoaded = false;
 
-    std::wstring ResolveScriptPath(const std::string& relativePath) const {
-        const std::filesystem::path relative =
-            std::filesystem::path(std::u8string(relativePath.begin(), relativePath.end()));
+    std::filesystem::path AssetBasePath() const {
+        return std::filesystem::path(assetBaseDirectory);
+    }
+
+    std::filesystem::path CompiledAssemblyPath() const {
+        return AssetBasePath() / "GameScripts.dll";
+    }
+
+    std::filesystem::path ResolveScriptPath(const std::string& relativePath) const {
+        const std::filesystem::path relative = PathFromUtf8(relativePath);
         if (relative.is_absolute() || assetBaseDirectory.empty()) {
-            return relative.wstring();
+            return relative;
         }
-        return (std::filesystem::path(assetBaseDirectory) / relative).wstring();
+        return AssetBasePath() / relative;
     }
 
     Instance* FindInstance(std::uint32_t entityId) {
@@ -71,91 +657,101 @@ struct ScriptSystem::Impl {
         return nullptr;
     }
 
-    void LogScriptError(const Entity& entity, const sol::error& error) {
-        Core::LogError("Script error (" + entity.name + "): " + error.what());
+    std::vector<std::filesystem::path> CollectScriptFiles(Scene& targetScene, bool& outHasMissing) {
+        outHasMissing = false;
+        std::vector<std::filesystem::path> files;
+        for (const Entity& entity : targetScene.GetEntities()) {
+            if (!entity.script || entity.script->scriptPath.empty()) {
+                continue;
+            }
+            const std::filesystem::path path = ResolveScriptPath(entity.script->scriptPath);
+            if (!std::filesystem::exists(path)) {
+                Core::LogError("Script file not found (" + entity.name + "): " +
+                               entity.script->scriptPath);
+                outHasMissing = true;
+                continue;
+            }
+            if (std::find(files.begin(), files.end(), path) == files.end()) {
+                files.push_back(path);
+            }
+        }
+        return files;
     }
 
-    // スクリプトの関数を安全に呼ぶ。エラー時はそのスクリプトを無効化する。
-    template <typename... Args>
-    void CallScriptFunction(Instance& instance, const char* functionName, Args&&... args) {
-        if (instance.disabled) {
-            return;
+    bool Compile(Scene& targetScene, bool failOnMissing) {
+        RuntimeHost& runtime = GetRuntimeHost();
+        if (!runtime.EnsureInitialized()) {
+            return false;
         }
-        Entity* entity = scene ? scene->FindEntity(instance.entityId) : nullptr;
-        if (!entity) {
-            return;
+        bool hasMissing = false;
+        const std::vector<std::filesystem::path> files =
+            CollectScriptFiles(targetScene, hasMissing);
+        if (hasMissing && failOnMissing) {
+            return false;
         }
-        sol::protected_function function = instance.env[functionName];
-        if (!function.valid()) {
-            return;
+        if (files.empty()) {
+            return true; // スクリプトなし（コンパイル不要）
         }
-        sol::protected_function_result result = function(std::forward<Args>(args)...);
-        if (!result.valid()) {
-            sol::error error = result;
-            LogScriptError(*entity, error);
-            instance.disabled = true;
+        const std::filesystem::path outputPath = CompiledAssemblyPath();
+        const std::uint64_t hash = HashSources(files);
+        if (hash == lastCompileHash && std::filesystem::exists(outputPath)) {
+            return true;
         }
+        std::string fileList;
+        for (const std::filesystem::path& path : files) {
+            if (!fileList.empty()) {
+                fileList += '\n';
+            }
+            fileList += PathToUtf8(path);
+        }
+        const std::string outputText = PathToUtf8(outputPath);
+        const int result = runtime.host.CompileScripts(fileList.c_str(), outputText.c_str());
+        if (result != 0) {
+            Core::LogError("C# script compilation failed; scripts are disabled.");
+            return false;
+        }
+        lastCompileHash = hash;
+        return true;
     }
 
-    void LoadInstance(Entity& entity) {
-        // 実行中にエンティティ一覧が変わっても安全なよう、名前とIDを先に控える。
-        const std::uint32_t entityId = entity.id;
-        const std::string entityName = entity.name;
-        const std::string scriptPath = entity.script->scriptPath;
-
-        Instance instance;
-        instance.entityId = entityId;
-        instance.env = sol::environment(*lua, sol::create, lua->globals());
-        instance.env["self"] = EntityHandle{this, entityId};
-
-        // 日本語パスでも読めるよう、ファイルは自前で読み込んでLuaへ渡す。
-        const std::wstring path = ResolveScriptPath(scriptPath);
-        std::ifstream stream(std::filesystem::path(path), std::ios::binary);
-        if (!stream) {
-            Core::LogError("Script file not found (" + entityName + "): " + scriptPath);
-            instance.disabled = true;
-            instances.push_back(std::move(instance));
-            return;
-        }
-        const std::string source((std::istreambuf_iterator<char>(stream)),
-                                 std::istreambuf_iterator<char>());
-        sol::load_result loaded = lua->load(source, "@" + scriptPath);
-        if (!loaded.valid()) {
-            sol::error error = loaded;
-            Core::LogError("Script error (" + entityName + "): " + error.what());
-            instance.disabled = true;
-            instances.push_back(std::move(instance));
-            return;
-        }
-        sol::protected_function chunk = loaded;
-        sol::set_environment(instance.env, chunk);
-        sol::protected_function_result result = chunk();
-        instances.push_back(std::move(instance));
-        if (!result.valid()) {
-            sol::error error = result;
-            Core::LogError("Script error (" + entityName + "): " + error.what());
-            instances.back().disabled = true;
-            return;
-        }
-        CallScriptFunction(instances.back(), "on_start");
-    }
-
-    // スクリプト付きエンティティのインスタンスを用意する（実行中に増えた分も含む）。
     void EnsureInstances() {
-        if (!lua || !scene) {
+        RuntimeHost& runtime = GetRuntimeHost();
+        if (!scriptsLoaded || !scene) {
             return;
         }
-        // エンティティ一覧のコピーに対して処理する（on_start内での生成・削除に備える）。
         std::vector<std::uint32_t> ids;
         for (const Entity& entity : scene->GetEntities()) {
-            if (entity.script && !entity.script->scriptPath.empty() &&
-                !FindInstance(entity.id)) {
+            if (entity.script && !entity.script->scriptPath.empty() && !FindInstance(entity.id)) {
                 ids.push_back(entity.id);
             }
         }
         for (std::uint32_t id : ids) {
-            if (Entity* entity = scene->FindEntity(id)) {
-                LoadInstance(*entity);
+            Entity* entity = scene->FindEntity(id);
+            if (!entity) {
+                continue;
+            }
+            // ソースからコンパイルする場合は、ファイルがないスクリプトは付けない
+            // （不足はコンパイル時にログ済み）。Playerでは .cs が無くて正常。
+            if (mode == Mode::CompileSources &&
+                !std::filesystem::exists(ResolveScriptPath(entity->script->scriptPath))) {
+                Instance instance;
+                instance.entityId = id;
+                instance.disabled = true;
+                instances.push_back(instance);
+                continue;
+            }
+            const std::string className =
+                PathToUtf8(PathFromUtf8(entity->script->scriptPath).stem());
+            const int handle = runtime.host.CreateBehaviour(id, className.c_str());
+            Instance instance;
+            instance.entityId = id;
+            instance.handle = handle;
+            instance.disabled = handle < 0;
+            instances.push_back(instance);
+            if (handle >= 0) {
+                if (runtime.host.CallStart(handle) != 0) {
+                    instances.back().disabled = true;
+                }
             }
         }
         ProcessPendingDestroy();
@@ -165,207 +761,26 @@ struct ScriptSystem::Impl {
         if (!scene || pendingDestroy.empty()) {
             return;
         }
+        RuntimeHost& runtime = GetRuntimeHost();
         for (std::uint32_t id : pendingDestroy) {
             scene->DestroyEntity(id);
         }
         pendingDestroy.clear();
-        // 消えたエンティティのインスタンスを取り除く。
-        std::erase_if(instances, [this](const Instance& instance) {
-            return !scene->FindEntity(instance.entityId);
+        std::erase_if(instances, [this, &runtime](const Instance& instance) {
+            if (scene->FindEntity(instance.entityId)) {
+                return false;
+            }
+            if (instance.handle >= 0 && runtime.initialized) {
+                runtime.host.DestroyBehaviour(instance.handle);
+            }
+            return true;
         });
     }
 
-    bool IsKeyDownByName(const std::string& name) const {
-        return QueryKey(name, false);
-    }
-    bool IsKeyPressedByName(const std::string& name) const {
-        return QueryKey(name, true);
-    }
-
-    bool QueryKey(const std::string& name, bool pressed) const {
-        if (!input) {
-            return false;
-        }
-        using Platform::Key;
-        const auto check = [this, pressed](Key key) {
-            return pressed ? input->IsKeyPressedStep(key) : input->IsKeyDown(key);
-        };
-        if (name == "Shift") return check(Key::LeftShift) || check(Key::RightShift);
-        if (name == "Ctrl" || name == "Control") return check(Key::LeftControl) || check(Key::RightControl);
-        if (name == "Alt") return check(Key::LeftAlt) || check(Key::RightAlt);
-        std::optional<Key> key;
-        if (name == "Left") key = Key::Left;
-        else if (name == "Right") key = Key::Right;
-        else if (name == "Up") key = Key::Up;
-        else if (name == "Down") key = Key::Down;
-        else if (name == "W") key = Key::W;
-        else if (name == "A") key = Key::A;
-        else if (name == "S") key = Key::S;
-        else if (name == "D") key = Key::D;
-        else if (name == "Q") key = Key::Q;
-        else if (name == "E") key = Key::E;
-        else if (name == "R") key = Key::R;
-        else if (name == "Space") key = Key::Space;
-        else if (name == "Escape") key = Key::Escape;
-        else if (name == "Enter") key = Key::Enter;
-        else if (name == "Delete") key = Key::Delete;
-        else if (name == "1") key = Key::Num1;
-        else if (name == "2") key = Key::Num2;
-        else if (name == "3") key = Key::Num3;
-        else if (name == "F1") key = Key::F1;
-        else if (name == "M") key = Key::M;
-        return key.has_value() && check(*key);
-    }
-
-    bool IsMouseDownByName(const std::string& name) const {
-        if (!input) {
-            return false;
-        }
-        if (name == "Left") return input->IsMouseButtonDown(Platform::MouseButton::Left);
-        if (name == "Right") return input->IsMouseButtonDown(Platform::MouseButton::Right);
-        if (name == "Middle") return input->IsMouseButtonDown(Platform::MouseButton::Middle);
-        return false;
-    }
-
-    void RegisterBindings() {
-        sol::state& state = *lua;
-        state.open_libraries(sol::lib::base, sol::lib::math, sol::lib::string,
-                             sol::lib::table);
-
-        state.new_usertype<EntityHandle>(
-            "Entity",
-            "name", sol::property([](const EntityHandle& self) {
-                const Entity* entity = self.Resolve();
-                return entity ? entity->name : std::string{};
-            }),
-            "id", sol::property([](const EntityHandle& self) { return self.id; }),
-            "is_valid", [](const EntityHandle& self) { return self.Resolve() != nullptr; },
-            "get_position", [](const EntityHandle& self) {
-                Core::Vec3 position{};
-                if (const Entity* entity = self.Resolve()) {
-                    position = self.impl->scene->GetWorldPosition(*entity);
-                }
-                return std::make_tuple(position.x, position.y, position.z);
-            },
-            "set_position", [](EntityHandle& self, float x, float y, float z) {
-                if (Entity* entity = self.Resolve()) {
-                    self.impl->scene->SetWorldPosition(*entity, {x, y, z});
-                }
-            },
-            "move", [](EntityHandle& self, float x, float y, float z) {
-                if (Entity* entity = self.Resolve()) {
-                    self.impl->scene->SetWorldPosition(
-                        *entity, self.impl->scene->GetWorldPosition(*entity) + Core::Vec3{x, y, z});
-                }
-            },
-            "get_rotation", [](const EntityHandle& self) {
-                Core::Vec3 rotation{};
-                if (const Entity* entity = self.Resolve()) {
-                    rotation = entity->transform.rotation * kRadToDeg;
-                }
-                return std::make_tuple(rotation.x, rotation.y, rotation.z);
-            },
-            "set_rotation", [](EntityHandle& self, float x, float y, float z) {
-                if (Entity* entity = self.Resolve()) {
-                    entity->transform.rotation = {x * kDegToRad, y * kDegToRad, z * kDegToRad};
-                }
-            },
-            "rotate", [](EntityHandle& self, float x, float y, float z) {
-                if (Entity* entity = self.Resolve()) {
-                    entity->transform.rotation.x += x * kDegToRad;
-                    entity->transform.rotation.y += y * kDegToRad;
-                    entity->transform.rotation.z += z * kDegToRad;
-                }
-            },
-            "get_scale", [](const EntityHandle& self) {
-                Core::Vec3 scale{1.0f, 1.0f, 1.0f};
-                if (const Entity* entity = self.Resolve()) {
-                    scale = entity->transform.scale;
-                }
-                return std::make_tuple(scale.x, scale.y, scale.z);
-            },
-            "set_scale", [](EntityHandle& self, float x, float y, float z) {
-                if (Entity* entity = self.Resolve()) {
-                    entity->transform.scale = {x, y, z};
-                }
-            },
-            "set_color", [](EntityHandle& self, float r, float g, float b, float a) {
-                if (Entity* entity = self.Resolve()) {
-                    if (entity->meshRenderer) {
-                        entity->meshRenderer->color = {r, g, b, a};
-                    }
-                    if (entity->spriteRenderer) {
-                        entity->spriteRenderer->color = {r, g, b, a};
-                    }
-                }
-            },
-            "get_velocity", [](const EntityHandle& self) {
-                Core::Vec3 velocity{};
-                if (const Entity* entity = self.Resolve(); entity && entity->rigidbody) {
-                    velocity = entity->rigidbody->velocity;
-                }
-                return std::make_tuple(velocity.x, velocity.y, velocity.z);
-            },
-            "set_velocity", [](EntityHandle& self, float x, float y, float z) {
-                if (Entity* entity = self.Resolve(); entity && entity->rigidbody) {
-                    entity->rigidbody->velocity = {x, y, z};
-                }
-            },
-            "add_velocity", [](EntityHandle& self, float x, float y, float z) {
-                if (Entity* entity = self.Resolve(); entity && entity->rigidbody) {
-                    entity->rigidbody->velocity =
-                        entity->rigidbody->velocity + Core::Vec3{x, y, z};
-                }
-            },
-            "destroy", [](EntityHandle& self) {
-                if (self.impl) {
-                    self.impl->pendingDestroy.push_back(self.id);
-                }
-            });
-
-        state["log"] = [](const std::string& message) {
-            Core::LogInfo("Script: " + message);
-        };
-        // print もConsoleへ出す（標準出力だけだと気づきにくいため）。
-        state["print"] = [](sol::variadic_args args) {
-            std::string line;
-            for (auto arg : args) {
-                if (!line.empty()) {
-                    line += "\t";
-                }
-                try {
-                    line += arg.as<std::string>();
-                } catch (const std::exception&) {
-                    line += "<value>";
-                }
-            }
-            Core::LogInfo("Script: " + line);
-        };
-        state["find_entity"] = [this](const std::string& name) -> std::optional<EntityHandle> {
-            if (scene) {
-                for (const Entity& entity : scene->GetEntities()) {
-                    if (entity.name == name) {
-                        return EntityHandle{this, entity.id};
-                    }
-                }
-            }
-            return std::nullopt;
-        };
-        state["create_entity"] = [this](const std::string& name) -> EntityHandle {
-            const std::uint32_t id = scene ? scene->CreateEntity(name).id : 0;
-            return EntityHandle{this, id};
-        };
-
-        sol::table inputTable = state.create_named_table("input");
-        inputTable["is_key_down"] = [this](const std::string& name) {
-            return IsKeyDownByName(name);
-        };
-        inputTable["is_key_pressed"] = [this](const std::string& name) {
-            return IsKeyPressedByName(name);
-        };
-        inputTable["is_mouse_down"] = [this](const std::string& name) {
-            return IsMouseDownByName(name);
-        };
+    void SetContext(const Platform::Input* input) {
+        g_context.scene = scene;
+        g_context.input = input;
+        g_context.pendingDestroy = &pendingDestroy;
     }
 };
 
@@ -373,65 +788,124 @@ ScriptSystem::ScriptSystem() : m_impl(std::make_unique<Impl>()) {}
 
 ScriptSystem::~ScriptSystem() = default;
 
+void ScriptSystem::SetMode(Mode mode) {
+    m_impl->mode = mode;
+}
+
 void ScriptSystem::SetAssetBaseDirectory(const std::wstring& directory) {
     m_impl->assetBaseDirectory = directory;
+}
+
+std::wstring ScriptSystem::GetCompiledAssemblyPath() const {
+    return m_impl->CompiledAssemblyPath().wstring();
+}
+
+bool ScriptSystem::CompileScripts(Scene& scene) {
+    m_impl->scene = &scene;
+    m_impl->SetContext(nullptr);
+    return m_impl->Compile(scene, true);
 }
 
 void ScriptSystem::Start(Scene& scene) {
     Stop();
     m_impl->scene = &scene;
-    m_impl->lua = std::make_unique<sol::state>();
-    m_impl->RegisterBindings();
+    m_impl->SetContext(nullptr);
+
+    RuntimeHost& runtime = GetRuntimeHost();
+    if (!runtime.EnsureInitialized()) {
+        return;
+    }
+
+    bool hasScripts = false;
+    for (const Entity& entity : scene.GetEntities()) {
+        if (entity.script && !entity.script->scriptPath.empty()) {
+            hasScripts = true;
+            break;
+        }
+    }
+    if (!hasScripts) {
+        return;
+    }
+
+    if (m_impl->mode == Mode::CompileSources) {
+        if (!m_impl->Compile(scene, false)) {
+            return;
+        }
+    }
+    const std::filesystem::path assemblyPath = m_impl->CompiledAssemblyPath();
+    if (!std::filesystem::exists(assemblyPath)) {
+        Core::LogError("Compiled script assembly not found: GameScripts.dll");
+        return;
+    }
+    const std::string assemblyText = PathToUtf8(assemblyPath);
+    if (runtime.host.LoadScripts(assemblyText.c_str()) != 0) {
+        return;
+    }
+    m_impl->scriptsLoaded = true;
     m_impl->EnsureInstances();
     Core::LogInfo("ScriptSystem started");
 }
 
 void ScriptSystem::Update(Scene& scene, float deltaTime, const Platform::Input& input) {
-    if (!m_impl->lua) {
+    if (!m_impl->scriptsLoaded) {
         return;
     }
     m_impl->scene = &scene;
-    m_impl->input = &input;
+    m_impl->SetContext(&input);
     m_impl->EnsureInstances();
 
-    // 実行中にインスタンスが増減しても安全なよう、ID一覧に対して処理する。
+    RuntimeHost& runtime = GetRuntimeHost();
     std::vector<std::uint32_t> ids;
     for (const Impl::Instance& instance : m_impl->instances) {
         ids.push_back(instance.entityId);
     }
     for (std::uint32_t id : ids) {
-        if (Impl::Instance* instance = m_impl->FindInstance(id)) {
-            m_impl->CallScriptFunction(*instance, "on_update", deltaTime);
+        Impl::Instance* instance = m_impl->FindInstance(id);
+        if (!instance || instance->disabled || instance->handle < 0) {
+            continue;
+        }
+        if (runtime.host.CallUpdate(instance->handle, deltaTime) != 0) {
+            instance->disabled = true;
         }
     }
     m_impl->ProcessPendingDestroy();
 }
 
 void ScriptSystem::DispatchCollisions(Scene& scene) {
-    if (!m_impl->lua) {
+    if (!m_impl->scriptsLoaded) {
         return;
     }
     m_impl->scene = &scene;
+    RuntimeHost& runtime = GetRuntimeHost();
     for (const CollisionEvent& event : scene.GetCollisionEvents()) {
-        const char* functionName = event.isTrigger ? "on_trigger" : "on_collision";
-        if (Impl::Instance* instance = m_impl->FindInstance(event.entityA)) {
-            m_impl->CallScriptFunction(*instance, functionName,
-                                       Impl::EntityHandle{m_impl.get(), event.entityB});
+        if (Impl::Instance* instance = m_impl->FindInstance(event.entityA);
+            instance && !instance->disabled && instance->handle >= 0) {
+            if (runtime.host.CallCollision(instance->handle, event.entityB,
+                                           event.isTrigger ? 1 : 0) != 0) {
+                instance->disabled = true;
+            }
         }
-        if (Impl::Instance* instance = m_impl->FindInstance(event.entityB)) {
-            m_impl->CallScriptFunction(*instance, functionName,
-                                       Impl::EntityHandle{m_impl.get(), event.entityA});
+        if (Impl::Instance* instance = m_impl->FindInstance(event.entityB);
+            instance && !instance->disabled && instance->handle >= 0) {
+            if (runtime.host.CallCollision(instance->handle, event.entityA,
+                                           event.isTrigger ? 1 : 0) != 0) {
+                instance->disabled = true;
+            }
         }
     }
     m_impl->ProcessPendingDestroy();
 }
 
 void ScriptSystem::Stop() {
+    RuntimeHost& runtime = GetRuntimeHost();
+    if (m_impl->scriptsLoaded && runtime.initialized) {
+        runtime.host.UnloadScripts();
+    }
+    m_impl->scriptsLoaded = false;
     m_impl->instances.clear();
     m_impl->pendingDestroy.clear();
-    m_impl->lua.reset();
     m_impl->scene = nullptr;
-    m_impl->input = nullptr;
+    g_context = ScriptContext{};
 }
 
 } // namespace MuDX::Engine

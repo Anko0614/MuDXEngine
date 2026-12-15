@@ -6,4 +6,5 @@
   <Project Path="MuDXEngine.vcxproj" />
   <Project Path="MuDXEditor.vcxproj" />
   <Project Path="MuDXPlayer.vcxproj" />
+  <Project Path="MuDX.Scripting\MuDX.Scripting.csproj" />
 </Solution>

@@ -699,19 +699,53 @@ void SceneRenderer::Render(const Scene& scene, const Core::Mat4& view,
                      {1.0f, 0.85f, 0.25f, 1.0f}, 1.0f, D3D11_PRIMITIVE_TOPOLOGY_LINELIST);
 
             // 選択中エンティティのコライダ形状（緑、トリガーは水色）。
+            // 物理判定（Scene側）と一致させるため、回転を除いた軸平行の形状で描く。
             if (selected->collider) {
                 const ColliderComponent& collider = *selected->collider;
+                const Core::Mat4 entityWorld = scene.GetWorldMatrix(*selected);
+                const Core::Vec3 worldScale{
+                    Core::Vec3{entityWorld.m[0][0], entityWorld.m[0][1], entityWorld.m[0][2]}
+                        .Length(),
+                    Core::Vec3{entityWorld.m[1][0], entityWorld.m[1][1], entityWorld.m[1][2]}
+                        .Length(),
+                    Core::Vec3{entityWorld.m[2][0], entityWorld.m[2][1], entityWorld.m[2][2]}
+                        .Length(),
+                };
+                const Core::Vec3 center =
+                    Core::Mat4TransformPoint(entityWorld, collider.offset);
+                // メッシュ表面と深度が一致して線が消えないよう、わずかに大きく描く。
+                constexpr float kColliderFrameScale = 1.02f;
+                // Boxは物理側と同じ真のAABB（|回転×スケール| × 半幅 × 2）で描く。
+                const Core::Vec3 half{collider.size.x * 0.5f, collider.size.y * 0.5f,
+                                      collider.size.z * 0.5f};
+                const Core::Vec3 aabbSize{
+                    (half.x * std::abs(entityWorld.m[0][0]) +
+                     half.y * std::abs(entityWorld.m[1][0]) +
+                     half.z * std::abs(entityWorld.m[2][0])) *
+                        2.0f,
+                    (half.x * std::abs(entityWorld.m[0][1]) +
+                     half.y * std::abs(entityWorld.m[1][1]) +
+                     half.z * std::abs(entityWorld.m[2][1])) *
+                        2.0f,
+                    (half.x * std::abs(entityWorld.m[0][2]) +
+                     half.y * std::abs(entityWorld.m[1][2]) +
+                     half.z * std::abs(entityWorld.m[2][2])) *
+                        2.0f,
+                };
+                const float sphereDiameter =
+                    collider.radius * 2.0f *
+                    std::max({worldScale.x, worldScale.y, worldScale.z});
                 const Core::Vec3 colliderScale =
                     collider.shape == ColliderShape::Sphere
-                        ? Core::Vec3{collider.radius * 2.0f, collider.radius * 2.0f,
-                                     collider.radius * 2.0f}
-                        : collider.size;
+                        ? Core::Vec3{sphereDiameter * kColliderFrameScale,
+                                     sphereDiameter * kColliderFrameScale,
+                                     sphereDiameter * kColliderFrameScale}
+                        : Core::Vec3{aabbSize.x * kColliderFrameScale,
+                                     aabbSize.y * kColliderFrameScale,
+                                     aabbSize.z * kColliderFrameScale};
                 const Core::Mat4 colliderWorld = Core::Mat4Multiply(
-                    Core::Mat4Multiply(
-                        Core::Mat4Scaling(colliderScale.x, colliderScale.y, colliderScale.z),
-                        Core::Mat4Translation(collider.offset.x, collider.offset.y,
-                                              collider.offset.z)),
-                    scene.GetWorldMatrix(*selected));
+                    Core::Mat4Scaling(colliderScale.x, colliderScale.y, colliderScale.z),
+                    Core::Mat4Translation(center.x, center.y, center.z));
                 const Core::Color colliderColor =
                     collider.isTrigger ? Core::Color{0.3f, 0.9f, 1.0f, 1.0f}
                                        : Core::Color{0.35f, 1.0f, 0.45f, 1.0f};

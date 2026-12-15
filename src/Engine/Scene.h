@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <set>
 #include <string>
@@ -88,9 +89,9 @@ struct RigidbodyComponent {
     float bounciness = 0.0f; // 反発係数（0:跳ねない、1:完全反発）
 };
 
-// Luaスクリプト（Play / Player実行時に読み込まれる）。
+// C#スクリプト（Play時にコンパイルされ、Playerではコンパイル済みDLLが読み込まれる）。
 struct ScriptComponent {
-    std::string scriptPath; // .luaファイルの相対パス
+    std::string scriptPath; // .csファイルの相対パス（クラス名はファイル名と一致させる）
 };
 
 // 衝突・トリガー接触の発生（接触し始めたステップでのみ発生する）。
@@ -161,12 +162,21 @@ public:
 private:
     // 物理ステップ（重力・移動・衝突解決・イベント収集）。
     void StepPhysics(float deltaTime);
+    // 物理の1サブステップ。高速移動時のすり抜けを防ぐため、StepPhysicsが分割して呼ぶ。
+    // seenPairs にはステップ中に接触したペア（キー→トリガーかどうか）を集める。
+    void StepPhysicsSubstep(
+        float deltaTime,
+        std::map<std::pair<std::uint32_t, std::uint32_t>, bool>& seenPairs);
 
     std::vector<Entity> m_entities;
     std::uint32_t m_nextId = 1;
     std::vector<CollisionEvent> m_collisionEvents;
     // 接触中のペア（接触開始イベントの重複防止用）。
     std::set<std::pair<std::uint32_t, std::uint32_t>> m_activePairs;
+    // 前ステップ終了時のコライダ中心（スクリプト移動の検出用）。
+    std::map<std::uint32_t, Core::Vec3> m_prevColliderCenters;
+    // 今ステップで物理外移動が検出されたコライダ（キネマティック扱い）。
+    std::set<std::uint32_t> m_stepMovedIds;
 };
 
 } // namespace MuDX::Engine
