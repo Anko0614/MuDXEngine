@@ -47,6 +47,11 @@ public:
 
     void SetResizeCallback(ResizeCallback callback) { m_resizeCallback = std::move(callback); }
     void SetMessageHook(MessageHook hook) { m_messageHook = std::move(hook); }
+    void SetTitle(const std::wstring& title) {
+        if (m_hwnd) {
+            SetWindowTextW(m_hwnd, title.c_str());
+        }
+    }
 
 private:
     static LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);

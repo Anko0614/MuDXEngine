@@ -1,55 +1,28 @@
 <?xml version="1.0" encoding="utf-8"?>
 <Project ToolsVersion="4.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <ItemGroup>
-    <Filter Include="src">
-      <UniqueIdentifier>{a1000001-0000-4000-8000-000000000001}</UniqueIdentifier>
-    </Filter>
     <Filter Include="src\Core">
-      <UniqueIdentifier>{a1000001-0000-4000-8000-000000000002}</UniqueIdentifier>
-    </Filter>
-    <Filter Include="src\Platform">
-      <UniqueIdentifier>{a1000001-0000-4000-8000-000000000003}</UniqueIdentifier>
-    </Filter>
-    <Filter Include="src\Graphics">
-      <UniqueIdentifier>{a1000001-0000-4000-8000-000000000004}</UniqueIdentifier>
+      <UniqueIdentifier>{a5f9de55-d208-43de-bbe6-70eeaca0c853}</UniqueIdentifier>
     </Filter>
     <Filter Include="src\Engine">
-      <UniqueIdentifier>{a1000001-0000-4000-8000-000000000005}</UniqueIdentifier>
+      <UniqueIdentifier>{499cf04e-bdb6-49df-a0f8-6473d9a8c7bb}</UniqueIdentifier>
     </Filter>
-    <Filter Include="src\App">
-      <UniqueIdentifier>{a1000001-0000-4000-8000-000000000006}</UniqueIdentifier>
+    <Filter Include="src\Graphics">
+      <UniqueIdentifier>{2fa247e8-cd40-4d6d-af71-9c0dea98a46a}</UniqueIdentifier>
     </Filter>
-    <Filter Include="third_party">
-      <UniqueIdentifier>{a1000001-0000-4000-8000-000000000007}</UniqueIdentifier>
+    <Filter Include="src\Platform">
+      <UniqueIdentifier>{f6c1067b-8b5c-4b74-a352-b254310b8b0e}</UniqueIdentifier>
     </Filter>
-    <Filter Include="third_party\imgui">
-      <UniqueIdentifier>{a1000001-0000-4000-8000-000000000008}</UniqueIdentifier>
+    <Filter Include="third_party\nlohmann">
+      <UniqueIdentifier>{85a4dc34-96ce-4a4d-9956-f59c6d4d826f}</UniqueIdentifier>
     </Filter>
   </ItemGroup>
   <ItemGroup>
-    <ClCompile Include="src\App\main.cpp">
-      <Filter>src\App</Filter>
-    </ClCompile>
     <ClCompile Include="src\Engine\Camera.cpp">
       <Filter>src\Engine</Filter>
     </ClCompile>
     <ClCompile Include="src\Engine\Engine.cpp">
       <Filter>src\Engine</Filter>
-    </ClCompile>
-    <ClCompile Include="src\App\TriangleScene.cpp">
-      <Filter>src\App</Filter>
-    </ClCompile>
-    <ClCompile Include="src\Graphics\Buffer.cpp">
-      <Filter>src\Graphics</Filter>
-    </ClCompile>
-    <ClCompile Include="src\Graphics\GraphicsDevice.cpp">
-      <Filter>src\Graphics</Filter>
-    </ClCompile>
-    <ClCompile Include="src\App\BreakoutScene.cpp">
-      <Filter>src\App</Filter>
-    </ClCompile>
-    <ClCompile Include="src\App\EditorScene.cpp">
-      <Filter>src\App</Filter>
     </ClCompile>
     <ClCompile Include="src\Engine\Scene.cpp">
       <Filter>src\Engine</Filter>
@@ -57,35 +30,11 @@
     <ClCompile Include="src\Engine\SceneRenderer.cpp">
       <Filter>src\Engine</Filter>
     </ClCompile>
-    <ClCompile Include="third_party\imgui\imgui.cpp">
-      <Filter>third_party\imgui</Filter>
+    <ClCompile Include="src\Graphics\Buffer.cpp">
+      <Filter>src\Graphics</Filter>
     </ClCompile>
-    <ClCompile Include="third_party\imgui\imgui_draw.cpp">
-      <Filter>third_party\imgui</Filter>
-    </ClCompile>
-    <ClCompile Include="third_party\imgui\imgui_tables.cpp">
-      <Filter>third_party\imgui</Filter>
-    </ClCompile>
-    <ClCompile Include="third_party\imgui\imgui_widgets.cpp">
-      <Filter>third_party\imgui</Filter>
-    </ClCompile>
-    <ClCompile Include="third_party\imgui\backends\imgui_impl_dx11.cpp">
-      <Filter>third_party\imgui</Filter>
-    </ClCompile>
-    <ClCompile Include="third_party\imgui\backends\imgui_impl_win32.cpp">
-      <Filter>third_party\imgui</Filter>
-    </ClCompile>
-    <ClCompile Include="src\App\CoinScene.cpp">
-      <Filter>src\App</Filter>
-    </ClCompile>
-    <ClCompile Include="src\App\CubeScene.cpp">
-      <Filter>src\App</Filter>
-    </ClCompile>
-    <ClCompile Include="src\App\Game.cpp">
-      <Filter>src\App</Filter>
-    </ClCompile>
-    <ClCompile Include="src\App\SpriteScene.cpp">
-      <Filter>src\App</Filter>
+    <ClCompile Include="src\Graphics\GraphicsDevice.cpp">
+      <Filter>src\Graphics</Filter>
     </ClCompile>
     <ClCompile Include="src\Graphics\Shader.cpp">
       <Filter>src\Graphics</Filter>
@@ -98,9 +47,6 @@
     </ClCompile>
     <ClCompile Include="src\Graphics\Texture.cpp">
       <Filter>src\Graphics</Filter>
-    </ClCompile>
-    <ClCompile Include="src\Platform\Audio.cpp">
-      <Filter>src\Platform</Filter>
     </ClCompile>
     <ClCompile Include="src\Platform\Input.cpp">
       <Filter>src\Platform</Filter>
@@ -122,47 +68,17 @@
     <ClInclude Include="src\Engine\Engine.h">
       <Filter>src\Engine</Filter>
     </ClInclude>
-    <ClInclude Include="src\App\TriangleScene.h">
-      <Filter>src\App</Filter>
-    </ClInclude>
-    <ClInclude Include="src\Graphics\Buffer.h">
-      <Filter>src\Graphics</Filter>
-    </ClInclude>
-    <ClInclude Include="src\Graphics\GraphicsDevice.h">
-      <Filter>src\Graphics</Filter>
-    </ClInclude>
-    <ClInclude Include="src\App\BreakoutScene.h">
-      <Filter>src\App</Filter>
-    </ClInclude>
-    <ClInclude Include="src\App\EditorScene.h">
-      <Filter>src\App</Filter>
-    </ClInclude>
     <ClInclude Include="src\Engine\Scene.h">
       <Filter>src\Engine</Filter>
     </ClInclude>
     <ClInclude Include="src\Engine\SceneRenderer.h">
       <Filter>src\Engine</Filter>
     </ClInclude>
-    <ClInclude Include="third_party\imgui\imgui.h">
-      <Filter>third_party\imgui</Filter>
+    <ClInclude Include="src\Graphics\Buffer.h">
+      <Filter>src\Graphics</Filter>
     </ClInclude>
-    <ClInclude Include="third_party\imgui\backends\imgui_impl_dx11.h">
-      <Filter>third_party\imgui</Filter>
-    </ClInclude>
-    <ClInclude Include="third_party\imgui\backends\imgui_impl_win32.h">
-      <Filter>third_party\imgui</Filter>
-    </ClInclude>
-    <ClInclude Include="src\App\CoinScene.h">
-      <Filter>src\App</Filter>
-    </ClInclude>
-    <ClInclude Include="src\App\CubeScene.h">
-      <Filter>src\App</Filter>
-    </ClInclude>
-    <ClInclude Include="src\App\Game.h">
-      <Filter>src\App</Filter>
-    </ClInclude>
-    <ClInclude Include="src\App\SpriteScene.h">
-      <Filter>src\App</Filter>
+    <ClInclude Include="src\Graphics\GraphicsDevice.h">
+      <Filter>src\Graphics</Filter>
     </ClInclude>
     <ClInclude Include="src\Graphics\Shader.h">
       <Filter>src\Graphics</Filter>
@@ -176,14 +92,14 @@
     <ClInclude Include="src\Graphics\Texture.h">
       <Filter>src\Graphics</Filter>
     </ClInclude>
-    <ClInclude Include="src\Platform\Audio.h">
-      <Filter>src\Platform</Filter>
-    </ClInclude>
     <ClInclude Include="src\Platform\Input.h">
       <Filter>src\Platform</Filter>
     </ClInclude>
     <ClInclude Include="src\Platform\Window.h">
       <Filter>src\Platform</Filter>
+    </ClInclude>
+    <ClInclude Include="third_party\nlohmann\json.hpp">
+      <Filter>third_party\nlohmann</Filter>
     </ClInclude>
   </ItemGroup>
 </Project>

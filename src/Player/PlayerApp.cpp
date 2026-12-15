@@ -1,0 +1,65 @@
+#include "PlayerApp.h"
+
+#include <filesystem>
+#include <fstream>
+
+#include "../Core/Log.h"
+#include "../Core/Math.h"
+
+namespace MuDX::Player {
+
+namespace {
+
+std::wstring Utf8ToWide(const std::string& text) {
+    if (text.empty()) {
+        return {};
+    }
+    const int length = MultiByteToWideChar(CP_UTF8, 0, text.c_str(), -1, nullptr, 0);
+    std::wstring result(static_cast<std::size_t>(length), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, text.c_str(), -1, result.data(), length);
+    result.resize(static_cast<std::size_t>(length - 1));
+    return result;
+}
+
+} // namespace
+
+bool PlayerApp::Initialize(Engine::Engine& engine, const std::wstring& scenePath) {
+    m_engine = &engine;
+
+    if (!m_sceneRenderer.Initialize(engine.GetGraphics())) {
+        return false;
+    }
+
+    std::ifstream stream(std::filesystem::path(scenePath), std::ios::binary);
+    if (stream) {
+        const std::string text((std::istreambuf_iterator<char>(stream)),
+                               std::istreambuf_iterator<char>());
+        if (!m_scene.Deserialize(text)) {
+            Core::LogError("Failed to load scene; using default scene");
+            m_scene.CreateDefaultScene();
+        }
+    } else {
+        Core::LogInfo("scene.json not found; using default scene");
+        m_scene.CreateDefaultScene();
+    }
+
+    engine.GetWindow().SetTitle(Utf8ToWide(m_scene.name));
+    Core::LogInfo("MuDX Player initialized");
+    return true;
+}
+
+void PlayerApp::Update(float deltaTime) {
+    m_scene.Update(deltaTime);
+}
+
+void PlayerApp::Render() {
+    Core::Mat4 view;
+    float fovY = 1.0471975f;
+    if (!m_scene.GetMainCameraView(view, fovY)) {
+        // メインカメラがない場合は既定の視点で描く。
+        view = Core::Mat4LookAtLH({0.0f, 2.0f, -6.0f}, {0.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f});
+    }
+    m_sceneRenderer.Render(m_scene, view, fovY, 0, false);
+}
+
+} // namespace MuDX::Player

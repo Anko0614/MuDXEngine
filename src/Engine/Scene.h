@@ -43,6 +43,11 @@ struct CameraComponent {
     bool isMain = false;
 };
 
+// ゲーム実行中（Play / Player）にエンティティを回し続けるコンポーネント。
+struct RotatorComponent {
+    Core::Vec3 degreesPerSecond{0.0f, 90.0f, 0.0f};
+};
+
 struct Entity {
     std::uint32_t id = 0;       // 0は無効
     std::string name;
@@ -51,10 +56,13 @@ struct Entity {
     std::optional<MeshRendererComponent> meshRenderer;
     std::optional<LightComponent> light;
     std::optional<CameraComponent> camera;
+    std::optional<RotatorComponent> rotator;
 };
 
 class Scene {
 public:
+    std::string name = "Untitled";
+
     Entity& CreateEntity(const std::string& name, std::uint32_t parentId = 0);
     // エンティティとその子孫を削除する。
     void DestroyEntity(std::uint32_t id);
@@ -75,6 +83,15 @@ public:
     const Entity* FindMainCamera() const;
     // 最初のライトエンティティ（なければ nullptr）。
     const Entity* FindLight() const;
+    // メインカメラのビュー行列と視野角を取得する。メインカメラがなければ false。
+    bool GetMainCameraView(Core::Mat4& outView, float& outFovY) const;
+
+    // ゲーム実行中の更新（Rotatorなど）。エディタの編集モードでは呼ばない。
+    void Update(float deltaTime);
+
+    // JSON形式で保存・読み込みする（形式バージョン1）。
+    std::string Serialize() const;
+    bool Deserialize(const std::string& jsonText);
 
     // エディタの初期表示用デモシーンを作る。
     void CreateDefaultScene();

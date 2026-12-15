@@ -371,28 +371,13 @@ void SceneRenderer::DrawMesh(Mesh& mesh, const Core::Mat4& world, const Core::Ma
     context->DrawIndexed(mesh.indexBuffer.GetCount(), 0, 0);
 }
 
-void SceneRenderer::Render(const Scene& scene, const Camera& editorCamera,
+void SceneRenderer::Render(const Scene& scene, const Core::Mat4& view, float fovY,
                            std::uint32_t selectedId, bool drawGrid) {
     ID3D11DeviceContext* context = m_graphics->GetContext();
 
     const float aspect = static_cast<float>(m_graphics->GetWidth()) /
                          static_cast<float>(m_graphics->GetHeight());
 
-    // カメラ: メインカメラがあればそのワールド変換から、なければエディタカメラを使う。
-    Core::Mat4 view;
-    float fovY = 1.0471975f;
-    if (const Entity* mainCamera = scene.FindMainCamera()) {
-        const Core::Mat4 world = scene.GetWorldMatrix(*mainCamera);
-        const Core::Vec3 position{world.m[3][0], world.m[3][1], world.m[3][2]};
-        const Core::Vec3 forward =
-            Core::Mat4TransformDirection(world, {0.0f, 0.0f, 1.0f}).Normalized();
-        const Core::Vec3 up =
-            Core::Mat4TransformDirection(world, {0.0f, 1.0f, 0.0f}).Normalized();
-        view = Core::Mat4LookAtLH(position, position + forward, up);
-        fovY = mainCamera->camera->fovY;
-    } else {
-        view = editorCamera.GetViewMatrix();
-    }
     const Core::Mat4 projection = Core::Mat4PerspectiveFovLH(fovY, aspect, 0.1f, 200.0f);
     const Core::Mat4 viewProjection = Core::Mat4Multiply(view, projection);
 
