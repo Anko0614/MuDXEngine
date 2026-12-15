@@ -24,7 +24,7 @@ UnityやUnrealのように、エディタでシーンを作り、ゲームとし
 - **Hierarchy**: エンティティの階層ツリー。クリックで選択、Deleteキーで削除。シーン名もここで変更
 - **Inspector**: 選択中エンティティの名前・親・位置/回転/拡大・メッシュ・スプライト・色・ライト・カメラ・Rotator・Collider・Rigidbody・Scriptを編集。コンポーネントの追加・削除もここ。カメラは平行投影（2D用）にも切り替え可能
 - **物理**: Collider（Box/Sphere、トリガー可）と Rigidbody（重力・速度・反発）を付けると、Play中に落下・衝突・押し戻しが働く。選択中のコライダ形状は緑（トリガーは水色）の枠で表示。初期シーンの Ball が落下して跳ねる
-- **スクリプト**: C#スクリプトでゲームロジックを書ける（.NET 8ランタイムが必要）。`ScriptBehaviour` を継承したクラスを書き、クラス名はファイル名と一致させる。Inspectorの Script から「Create Script」で雛形を作成し「Open Script」で編集。`OnStart` / `OnUpdate(deltaTime)` / `OnCollision(other)` / `OnTrigger(other)`、`Entity.Move()` `Entity.Velocity`、`Input.GetKey(KeyCode.W)`、`Debug.Log()` などが使える。Play時に自動でコンパイルされ、エラーはConsoleに表示される。サンプル: `samples/PlayerMove.cs`（WASD移動＋ジャンプ）、`samples/SpinCollect.cs`（回転コイン）
+- **スクリプト**: C#スクリプトでゲームロジックを書ける（.NET 8以降のランタイムが必要）。`ScriptBehaviour` を継承したクラスを書き、クラス名はファイル名と一致させる。Inspectorの Script から「Create Script」で雛形を作成し「Open Script」で編集。`OnStart` / `OnUpdate(deltaTime)` / `OnCollision(other)` / `OnTrigger(other)`、`Entity.Move()` `Entity.Velocity`、`Input.GetKey(KeyCode.W)`、`Debug.Log()` などが使える。Play時に自動でコンパイルされ、エラーはConsoleに表示される。サンプル: `samples/PlayerMove.cs`（WASD移動＋ジャンプ）、`samples/SpinCollect.cs`（回転コイン）
 - **Viewport**: 中央のシーンビュー（レンダーターゲット表示）。左クリックで選択、W/E/Rキーでギズモ（移動・回転・拡大）を切り替えてドラッグ編集、右マウスを押しながらWASD/QEで飛行（Shiftで高速）、中マウスドラッグで平行移動、ホイールで前後移動。左上の「2D」チェックで2D表示（平行投影の正面ビュー、ドラッグでパン、ホイールでズーム）に切り替え
 - **スプライト**: GameObject > Create Sprite、または画像アセットをHierarchyへドロップして配置。Inspectorでテクスチャ・色（透明度含む）・大きさ・反転・重なり順（Sorting Order）を編集
 - **Project**: プロジェクト（またはシーンフォルダ）の `assets/` にあるテクスチャ、OBJモデル、C#スクリプトを一覧表示。ドラッグ＆ドロップで配置・適用、ダブルクリックでも適用。プロジェクトを開いている場合は `scenes/` のシーン一覧も表示され、ダブルクリックで開ける
@@ -60,7 +60,7 @@ MyGame/
 - `GameScripts.dll` と `MuDX.Scripting.*` などのスクリプト実行ファイル（C#スクリプトを使う場合のみ）
 
 フォルダ一式をそのまま配布すれば、受け取った人はexeを起動するだけで遊べます。
-C#スクリプトを使うゲームでは、遊ぶ側のPCにも .NET 8 ランタイムが必要です。
+C#スクリプトを使うゲームでは、遊ぶ側のPCにも .NET 8 以降のランタイムが必要です。
 シーンや `assets/` はexeと同じフォルダ構成のままにしてください
 （離すとテクスチャやスクリプトが読み込めません）。
 Escキーでゲームを終了します。

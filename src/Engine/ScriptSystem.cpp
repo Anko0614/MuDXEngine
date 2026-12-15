@@ -535,8 +535,8 @@ struct RuntimeHost {
         const std::filesystem::path hostfxrPath = FindHostfxr();
         if (hostfxrPath.empty()) {
             Core::LogError(
-                ".NET runtime not found. Install the .NET 8 runtime from "
-                "https://dotnet.microsoft.com/download/dotnet/8.0 to run C# scripts.");
+                ".NET runtime not found. Install the .NET 8 or later runtime from "
+                "https://dotnet.microsoft.com/download/dotnet to run C# scripts.");
             return false;
         }
         void* library = LoadLibraryAt(hostfxrPath);
@@ -556,8 +556,8 @@ struct RuntimeHost {
         const std::int32_t initResult = initializeFn(runtimeConfigText.c_str(), nullptr, &context);
         if (initResult != 0 || !context) {
             Core::LogError(
-                ".NET runtime initialization failed. Install the .NET 8 runtime from "
-                "https://dotnet.microsoft.com/download/dotnet/8.0 to run C# scripts.");
+                ".NET runtime initialization failed. Install the .NET 8 or later runtime from "
+                "https://dotnet.microsoft.com/download/dotnet to run C# scripts.");
             return false;
         }
         // MuDX.Scripting は既定ロードコンテキストへ読み込む。

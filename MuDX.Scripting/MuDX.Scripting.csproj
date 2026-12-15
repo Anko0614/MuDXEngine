@@ -2,6 +2,9 @@
 
   <PropertyGroup>
     <TargetFramework>net8.0</TargetFramework>
+    <!-- .NET 8 ランタイムが無い環境（新しい Visual Studio は .NET 9/10 のみの場合がある）でも
+         実行できるよう、より新しいランタイムへのロールフォワードを許可する -->
+    <RollForward>LatestMajor</RollForward>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
