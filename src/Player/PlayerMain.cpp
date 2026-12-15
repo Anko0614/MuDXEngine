@@ -27,6 +27,9 @@ std::wstring GetExeDirectory() {
 
 std::wstring AnsiToWide(const char* text) {
     const int length = MultiByteToWideChar(CP_ACP, 0, text, -1, nullptr, 0);
+    if (length <= 0) {
+        return {};
+    }
     std::wstring result(static_cast<std::size_t>(length), L'\0');
     MultiByteToWideChar(CP_ACP, 0, text, -1, result.data(), length);
     result.resize(static_cast<std::size_t>(length - 1));

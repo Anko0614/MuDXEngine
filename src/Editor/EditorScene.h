@@ -32,12 +32,22 @@ private:
     void DrawHierarchyPanel();
     void DrawHierarchyNode(Engine::Entity& entity);
     void DrawInspectorPanel();
+    void DrawProjectPanel();
     void DrawConsolePanel();
     void DrawResultPopup();
+    void DrawGizmo();
 
     void UpdateEditorCamera(float deltaTime);
     void PickEntityAtMouse();
     void UpdateWindowTitle();
+
+    // アセット関連。
+    std::wstring GetSceneDirectory() const;
+    void RefreshAssetBaseDirectory();
+    // 選択ファイルを取り込み、シーン基準の相対パス（UTF-8）を返す。失敗時は空。
+    std::string ImportAssetFile(const std::wstring& sourcePath);
+    void ApplyAssetDrop(const std::string& relativePath, bool createEntity);
+    void CreateEntityFromAsset(const std::string& relativePath);
 
     void NewScene();
     void OpenScene();
@@ -56,6 +66,8 @@ private:
     bool m_playing = false;
     bool m_dockLayoutBuilt = false;
     std::uint32_t m_selectedId = 0;
+    int m_gizmoOperation = 0; // 0:移動 1:回転 2:拡大（ImGuizmo::OPERATIONと対応）
+    bool m_gizmoLocal = true; // true:ローカル軸、false:ワールド軸
 
     std::wstring m_scenePath;   // 空なら未保存
     std::string m_savedJson;    // 保存時点のシリアライズ（未保存変更の検出用）

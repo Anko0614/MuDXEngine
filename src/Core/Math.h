@@ -205,6 +205,87 @@ inline Vec3 Mat4TransformDirection(const Mat4& m, Vec3 v) {
             v.x * m.m[0][2] + v.y * m.m[1][2] + v.z * m.m[2][2]};
 }
 
+// 逆行列。逆行列が存在しない場合は単位行列を返す。
+inline Mat4 Mat4Inverse(const Mat4& m) {
+    const float a00 = m.m[0][0], a01 = m.m[0][1], a02 = m.m[0][2], a03 = m.m[0][3];
+    const float a10 = m.m[1][0], a11 = m.m[1][1], a12 = m.m[1][2], a13 = m.m[1][3];
+    const float a20 = m.m[2][0], a21 = m.m[2][1], a22 = m.m[2][2], a23 = m.m[2][3];
+    const float a30 = m.m[3][0], a31 = m.m[3][1], a32 = m.m[3][2], a33 = m.m[3][3];
+
+    const float b00 = a00 * a11 - a01 * a10;
+    const float b01 = a00 * a12 - a02 * a10;
+    const float b02 = a00 * a13 - a03 * a10;
+    const float b03 = a01 * a12 - a02 * a11;
+    const float b04 = a01 * a13 - a03 * a11;
+    const float b05 = a02 * a13 - a03 * a12;
+    const float b06 = a20 * a31 - a21 * a30;
+    const float b07 = a20 * a32 - a22 * a30;
+    const float b08 = a20 * a33 - a23 * a30;
+    const float b09 = a21 * a32 - a22 * a31;
+    const float b10 = a21 * a33 - a23 * a31;
+    const float b11 = a22 * a33 - a23 * a32;
+
+    const float det = b00 * b11 - b01 * b10 + b02 * b09 + b03 * b08 - b04 * b07 + b05 * b06;
+    if (det == 0.0f) {
+        return Mat4Identity();
+    }
+    const float invDet = 1.0f / det;
+
+    Mat4 result{};
+    result.m[0][0] = (a11 * b11 - a12 * b10 + a13 * b09) * invDet;
+    result.m[0][1] = (a02 * b10 - a01 * b11 - a03 * b09) * invDet;
+    result.m[0][2] = (a31 * b05 - a32 * b04 + a33 * b03) * invDet;
+    result.m[0][3] = (a22 * b04 - a21 * b05 - a23 * b03) * invDet;
+    result.m[1][0] = (a12 * b08 - a10 * b11 - a13 * b07) * invDet;
+    result.m[1][1] = (a00 * b11 - a02 * b08 + a03 * b07) * invDet;
+    result.m[1][2] = (a32 * b02 - a30 * b05 - a33 * b01) * invDet;
+    result.m[1][3] = (a20 * b05 - a22 * b02 + a23 * b01) * invDet;
+    result.m[2][0] = (a10 * b10 - a11 * b08 + a13 * b06) * invDet;
+    result.m[2][1] = (a01 * b08 - a00 * b10 - a03 * b06) * invDet;
+    result.m[2][2] = (a30 * b04 - a31 * b02 + a33 * b00) * invDet;
+    result.m[2][3] = (a21 * b02 - a20 * b04 - a23 * b00) * invDet;
+    result.m[3][0] = (a11 * b07 - a10 * b09 - a12 * b06) * invDet;
+    result.m[3][1] = (a00 * b09 - a01 * b07 + a02 * b06) * invDet;
+    result.m[3][2] = (a31 * b01 - a30 * b03 - a32 * b00) * invDet;
+    result.m[3][3] = (a20 * b03 - a21 * b01 + a22 * b00) * invDet;
+    return result;
+}
+
+// ワールド行列を位置・回転（Euler角）・拡大へ分解する。
+// Mat4ComposeTRS の逆変換。せん断（shear）を含む行列には対応しない。
+inline void Mat4DecomposeTRS(const Mat4& m, Vec3& outPosition, Vec3& outRotationEuler,
+                             Vec3& outScale) {
+    outPosition = {m.m[3][0], m.m[3][1], m.m[3][2]};
+
+    Vec3 row0{m.m[0][0], m.m[0][1], m.m[0][2]};
+    Vec3 row1{m.m[1][0], m.m[1][1], m.m[1][2]};
+    Vec3 row2{m.m[2][0], m.m[2][1], m.m[2][2]};
+    outScale = {row0.Length(), row1.Length(), row2.Length()};
+
+    // 行列式が負の場合は鏡像を含むため、X軸の拡大を負にして回転を取り出す。
+    const float det = Vec3Dot(row0, Vec3Cross(row1, row2));
+    if (det < 0.0f) {
+        outScale.x = -outScale.x;
+    }
+    if (outScale.x != 0.0f) row0 = row0 * (1.0f / outScale.x);
+    if (outScale.y != 0.0f) row1 = row1 * (1.0f / outScale.y);
+    if (outScale.z != 0.0f) row2 = row2 * (1.0f / outScale.z);
+
+    // R = Rx * Ry * Rz の形からEuler角を取り出す（Mat4ComposeTRS と同じ順序）。
+    const float sinY = row0.z < -1.0f ? -1.0f : (row0.z > 1.0f ? 1.0f : row0.z);
+    const float y = std::asin(sinY);
+    float x = 0.0f;
+    float z = 0.0f;
+    if (std::abs(std::cos(y)) > 1e-4f) {
+        x = std::atan2(row1.z, row2.z);
+        z = std::atan2(row0.y, row0.x);
+    } else {
+        // ジンバルロック付近ではZ回転を0に固定する。
+        x = std::atan2(-row2.y, row1.y);
+    }
+    outRotationEuler = {x, y, z};
+}
+
 // 任意範囲の平行投影行列（左手座標系）。
 // 画面ピクセル座標（左上原点、y下向き）には left=0, right=幅, top=0, bottom=高さ を渡す。
 inline Mat4 Mat4OrthographicOffCenterLH(float left, float right, float top, float bottom,

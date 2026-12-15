@@ -3,6 +3,14 @@
 #include <filesystem>
 #include <fstream>
 
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <Windows.h>
+
 #include "../Core/Log.h"
 #include "../Core/Math.h"
 
@@ -15,6 +23,9 @@ std::wstring Utf8ToWide(const std::string& text) {
         return {};
     }
     const int length = MultiByteToWideChar(CP_UTF8, 0, text.c_str(), -1, nullptr, 0);
+    if (length <= 0) {
+        return {};
+    }
     std::wstring result(static_cast<std::size_t>(length), L'\0');
     MultiByteToWideChar(CP_UTF8, 0, text.c_str(), -1, result.data(), length);
     result.resize(static_cast<std::size_t>(length - 1));
@@ -29,6 +40,9 @@ bool PlayerApp::Initialize(Engine::Engine& engine, const std::wstring& scenePath
     if (!m_sceneRenderer.Initialize(engine.GetGraphics())) {
         return false;
     }
+    // アセットの相対パスはシーンファイルのあるフォルダを基準に解決する。
+    m_sceneRenderer.SetAssetBaseDirectory(
+        std::filesystem::path(scenePath).parent_path().wstring());
 
     std::ifstream stream(std::filesystem::path(scenePath), std::ios::binary);
     if (stream) {
