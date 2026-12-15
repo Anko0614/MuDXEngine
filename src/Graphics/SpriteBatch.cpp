@@ -199,6 +199,12 @@ void SpriteBatch::Begin() {
 
 void SpriteBatch::Draw(Texture& texture, Core::Vec2 position, Core::Vec2 size,
                        const Core::Color& color, float rotation) {
+    DrawRegion(texture, position, size, {0.0f, 0.0f}, {1.0f, 1.0f}, color, rotation);
+}
+
+void SpriteBatch::DrawRegion(Texture& texture, Core::Vec2 position, Core::Vec2 size,
+                             Core::Vec2 uvMin, Core::Vec2 uvMax,
+                             const Core::Color& color, float rotation) {
     if (m_currentTexture != &texture) {
         Flush();
         m_currentTexture = &texture;
@@ -213,7 +219,8 @@ void SpriteBatch::Draw(Texture& texture, Core::Vec2 position, Core::Vec2 size,
     const float halfH = size.y * 0.5f;
     const Core::Vec2 offsets[4] = {
         {-halfW, -halfH}, {halfW, -halfH}, {halfW, halfH}, {-halfW, halfH}};
-    const Core::Vec2 uvs[4] = {{0.0f, 0.0f}, {1.0f, 0.0f}, {1.0f, 1.0f}, {0.0f, 1.0f}};
+    const Core::Vec2 uvs[4] = {
+        {uvMin.x, uvMin.y}, {uvMax.x, uvMin.y}, {uvMax.x, uvMax.y}, {uvMin.x, uvMax.y}};
 
     const float c = std::cos(rotation);
     const float s = std::sin(rotation);
