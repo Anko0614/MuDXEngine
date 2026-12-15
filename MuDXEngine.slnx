@@ -4,4 +4,6 @@
     <Platform Name="x86" />
   </Configurations>
   <Project Path="MuDXEngine.vcxproj" />
+  <Project Path="MuDXEditor.vcxproj" />
+  <Project Path="MuDXPlayer.vcxproj" />
 </Solution>

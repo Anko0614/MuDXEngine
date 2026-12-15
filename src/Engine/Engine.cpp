@@ -24,11 +24,6 @@ bool Engine::Initialize(const EngineConfig& config) {
 
     m_input.Initialize(m_window.GetHandle());
 
-    // 音声は初期化に失敗しても無音で続行する（音声デバイスがない環境向け）。
-    if (!m_audio.Initialize()) {
-        Core::LogInfo("Audio unavailable; continuing without sound");
-    }
-
     // ウィンドウのリサイズに合わせて描画ターゲットを作り直す。
     m_window.SetResizeCallback([this](std::uint32_t width, std::uint32_t height) {
         m_graphics.Resize(width, height);

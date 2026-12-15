@@ -20,8 +20,9 @@ class SceneRenderer {
 public:
     bool Initialize(Graphics::GraphicsDevice& graphics);
 
+    // ビュー行列と視野角は呼び出し側が決める（エディタカメラ / メインカメラ）。
     // selectedId が0なら選択枠なし。drawGrid で地面グリッドを描く。
-    void Render(const Scene& scene, const Camera& editorCamera,
+    void Render(const Scene& scene, const Core::Mat4& view, float fovY,
                 std::uint32_t selectedId, bool drawGrid);
 
 private:

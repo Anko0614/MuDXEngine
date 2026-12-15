@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project ToolsVersion="4.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup>
+    <Filter Include="src\Player">
+      <UniqueIdentifier>{6d123cf6-995f-48a9-b33a-c26598f23ad3}</UniqueIdentifier>
+    </Filter>
+  </ItemGroup>
+  <ItemGroup>
+    <ClCompile Include="src\Player\PlayerApp.cpp">
+      <Filter>src\Player</Filter>
+    </ClCompile>
+    <ClCompile Include="src\Player\PlayerMain.cpp">
+      <Filter>src\Player</Filter>
+    </ClCompile>
+  </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="src\Player\PlayerApp.h">
+      <Filter>src\Player</Filter>
+    </ClInclude>
+  </ItemGroup>
+</Project>
