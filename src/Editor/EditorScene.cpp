@@ -1870,8 +1870,6 @@ void EditorScene::DrawInspectorPanel() {
                 entity->meshRenderer.reset();
             }
         }
-    } else if (ImGui::Button("Add Mesh Renderer")) {
-        entity->meshRenderer = Engine::MeshRendererComponent{};
     }
 
     // SpriteRenderer。
@@ -1919,8 +1917,6 @@ void EditorScene::DrawInspectorPanel() {
                 entity->spriteRenderer.reset();
             }
         }
-    } else if (ImGui::Button("Add Sprite Renderer")) {
-        entity->spriteRenderer = Engine::SpriteRendererComponent{};
     }
     ImGui::PopID();
 
@@ -1978,8 +1974,6 @@ void EditorScene::DrawInspectorPanel() {
                 entity->textRenderer.reset();
             }
         }
-    } else if (ImGui::Button("Add Text Renderer")) {
-        entity->textRenderer = Engine::TextRendererComponent{};
     }
     ImGui::PopID();
 
@@ -2030,8 +2024,6 @@ void EditorScene::DrawInspectorPanel() {
                 entity->audioSource.reset();
             }
         }
-    } else if (ImGui::Button("Add Audio Source")) {
-        entity->audioSource = Engine::AudioSourceComponent{};
     }
     ImGui::PopID();
 
@@ -2105,8 +2097,6 @@ void EditorScene::DrawInspectorPanel() {
                 entity->particleEmitter.reset();
             }
         }
-    } else if (ImGui::Button("Add Particle Emitter")) {
-        entity->particleEmitter = Engine::ParticleEmitterComponent{};
     }
     ImGui::PopID();
 
@@ -2119,8 +2109,6 @@ void EditorScene::DrawInspectorPanel() {
                 entity->light.reset();
             }
         }
-    } else if (ImGui::Button("Add Light")) {
-        entity->light = Engine::LightComponent{};
     }
 
     // Camera。
@@ -2150,8 +2138,6 @@ void EditorScene::DrawInspectorPanel() {
                 entity->camera.reset();
             }
         }
-    } else if (ImGui::Button("Add Camera")) {
-        entity->camera = Engine::CameraComponent{};
     }
 
     // Rotator。
@@ -2162,8 +2148,6 @@ void EditorScene::DrawInspectorPanel() {
                 entity->rotator.reset();
             }
         }
-    } else if (ImGui::Button("Add Rotator")) {
-        entity->rotator = Engine::RotatorComponent{};
     }
 
     // Collider。
@@ -2194,8 +2178,6 @@ void EditorScene::DrawInspectorPanel() {
                 entity->collider.reset();
             }
         }
-    } else if (ImGui::Button("Add Collider")) {
-        entity->collider = Engine::ColliderComponent{};
     }
     ImGui::PopID();
 
@@ -2210,8 +2192,6 @@ void EditorScene::DrawInspectorPanel() {
                 entity->rigidbody.reset();
             }
         }
-    } else if (ImGui::Button("Add Rigidbody")) {
-        entity->rigidbody = Engine::RigidbodyComponent{};
     }
     ImGui::PopID();
 
@@ -2259,10 +2239,50 @@ void EditorScene::DrawInspectorPanel() {
                 entity->script.reset();
             }
         }
-    } else if (ImGui::Button("Add Script")) {
-        entity->script = Engine::ScriptComponent{};
     }
     ImGui::PopID();
+
+    // コンポーネント追加は1つのボタン＋ポップアップにまとめる。
+    ImGui::Separator();
+    if (ImGui::Button("Add Component", ImVec2(-1.0f, 0.0f))) {
+        ImGui::OpenPopup("AddComponentPopup");
+    }
+    if (ImGui::BeginPopup("AddComponentPopup")) {
+        if (!entity->meshRenderer && ImGui::MenuItem("Mesh Renderer")) {
+            entity->meshRenderer = Engine::MeshRendererComponent{};
+        }
+        if (!entity->spriteRenderer && ImGui::MenuItem("Sprite Renderer")) {
+            entity->spriteRenderer = Engine::SpriteRendererComponent{};
+        }
+        if (!entity->textRenderer && ImGui::MenuItem("Text Renderer")) {
+            entity->textRenderer = Engine::TextRendererComponent{};
+        }
+        if (!entity->audioSource && ImGui::MenuItem("Audio Source")) {
+            entity->audioSource = Engine::AudioSourceComponent{};
+        }
+        if (!entity->particleEmitter && ImGui::MenuItem("Particle Emitter")) {
+            entity->particleEmitter = Engine::ParticleEmitterComponent{};
+        }
+        if (!entity->light && ImGui::MenuItem("Light")) {
+            entity->light = Engine::LightComponent{};
+        }
+        if (!entity->camera && ImGui::MenuItem("Camera")) {
+            entity->camera = Engine::CameraComponent{};
+        }
+        if (!entity->rotator && ImGui::MenuItem("Rotator")) {
+            entity->rotator = Engine::RotatorComponent{};
+        }
+        if (!entity->collider && ImGui::MenuItem("Collider")) {
+            entity->collider = Engine::ColliderComponent{};
+        }
+        if (!entity->rigidbody && ImGui::MenuItem("Rigidbody")) {
+            entity->rigidbody = Engine::RigidbodyComponent{};
+        }
+        if (!entity->script && ImGui::MenuItem("Script")) {
+            entity->script = Engine::ScriptComponent{};
+        }
+        ImGui::EndPopup();
+    }
 
     ImGui::End();
 }
