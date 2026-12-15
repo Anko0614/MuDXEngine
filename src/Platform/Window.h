@@ -1,0 +1,55 @@
+#pragma once
+
+#include <cstdint>
+#include <functional>
+#include <string>
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <Windows.h>
+
+namespace MuDX::Platform {
+
+struct WindowConfig {
+    std::wstring title = L"MuDXEngine";
+    std::uint32_t width = 1280;
+    std::uint32_t height = 720;
+};
+
+// Win32 window wrapper. Owns the HWND and pumps messages.
+class Window {
+public:
+    using ResizeCallback = std::function<void(std::uint32_t width, std::uint32_t height)>;
+
+    Window() = default;
+    ~Window();
+
+    Window(const Window&) = delete;
+    Window& operator=(const Window&) = delete;
+
+    bool Create(const WindowConfig& config);
+
+    // Processes pending messages. Returns false when the window should close.
+    bool ProcessMessages();
+
+    HWND GetHandle() const { return m_hwnd; }
+    std::uint32_t GetWidth() const { return m_width; }
+    std::uint32_t GetHeight() const { return m_height; }
+    bool IsMinimized() const { return m_minimized; }
+
+    void SetResizeCallback(ResizeCallback callback) { m_resizeCallback = std::move(callback); }
+
+private:
+    static LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
+    LRESULT HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam);
+
+    HWND m_hwnd = nullptr;
+    HINSTANCE m_instance = nullptr;
+    std::uint32_t m_width = 0;
+    std::uint32_t m_height = 0;
+    bool m_minimized = false;
+    ResizeCallback m_resizeCallback;
+};
+
+} // namespace MuDX::Platform
