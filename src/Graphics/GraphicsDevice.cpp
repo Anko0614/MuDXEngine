@@ -321,4 +321,13 @@ void GraphicsDevice::BindBackBuffer() {
     AcquireCurrentRenderTarget();
 }
 
+void GraphicsDevice::ClearStencil() {
+    ID3D11DepthStencilView* depthStencilView = nullptr;
+    m_context->OMGetRenderTargets(0, nullptr, &depthStencilView);
+    if (depthStencilView) {
+        m_context->ClearDepthStencilView(depthStencilView, D3D11_CLEAR_STENCIL, 1.0f, 0);
+        depthStencilView->Release();
+    }
+}
+
 } // namespace MuDX::Graphics

@@ -91,8 +91,6 @@ VSOutput VSMain(VSInput input)
                                   (outlineThickness * 2.0f / viewportSize) *
                                   output.position.w;
         }
-        // 本体の再描画で上書きできるよう、わずかに奥へずらす。
-        output.position.z += 0.0015f * output.position.w;
     }
     output.uv = input.uv * uvRepeat;
     output.color = input.color;
@@ -566,6 +564,37 @@ bool SceneRenderer::Initialize(Graphics::GraphicsDevice& graphics) {
             Core::LogError("CreateRasterizerState (sprite) failed");
             return false;
         }
+        // 選択輪郭のステンシル: マスク（本体の場所に1を書く）と輪郭（1以外に描く）。
+        D3D11_DEPTH_STENCIL_DESC stencilDesc{};
+        stencilDesc.DepthEnable = TRUE;
+        stencilDesc.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ZERO;
+        stencilDesc.DepthFunc = D3D11_COMPARISON_LESS_EQUAL;
+        stencilDesc.StencilEnable = TRUE;
+        stencilDesc.StencilReadMask = 0xFF;
+        stencilDesc.StencilWriteMask = 0xFF;
+        stencilDesc.FrontFace.StencilFailOp = D3D11_STENCIL_OP_KEEP;
+        stencilDesc.FrontFace.StencilDepthFailOp = D3D11_STENCIL_OP_KEEP;
+        stencilDesc.FrontFace.StencilPassOp = D3D11_STENCIL_OP_REPLACE;
+        stencilDesc.FrontFace.StencilFunc = D3D11_COMPARISON_ALWAYS;
+        stencilDesc.BackFace = stencilDesc.FrontFace;
+        if (FAILED(device->CreateDepthStencilState(&stencilDesc, &m_stencilMaskState))) {
+            Core::LogError("CreateDepthStencilState (stencil mask) failed");
+            return false;
+        }
+        stencilDesc.FrontFace.StencilPassOp = D3D11_STENCIL_OP_KEEP;
+        stencilDesc.FrontFace.StencilFunc = D3D11_COMPARISON_NOT_EQUAL;
+        stencilDesc.BackFace = stencilDesc.FrontFace;
+        if (FAILED(device->CreateDepthStencilState(&stencilDesc, &m_stencilOutlineState))) {
+            Core::LogError("CreateDepthStencilState (stencil outline) failed");
+            return false;
+        }
+        // マスク描画で色を書かないためのブレンドステート。
+        D3D11_BLEND_DESC blendDesc{};
+        blendDesc.RenderTarget[0].RenderTargetWriteMask = 0;
+        if (FAILED(device->CreateBlendState(&blendDesc, &m_noColorBlendState))) {
+            Core::LogError("CreateBlendState (no color) failed");
+            return false;
+        }
     }
     if (!CreateCheckerTexture(graphics, m_checkerTexture)) {
         return false;
@@ -634,6 +663,7 @@ int SceneRenderer::SubMeshAlphaMode(Mesh::SubMesh& subMesh, Graphics::Texture& f
 
 void SceneRenderer::DrawSelectionOutline(Mesh& mesh, const Core::Mat4& world,
                                          const Core::Mat4& viewProjection,
+                                         Graphics::Texture& texture, bool useSubMeshTextures,
                                          const Core::Color& color) {
     ID3D11DeviceContext* context = m_graphics->GetContext();
     D3D11_VIEWPORT viewport{};
@@ -651,17 +681,53 @@ void SceneRenderer::DrawSelectionOutline(Mesh& mesh, const Core::Mat4& world,
     constants.uvRepeat = 1.0f;
     constants.alphaCutout = 0.0f;
     constants.solidColor = 1.0f;
-    constants.outlineThickness = 2.5f;
+    constants.outlineThickness = 0.0f;
     constants.viewportSize = {viewport.Width, viewport.Height};
     constants.padding[0] = constants.padding[1] = 0.0f;
-    m_constantBuffer.Update(context, &constants, sizeof(constants));
 
     mesh.vertexBuffer.Bind(context);
     mesh.indexBuffer.Bind(context);
     context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-    // 平面のような片面メッシュでも輪郭が出るよう両面描画する。
+    // 平面のような片面メッシュや、カメラが中に入った場合でも正しく扱えるよう両面描画する。
     context->RSSetState(m_spriteRasterizerState.Get());
+
+    // 1) マスク: 本体が描かれたピクセルのステンシルに1を書く（色は書かない）。
+    //    アルファ切り抜き・半透明のサブメッシュはdiscardで輪郭に合わせる。
+    m_graphics->ClearStencil();
+    context->OMSetBlendState(m_noColorBlendState.Get(), nullptr, 0xFFFFFFFF);
+    context->OMSetDepthStencilState(m_stencilMaskState.Get(), 1);
+    if (useSubMeshTextures && !mesh.subMeshes.empty()) {
+        for (Mesh::SubMesh& subMesh : mesh.subMeshes) {
+            Graphics::Texture* subTexture = &texture;
+            if (subMesh.hasEmbeddedTexture) {
+                subTexture = &subMesh.embeddedTexture;
+            } else if (!subMesh.texturePath.empty()) {
+                subTexture = &GetTexture(subMesh.texturePath);
+            }
+            ID3D11ShaderResourceView* view = subTexture->GetView();
+            context->PSSetShaderResources(0, 1, &view);
+            constants.alphaCutout = SubMeshAlphaMode(subMesh, texture) != 0 ? 1.0f : 0.0f;
+            constants.solidColor = constants.alphaCutout > 0.5f ? 0.0f : 1.0f;
+            m_constantBuffer.Update(context, &constants, sizeof(constants));
+            context->DrawIndexed(subMesh.indexCount, subMesh.indexOffset, 0);
+        }
+    } else {
+        ID3D11ShaderResourceView* view = texture.GetView();
+        context->PSSetShaderResources(0, 1, &view);
+        m_constantBuffer.Update(context, &constants, sizeof(constants));
+        context->DrawIndexed(mesh.indexBuffer.GetCount(), 0, 0);
+    }
+
+    // 2) 輪郭: 膨らませたメッシュを、ステンシルが1でない場所にだけ描く。
+    constants.alphaCutout = 0.0f;
+    constants.solidColor = 1.0f;
+    constants.outlineThickness = 2.5f;
+    m_constantBuffer.Update(context, &constants, sizeof(constants));
+    context->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
+    context->OMSetDepthStencilState(m_stencilOutlineState.Get(), 1);
     context->DrawIndexed(mesh.indexBuffer.GetCount(), 0, 0);
+
+    context->OMSetDepthStencilState(nullptr, 0);
     context->RSSetState(nullptr);
 }
 
@@ -1066,8 +1132,8 @@ void SceneRenderer::Render(const Scene& scene, const Core::Mat4& view,
         if (const Entity* selected = scene.FindEntity(selectedId)) {
             Core::Mat4 world = scene.GetWorldMatrix(*selected);
             if (selected->meshRenderer) {
-                // Unity風の選択輪郭: 膨らませたメッシュを単色で描き、本体を再描画して
-                // 内側を上書きする。残った縁がシルエットに沿った輪郭になる。
+                // Unity風の選択輪郭: ステンシルで本体の場所を避けて膨らませた
+                // メッシュを描く。シルエットに沿った輪郭になる。
                 Mesh* mesh = &m_cubeMesh;
                 switch (selected->meshRenderer->mesh) {
                 case MeshType::Cube: mesh = &m_cubeMesh; break;
@@ -1078,14 +1144,17 @@ void SceneRenderer::Render(const Scene& scene, const Core::Mat4& view,
                     mesh = &GetModelMesh(selected->meshRenderer->modelPath);
                     break;
                 }
-                DrawSelectionOutline(*mesh, world, viewProjection,
-                                     {1.0f, 0.55f, 0.1f, 1.0f});
-                drawEntityMesh(*selected, false);
-                context->OMSetBlendState(m_spriteBlendState.Get(), nullptr, 0xFFFFFFFF);
-                context->OMSetDepthStencilState(m_spriteDepthState.Get(), 0);
-                drawEntityMesh(*selected, true);
-                context->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
-                context->OMSetDepthStencilState(nullptr, 0);
+                Graphics::Texture* outlineTexture = &m_whiteTexture;
+                bool outlineSubMeshTextures = false;
+                if (selected->meshRenderer->checkerTexture) {
+                    outlineTexture = &m_checkerTexture;
+                } else if (!selected->meshRenderer->texturePath.empty()) {
+                    outlineTexture = &GetTexture(selected->meshRenderer->texturePath);
+                } else {
+                    outlineSubMeshTextures = true;
+                }
+                DrawSelectionOutline(*mesh, world, viewProjection, *outlineTexture,
+                                     outlineSubMeshTextures, {1.0f, 0.55f, 0.1f, 1.0f});
             } else if (selected->spriteRenderer) {
                 // スプライトは四角形の大きさに合わせた薄い枠にする。
                 world = Core::Mat4Multiply(
