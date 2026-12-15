@@ -1,8 +1,8 @@
 #include "../Core/Log.h"
 #include "../Engine/Engine.h"
 
-// M0: open a window and clear the screen every frame.
-// Update/Render are intentionally empty until M1 (triangle) and M2 (sprites).
+// M0: ウィンドウを開き、毎フレーム画面をクリアする。
+// 更新と描画の中身は M1（三角形）と M2（スプライト）で追加する。
 int main() {
     MuDX::Engine::EngineConfig config;
     config.title = L"MuDXEngine";
@@ -18,9 +18,9 @@ int main() {
 
     return engine.Run(
         [](float /*deltaTime*/) {
-            // Fixed-step update (60 Hz). Game logic goes here from M2 onward.
+            // 固定タイムステップ（60Hz）の更新処理。ゲームロジックは M2 以降で書く。
         },
         []() {
-            // Rendering goes here from M1 onward. M0 only clears the screen.
+            // 描画処理は M1 以降で書く。M0 では画面クリアのみ。
         });
 }

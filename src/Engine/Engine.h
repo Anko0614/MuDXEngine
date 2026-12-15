@@ -14,11 +14,12 @@ struct EngineConfig {
     std::uint32_t width = 1280;
     std::uint32_t height = 720;
     Core::Color clearColor{0.08f, 0.10f, 0.16f, 1.0f};
+    // 更新処理の固定タイムステップ（既定は60Hz）。
     float fixedDeltaTime = 1.0f / 60.0f;
 };
 
-// Owns the window and graphics device and runs the game loop.
-// Update runs on a fixed timestep; Render runs once per frame.
+// ウィンドウとグラフィックスデバイスを所有し、ゲームループを回す。
+// 更新は固定タイムステップ、描画はフレームごとに1回実行される。
 class Engine {
 public:
     using UpdateCallback = std::function<void(float deltaTime)>;

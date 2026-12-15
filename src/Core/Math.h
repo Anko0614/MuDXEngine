@@ -4,6 +4,7 @@
 
 namespace MuDX::Core {
 
+// 2次元ベクトル。2D描画やUIの座標に使う。
 struct Vec2 {
     float x = 0.0f;
     float y = 0.0f;
@@ -14,6 +15,7 @@ struct Vec2 {
     float Length() const { return std::sqrt(x * x + y * y); }
 };
 
+// 3次元ベクトル。3Dの位置・方向に使う。
 struct Vec3 {
     float x = 0.0f;
     float y = 0.0f;
@@ -25,6 +27,7 @@ struct Vec3 {
     float Length() const { return std::sqrt(x * x + y * y + z * z); }
 };
 
+// RGBAカラー。各成分は 0.0〜1.0。
 struct Color {
     float r = 0.0f;
     float g = 0.0f;
@@ -32,8 +35,8 @@ struct Color {
     float a = 1.0f;
 };
 
-// 4x4 matrix in row-major order, matching DirectXMath conventions.
-// Full operations (multiply, perspective, orthographic) arrive with M1/M2.
+// 4x4行列（行優先）。DirectXMath の慣習に合わせている。
+// 乗算や透視投影・平行投影の生成は M1/M2 で追加する。
 struct Mat4 {
     float m[4][4] = {
         {1.0f, 0.0f, 0.0f, 0.0f},

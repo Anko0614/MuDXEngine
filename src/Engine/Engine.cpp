@@ -22,6 +22,7 @@ bool Engine::Initialize(const EngineConfig& config) {
         return false;
     }
 
+    // ウィンドウのリサイズに合わせて描画ターゲットを作り直す。
     m_window.SetResizeCallback([this](std::uint32_t width, std::uint32_t height) {
         m_graphics.Resize(width, height);
     });
@@ -41,6 +42,7 @@ int Engine::Run(const UpdateCallback& update, const RenderCallback& render) {
             break;
         }
         if (m_window.IsMinimized()) {
+            // 最小化中は描画せず、短く待ってCPUを無駄遣いしない。
             Sleep(16);
             previousTime = Clock::now();
             continue;
@@ -50,11 +52,12 @@ int Engine::Run(const UpdateCallback& update, const RenderCallback& render) {
         float frameTime = std::chrono::duration<float>(currentTime - previousTime).count();
         previousTime = currentTime;
 
-        // Clamp long frames (e.g. after dragging the window) to avoid a spiral of death.
+        // ウィンドウドラッグ後などの長いフレームは上限で切り、更新が雪だるま式に増えるのを防ぐ。
         if (frameTime > 0.25f) {
             frameTime = 0.25f;
         }
 
+        // 固定タイムステップで更新を進める。描画の速さにゲームの速度が引きずられない。
         accumulator += frameTime;
         while (accumulator >= m_config.fixedDeltaTime) {
             if (update) {
