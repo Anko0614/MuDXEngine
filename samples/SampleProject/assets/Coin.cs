@@ -24,6 +24,12 @@ public class Coin : ScriptBehaviour
             score.Text = "Coins: " + _score + " / 2";
         }
         Audio.Play("assets/coin.wav");
+        Entity sparkle = Entity.Find("Sparkle");
+        if (sparkle != null)
+        {
+            sparkle.Position = Entity.Position;
+            sparkle.EmitParticles(30);
+        }
         Debug.Log("Coin collected! Score: " + _score);
         Entity.Destroy();
         if (_score >= 2)

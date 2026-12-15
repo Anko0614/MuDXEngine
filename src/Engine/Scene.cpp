@@ -690,7 +690,7 @@ void Scene::StepPhysicsSubstep(
 
 std::string Scene::Serialize() const {
     Json root;
-    root["version"] = 6;
+    root["version"] = 7;
     root["name"] = name;
     root["entities"] = Json::array();
 
@@ -739,6 +739,32 @@ std::string Scene::Serialize() const {
                 {"pitch", entity.audioSource->pitch},
                 {"loop", entity.audioSource->loop},
                 {"playOnStart", entity.audioSource->playOnStart},
+            };
+        }
+        if (entity.particleEmitter) {
+            const ParticleEmitterComponent& particle = *entity.particleEmitter;
+            item["particle"] = {
+                {"texture", particle.texturePath},
+                {"maxParticles", particle.maxParticles},
+                {"emissionRate", particle.emissionRate},
+                {"burstCount", particle.burstCount},
+                {"lifetimeMin", particle.lifetimeMin},
+                {"lifetimeMax", particle.lifetimeMax},
+                {"speedMin", particle.speedMin},
+                {"speedMax", particle.speedMax},
+                {"direction", Vec3ToJson(particle.direction)},
+                {"spreadAngle", particle.spreadAngle},
+                {"gravity", Vec3ToJson(particle.gravity)},
+                {"startSize", particle.startSize},
+                {"endSize", particle.endSize},
+                {"startColor", ColorToJson(particle.startColor)},
+                {"endColor", ColorToJson(particle.endColor)},
+                {"rotationSpeed", particle.rotationSpeed},
+                {"loop", particle.loop},
+                {"playOnStart", particle.playOnStart},
+                {"worldSpace", particle.worldSpace},
+                {"blendMode", static_cast<int>(particle.blendMode)},
+                {"sortingOrder", particle.sortingOrder},
             };
         }
         if (entity.light) {
@@ -849,6 +875,33 @@ bool Scene::Deserialize(const std::string& jsonText) {
                     audio.loop = item["audio"].value("loop", false);
                     audio.playOnStart = item["audio"].value("playOnStart", true);
                     entity.audioSource = audio;
+                }
+                if (item.contains("particle")) {
+                    const Json& node = item["particle"];
+                    ParticleEmitterComponent particle;
+                    particle.texturePath = node.value("texture", std::string{});
+                    particle.maxParticles = std::clamp(node.value("maxParticles", 500), 1, 10000);
+                    particle.emissionRate = std::clamp(node.value("emissionRate", 20.0f), 0.0f, 10000.0f);
+                    particle.burstCount = std::clamp(node.value("burstCount", 0), 0, 10000);
+                    particle.lifetimeMin = std::clamp(node.value("lifetimeMin", 0.5f), 0.01f, 100.0f);
+                    particle.lifetimeMax = std::clamp(node.value("lifetimeMax", 1.5f), particle.lifetimeMin, 100.0f);
+                    particle.speedMin = std::clamp(node.value("speedMin", 1.0f), 0.0f, 1000.0f);
+                    particle.speedMax = std::clamp(node.value("speedMax", 3.0f), particle.speedMin, 1000.0f);
+                    particle.direction = Vec3FromJson(node.value("direction", Json()), {0.0f, 1.0f, 0.0f});
+                    particle.spreadAngle = std::clamp(node.value("spreadAngle", 30.0f), 0.0f, 180.0f);
+                    particle.gravity = Vec3FromJson(node.value("gravity", Json()), {0.0f, -2.0f, 0.0f});
+                    particle.startSize = std::clamp(node.value("startSize", 0.3f), 0.0f, 100.0f);
+                    particle.endSize = std::clamp(node.value("endSize", 0.0f), 0.0f, 100.0f);
+                    particle.startColor = ColorFromJson(node.value("startColor", Json()), {1.0f, 0.85f, 0.3f, 1.0f});
+                    particle.endColor = ColorFromJson(node.value("endColor", Json()), {1.0f, 0.4f, 0.1f, 0.0f});
+                    particle.rotationSpeed = std::clamp(node.value("rotationSpeed", 0.0f), -3600.0f, 3600.0f);
+                    particle.loop = node.value("loop", true);
+                    particle.playOnStart = node.value("playOnStart", true);
+                    particle.worldSpace = node.value("worldSpace", true);
+                    particle.blendMode = node.value("blendMode", 1) == 0 ? ParticleBlendMode::Alpha
+                                                                         : ParticleBlendMode::Additive;
+                    particle.sortingOrder = node.value("sortingOrder", 10);
+                    entity.particleEmitter = particle;
                 }
                 if (item.contains("light")) {
                     LightComponent light;
@@ -1018,6 +1071,21 @@ void Scene::CreateDefaultScene() {
     title.size = 0.6f;
     title.color = {1.0f, 1.0f, 1.0f, 1.0f};
     titleText.textRenderer = title;
+
+    // パーティクルのサンプル: 噴水のように吹き上がる。
+    Entity& fountain = CreateEntity("Fountain");
+    fountain.transform.position = {-2.2f, 0.1f, 1.5f};
+    ParticleEmitterComponent fountainEmitter;
+    fountainEmitter.emissionRate = 30.0f;
+    fountainEmitter.speedMin = 2.5f;
+    fountainEmitter.speedMax = 4.0f;
+    fountainEmitter.spreadAngle = 12.0f;
+    fountainEmitter.gravity = {0.0f, -5.0f, 0.0f};
+    fountainEmitter.startColor = {0.4f, 0.7f, 1.0f, 0.9f};
+    fountainEmitter.endColor = {0.2f, 0.4f, 1.0f, 0.0f};
+    fountainEmitter.startSize = 0.18f;
+    fountainEmitter.endSize = 0.05f;
+    fountain.particleEmitter = fountainEmitter;
 
     // 物理のサンプル: Playすると落下して跳ねるボール。
     Entity& ball = CreateEntity("Ball");

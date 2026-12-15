@@ -13,6 +13,7 @@
 #include "../Core/Log.h"
 #include "../Core/Math.h"
 #include "AudioSystem.h"
+#include "ParticleSystem.h"
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -70,12 +71,15 @@ struct NativeApiTable {
     void (MUDX_CDECL* PlaySound)(const char*, float, int, float);
     void (MUDX_CDECL* StopAllSounds)();
     void (MUDX_CDECL* SetMasterVolume)(float);
+    void (MUDX_CDECL* EmitParticles)(std::uint32_t, int);
+    void (MUDX_CDECL* SetParticleEmission)(std::uint32_t, int);
 };
 
 // ネイティブAPIが参照する実行中コンテキスト（単一スレッドのゲームループ前提）。
 struct ScriptContext {
     Scene* scene = nullptr;
     AudioSystem* audio = nullptr;
+    ParticleSystem* particles = nullptr;
     const Platform::Input* input = nullptr;
     std::vector<std::uint32_t>* pendingDestroy = nullptr;
     std::string* pendingSceneLoad = nullptr;
@@ -290,6 +294,18 @@ void MUDX_CDECL NativeSetMasterVolume(float volume) {
     }
 }
 
+void MUDX_CDECL NativeEmitParticles(std::uint32_t id, int count) {
+    if (g_context.particles && g_context.scene) {
+        g_context.particles->Emit(*g_context.scene, id, count);
+    }
+}
+
+void MUDX_CDECL NativeSetParticleEmission(std::uint32_t id, int enabled) {
+    if (g_context.particles) {
+        g_context.particles->SetEmission(id, enabled != 0);
+    }
+}
+
 void MUDX_CDECL NativeLoadScene(const char* path) {
     if (g_context.pendingSceneLoad && g_context.hasPendingSceneLoad) {
         *g_context.pendingSceneLoad = path ? path : "";
@@ -335,6 +351,8 @@ NativeApiTable MakeNativeApiTable() {
     table.PlaySound = &NativePlaySound;
     table.StopAllSounds = &NativeStopAllSounds;
     table.SetMasterVolume = &NativeSetMasterVolume;
+    table.EmitParticles = &NativeEmitParticles;
+    table.SetParticleEmission = &NativeSetParticleEmission;
     return table;
 }
 
@@ -712,6 +730,7 @@ struct ScriptSystem::Impl {
     std::wstring assetBaseDirectory;
     Scene* scene = nullptr;
     AudioSystem* audio = nullptr;
+    ParticleSystem* particles = nullptr;
     std::vector<Instance> instances;
     std::vector<std::uint32_t> pendingDestroy;
     std::string pendingSceneLoad;
@@ -871,6 +890,7 @@ struct ScriptSystem::Impl {
     void SetContext(const Platform::Input* input) {
         g_context.scene = scene;
         g_context.audio = audio;
+        g_context.particles = particles;
         g_context.input = input;
         g_context.pendingDestroy = &pendingDestroy;
         g_context.pendingSceneLoad = &pendingSceneLoad;
@@ -888,6 +908,10 @@ void ScriptSystem::SetMode(Mode mode) {
 
 void ScriptSystem::SetAudioSystem(AudioSystem* audio) {
     m_impl->audio = audio;
+}
+
+void ScriptSystem::SetParticleSystem(ParticleSystem* particles) {
+    m_impl->particles = particles;
 }
 
 void ScriptSystem::SetAssetBaseDirectory(const std::wstring& directory) {

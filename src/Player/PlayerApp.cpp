@@ -47,6 +47,7 @@ bool PlayerApp::Initialize(Engine::Engine& engine, const std::wstring& baseDirec
     m_scriptSystem.SetAssetBaseDirectory(baseDirectory);
     engine.GetAudio().SetAssetBaseDirectory(baseDirectory);
     m_scriptSystem.SetAudioSystem(&engine.GetAudio());
+    m_scriptSystem.SetParticleSystem(&m_particleSystem);
     // Playerはコンパイル済み GameScripts.dll を読む（.csのコンパイルはエディタ側で行う）。
     m_scriptSystem.SetMode(Engine::ScriptSystem::Mode::LoadPrebuilt);
 
@@ -56,6 +57,7 @@ bool PlayerApp::Initialize(Engine::Engine& engine, const std::wstring& baseDirec
         m_currentScenePath.clear();
         m_scriptSystem.Start(m_scene, &engine.GetInput());
         engine.GetAudio().PlaySceneSources(m_scene);
+        m_particleSystem.StartScene(m_scene);
     }
 
     engine.GetWindow().SetTitle(
@@ -84,6 +86,7 @@ bool PlayerApp::LoadScene(const std::string& relativePath) {
     m_currentScenePath = relativePath;
     m_scriptSystem.Start(m_scene, &m_engine->GetInput());
     m_engine->GetAudio().PlaySceneSources(m_scene);
+    m_particleSystem.StartScene(m_scene);
     return true;
 }
 
@@ -91,6 +94,7 @@ void PlayerApp::Update(float deltaTime) {
     // スクリプト（入力→速度設定など）→ 物理 → 衝突通知、の順で進める。
     m_scriptSystem.Update(m_scene, deltaTime, m_engine->GetInput());
     m_scene.Update(deltaTime);
+    m_particleSystem.Update(m_scene, deltaTime);
     m_scriptSystem.DispatchCollisions(m_scene);
     // スクリプトからのシーン遷移要求があれば、ステップの終わりに差し替える。
     std::string loadPath;
@@ -100,6 +104,7 @@ void PlayerApp::Update(float deltaTime) {
             // 読み込み失敗時は現在のシーンのスクリプトを再開する。
             m_scriptSystem.Start(m_scene, &m_engine->GetInput());
             m_engine->GetAudio().PlaySceneSources(m_scene);
+            m_particleSystem.StartScene(m_scene);
         }
     }
 }
@@ -114,7 +119,7 @@ void PlayerApp::Render() {
         view = Core::Mat4LookAtLH({0.0f, 2.0f, -6.0f}, {0.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f});
         projection = Core::Mat4PerspectiveFovLH(1.0471975f, aspect, 0.1f, 200.0f);
     }
-    m_sceneRenderer.Render(m_scene, view, projection, 0, false);
+    m_sceneRenderer.Render(m_scene, view, projection, 0, false, false, &m_particleSystem);
 }
 
 } // namespace MuDX::Player

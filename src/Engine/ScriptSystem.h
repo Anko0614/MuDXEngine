@@ -11,6 +11,7 @@
 namespace MuDX::Engine {
 
 class AudioSystem;
+class ParticleSystem;
 
 // C#スクリプトの実行管理（Play / Player中のみ動く）。
 //
@@ -41,6 +42,8 @@ public:
     void SetAssetBaseDirectory(const std::wstring& directory);
     // スクリプトからの音声再生に使う（Audio.Play など）。
     void SetAudioSystem(AudioSystem* audio);
+    // スクリプトからのパーティクル放出に使う。
+    void SetParticleSystem(ParticleSystem* particles);
     // コンパイル済みスクリプトDLLのパス（Build Game のコピー元）。
     std::wstring GetCompiledAssemblyPath() const;
 

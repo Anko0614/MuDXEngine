@@ -67,6 +67,12 @@ public sealed class Entity : IEquatable<Entity>
     /// <summary>メッシュ/スプライトの色を設定する（各成分0〜1、aは透明度）。</summary>
     public void SetColor(float r, float g, float b, float a) => Native.SetColor(Id, r, g, b, a);
 
+    /// <summary>パーティクルを一度に放出する（ParticleEmitterが必要）。</summary>
+    public void EmitParticles(int count) => Native.EmitParticles(Id, count);
+
+    /// <summary>継続放出の開始・停止。</summary>
+    public void SetParticleEmission(bool enabled) => Native.SetParticleEmission(Id, enabled);
+
     /// <summary>テキスト表示の文字列（TextRenderer）。コンポーネントが無ければ追加される。</summary>
     public string Text
     {

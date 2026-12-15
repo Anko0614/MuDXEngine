@@ -380,6 +380,25 @@ bool CreateSpriteQuadMesh(Graphics::GraphicsDevice& graphics,
     return CreateMesh(graphics, vertices, indices, vb, ib);
 }
 
+bool CreateParticleTexture(Graphics::GraphicsDevice& graphics, Graphics::Texture& outTexture) {
+    constexpr std::uint32_t kSize = 64;
+    std::vector<std::uint8_t> pixels(kSize * kSize * 4);
+    for (std::uint32_t y = 0; y < kSize; ++y) {
+        for (std::uint32_t x = 0; x < kSize; ++x) {
+            const float dx = (static_cast<float>(x) + 0.5f) / kSize * 2.0f - 1.0f;
+            const float dy = (static_cast<float>(y) + 0.5f) / kSize * 2.0f - 1.0f;
+            const float distance = std::sqrt(dx * dx + dy * dy);
+            const float alpha = std::clamp(1.0f - distance, 0.0f, 1.0f);
+            std::uint8_t* pixel = &pixels[(y * kSize + x) * 4];
+            pixel[0] = 255;
+            pixel[1] = 255;
+            pixel[2] = 255;
+            pixel[3] = static_cast<std::uint8_t>(alpha * alpha * 255.0f);
+        }
+    }
+    return outTexture.CreateFromPixels(graphics.GetDevice(), pixels.data(), kSize, kSize);
+}
+
 bool CreateCheckerTexture(Graphics::GraphicsDevice& graphics, Graphics::Texture& outTexture) {
     constexpr std::uint32_t kSize = 128;
     constexpr std::uint32_t kCell = 64;
@@ -480,6 +499,20 @@ bool SceneRenderer::Initialize(Graphics::GraphicsDevice& graphics) {
             Core::LogError("CreateBlendState (sprite) failed");
             return false;
         }
+        // 加算合成（パーティクル用）。
+        D3D11_BLEND_DESC additiveDesc{};
+        additiveDesc.RenderTarget[0].BlendEnable = TRUE;
+        additiveDesc.RenderTarget[0].SrcBlend = D3D11_BLEND_SRC_ALPHA;
+        additiveDesc.RenderTarget[0].DestBlend = D3D11_BLEND_ONE;
+        additiveDesc.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+        additiveDesc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
+        additiveDesc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ONE;
+        additiveDesc.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+        additiveDesc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+        if (FAILED(device->CreateBlendState(&additiveDesc, &m_additiveBlendState))) {
+            Core::LogError("CreateBlendState (additive) failed");
+            return false;
+        }
         // 深度テストは有効、深度書き込みは無効（重なったスプライト同士で消し合わない）。
         D3D11_DEPTH_STENCIL_DESC depthDesc{};
         depthDesc.DepthEnable = TRUE;
@@ -504,6 +537,31 @@ bool SceneRenderer::Initialize(Graphics::GraphicsDevice& graphics) {
     }
     if (!CreateWhiteTexture(graphics, m_whiteTexture)) {
         return false;
+    }
+    if (!CreateParticleTexture(graphics, m_particleTexture)) {
+        return false;
+    }
+    {
+        // パーティクル用バッファ（最大10000個ぶんの四角形）。
+        constexpr std::uint32_t kMaxQuads = 10000;
+        if (!m_particleVertexBuffer.CreateDynamic(device, sizeof(Vertex), kMaxQuads * 4)) {
+            return false;
+        }
+        std::vector<std::uint32_t> indices;
+        indices.reserve(kMaxQuads * 6);
+        for (std::uint32_t i = 0; i < kMaxQuads; ++i) {
+            const std::uint32_t base = i * 4;
+            indices.push_back(base + 0);
+            indices.push_back(base + 1);
+            indices.push_back(base + 2);
+            indices.push_back(base + 0);
+            indices.push_back(base + 2);
+            indices.push_back(base + 3);
+        }
+        if (!m_particleIndexBuffer.Create(device, indices.data(),
+                                          static_cast<std::uint32_t>(indices.size()))) {
+            return false;
+        }
     }
 
     D3D11_SAMPLER_DESC samplerDesc{};
@@ -673,9 +731,116 @@ void SceneRenderer::DrawSprites(const Scene& scene, const Core::Mat4& view,
     m_constantBuffer.BindPixelShader(context, 0);
 }
 
+void SceneRenderer::DrawParticles(const Scene& scene, const ParticleSystem& particles,
+                                  const Core::Mat4& view, const Core::Mat4& viewProjection) {
+    struct EmitterDraw {
+        const Entity* entity;
+        const std::vector<Particle>* list;
+        int sortingOrder;
+    };
+    std::vector<EmitterDraw> draws;
+    for (const Entity& entity : scene.GetEntities()) {
+        if (!entity.particleEmitter) {
+            continue;
+        }
+        const std::vector<Particle>* list = particles.GetParticles(entity.id);
+        if (list && !list->empty()) {
+            draws.push_back({&entity, list, entity.particleEmitter->sortingOrder});
+        }
+    }
+    if (draws.empty()) {
+        return;
+    }
+    std::sort(draws.begin(), draws.end(),
+              [](const EmitterDraw& a, const EmitterDraw& b) {
+                  return a.sortingOrder < b.sortingOrder;
+              });
+
+    ID3D11DeviceContext* context = m_graphics->GetContext();
+    m_spriteVertexShader.Bind(context);
+    m_spritePixelShader.Bind(context);
+    m_spriteConstantBuffer.BindVertexShader(context, 0);
+    m_spriteConstantBuffer.BindPixelShader(context, 0);
+    context->PSSetSamplers(0, 1, m_samplerState.GetAddressOf());
+    context->OMSetDepthStencilState(m_spriteDepthState.Get(), 0);
+    context->RSSetState(m_spriteRasterizerState.Get());
+    m_particleVertexBuffer.Bind(context);
+    m_particleIndexBuffer.Bind(context);
+    context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+
+    // 頂点はワールド座標で作るため、定数バッファのMVPは ViewProjection のみ。
+    SpriteConstants constants;
+    constants.mvp = viewProjection;
+    constants.tint = kWhite;
+    constants.uvScaleX = 1.0f;
+    constants.uvScaleY = 1.0f;
+    constants.uvOffsetX = 0.0f;
+    constants.uvOffsetY = 0.0f;
+    m_spriteConstantBuffer.Update(context, &constants, sizeof(constants));
+
+    // カメラの右・上ベクトル（ビルボード用）。行ベクトル方式ではビューの列が基底になる。
+    const Core::Vec3 cameraRight{view.m[0][0], view.m[1][0], view.m[2][0]};
+    const Core::Vec3 cameraUp{view.m[0][1], view.m[1][1], view.m[2][1]};
+    const Core::Vec3 normal{0.0f, 0.0f, -1.0f};
+
+    std::vector<Vertex> vertices;
+    for (const EmitterDraw& draw : draws) {
+        const ParticleEmitterComponent& emitter = *draw.entity->particleEmitter;
+        const Core::Mat4 world = scene.GetWorldMatrix(*draw.entity);
+        const float worldScale =
+            Core::Mat4TransformDirection(world, {1.0f, 0.0f, 0.0f}).Length();
+
+        vertices.clear();
+        vertices.reserve(draw.list->size() * 4);
+        for (const Particle& particle : *draw.list) {
+            const Core::Vec3 center = emitter.worldSpace
+                                          ? particle.position
+                                          : Core::Mat4TransformPoint(world, particle.position);
+            const float size = ParticleSystem::EvaluateSize(emitter, particle) *
+                               (emitter.worldSpace ? 1.0f : worldScale) * 0.5f;
+            if (size <= 0.0f) {
+                continue;
+            }
+            const float cosR = std::cos(particle.rotation);
+            const float sinR = std::sin(particle.rotation);
+            const Core::Vec3 right = (cameraRight * cosR + cameraUp * sinR) * size;
+            const Core::Vec3 up = (cameraUp * cosR - cameraRight * sinR) * size;
+            const Core::Color color = ParticleSystem::EvaluateColor(emitter, particle);
+            vertices.push_back({center - right + up, normal, {0.0f, 0.0f}, color});
+            vertices.push_back({center + right + up, normal, {1.0f, 0.0f}, color});
+            vertices.push_back({center + right - up, normal, {1.0f, 1.0f}, color});
+            vertices.push_back({center - right - up, normal, {0.0f, 1.0f}, color});
+        }
+        if (vertices.empty()) {
+            continue;
+        }
+        context->OMSetBlendState(emitter.blendMode == ParticleBlendMode::Additive
+                                     ? m_additiveBlendState.Get()
+                                     : m_spriteBlendState.Get(),
+                                 nullptr, 0xFFFFFFFF);
+        Graphics::Texture& texture = emitter.texturePath.empty()
+                                         ? m_particleTexture
+                                         : GetTexture(emitter.texturePath);
+        ID3D11ShaderResourceView* view2 = texture.GetView();
+        context->PSSetShaderResources(0, 1, &view2);
+        m_particleVertexBuffer.Update(context, vertices.data(),
+                                      static_cast<std::uint32_t>(vertices.size()));
+        const std::uint32_t quadCount = m_particleVertexBuffer.GetCount() / 4;
+        context->DrawIndexed(quadCount * 6, 0, 0);
+    }
+
+    context->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
+    context->OMSetDepthStencilState(nullptr, 0);
+    context->RSSetState(nullptr);
+    m_vertexShader.Bind(context);
+    m_pixelShader.Bind(context);
+    m_constantBuffer.BindVertexShader(context, 0);
+    m_constantBuffer.BindPixelShader(context, 0);
+}
+
 void SceneRenderer::Render(const Scene& scene, const Core::Mat4& view,
                            const Core::Mat4& projection, std::uint32_t selectedId,
-                           bool drawGrid, bool gridOnXY) {
+                           bool drawGrid, bool gridOnXY, const ParticleSystem* particles) {
     ID3D11DeviceContext* context = m_graphics->GetContext();
 
     const Core::Mat4 viewProjection = Core::Mat4Multiply(view, projection);
@@ -733,6 +898,9 @@ void SceneRenderer::Render(const Scene& scene, const Core::Mat4& view,
 
     // スプライトは半透明のため、不透明メッシュの後に描く。
     DrawSprites(scene, view, viewProjection);
+    if (particles) {
+        DrawParticles(scene, *particles, view, viewProjection);
+    }
 
     // 選択中エンティティの枠。
     if (selectedId != 0) {

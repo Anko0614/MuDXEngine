@@ -129,6 +129,7 @@
     <ClCompile Include="src\Engine\Font.cpp" />
     <ClCompile Include="src\Engine\AudioDecoder.cpp" />
     <ClCompile Include="src\Engine\AudioSystem.cpp" />
+    <ClCompile Include="src\Engine\ParticleSystem.cpp" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="src\Core\Log.h" />
@@ -151,6 +152,7 @@
     <ClInclude Include="src\Engine\Font.h" />
     <ClInclude Include="src\Engine\AudioDecoder.h" />
     <ClInclude Include="src\Engine\AudioSystem.h" />
+    <ClInclude Include="src\Engine\ParticleSystem.h" />
     <ClInclude Include="third_party\nlohmann\json.hpp" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
