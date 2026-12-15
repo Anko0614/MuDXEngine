@@ -46,7 +46,22 @@ private:
     void DrawViewportPanel();
     void DrawConsolePanel();
     void DrawResultPopup();
+    void DrawUnsavedChangesPopup();
+    void DrawProjectSettingsPopup();
     void DrawGizmo();
+
+    // 未保存変更がある場合に確認を挟むための保留アクション。
+    enum class PendingAction {
+        None,
+        NewScene,
+        NewProject,
+        OpenProject,
+        OpenSceneDialog,
+        OpenSceneFile,
+    };
+    bool IsSceneDirty() const;
+    void RequestAction(PendingAction action, const std::wstring& scenePath = L"");
+    void ExecutePendingAction();
 
     void UpdateEditorCamera(float deltaTime);
     void PickEntityAtMouse();
@@ -138,6 +153,16 @@ private:
     bool m_popupRequested = false;
     std::string m_popupTitle;
     std::string m_popupMessage;
+
+    PendingAction m_pendingAction = PendingAction::None;
+    std::wstring m_pendingScenePath;
+    bool m_unsavedPopupRequested = false;
+
+    bool m_projectSettingsRequested = false;
+    std::string m_settingsName;
+    int m_settingsWidth = 1280;
+    int m_settingsHeight = 720;
+    std::string m_settingsStartScene;
 };
 
 } // namespace MuDX::Editor
