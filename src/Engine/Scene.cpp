@@ -101,6 +101,47 @@ Entity& Scene::CreateEntity(const std::string& name, std::uint32_t parentId) {
     return m_entities.back();
 }
 
+std::uint32_t Scene::DuplicateEntity(std::uint32_t id) {
+    if (!FindEntity(id)) {
+        return 0;
+    }
+    // 対象と子孫を集める（親が先に来る順序で）。
+    std::vector<std::uint32_t> sources{id};
+    for (std::size_t i = 0; i < sources.size(); ++i) {
+        for (const Entity& entity : m_entities) {
+            if (entity.parentId == sources[i] &&
+                std::find(sources.begin(), sources.end(), entity.id) == sources.end()) {
+                sources.push_back(entity.id);
+            }
+        }
+    }
+    // 新しいIDを割り当て、親子関係を張り替える。ルートの親は元の親のまま。
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> idMap;
+    for (std::uint32_t sourceId : sources) {
+        idMap.emplace_back(sourceId, m_nextId++);
+    }
+    const auto mapId = [&idMap](std::uint32_t oldId) {
+        for (const auto& [oldId2, newId] : idMap) {
+            if (oldId2 == oldId) {
+                return newId;
+            }
+        }
+        return oldId;
+    };
+    std::vector<Entity> copies;
+    for (std::uint32_t sourceId : sources) {
+        Entity copy = *FindEntity(sourceId);
+        copy.id = mapId(sourceId);
+        copy.parentId = mapId(copy.parentId);
+        copies.push_back(std::move(copy));
+    }
+    const std::uint32_t newRootId = mapId(id);
+    for (Entity& copy : copies) {
+        m_entities.push_back(std::move(copy));
+    }
+    return newRootId;
+}
+
 void Scene::DestroyEntity(std::uint32_t id) {
     // 子孫を集めてから一括で消す。循環した親子関係でも無限に増えないよう重複を防ぐ。
     std::vector<std::uint32_t> toRemove{id};
