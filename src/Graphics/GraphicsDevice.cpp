@@ -1,0 +1,165 @@
+#include "GraphicsDevice.h"
+
+#include "../Core/Log.h"
+
+namespace MuDX::Graphics {
+
+GraphicsDevice::~GraphicsDevice() {
+    ReleaseRenderTargets();
+    if (m_context) {
+        m_context->ClearState();
+    }
+}
+
+bool GraphicsDevice::Initialize(HWND hwnd, std::uint32_t width, std::uint32_t height) {
+    m_width = width;
+    m_height = height;
+
+    DXGI_SWAP_CHAIN_DESC swapChainDesc{};
+    swapChainDesc.BufferCount = 1;
+    swapChainDesc.BufferDesc.Width = width;
+    swapChainDesc.BufferDesc.Height = height;
+    swapChainDesc.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    swapChainDesc.BufferDesc.RefreshRate.Numerator = 60;
+    swapChainDesc.BufferDesc.RefreshRate.Denominator = 1;
+    swapChainDesc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    swapChainDesc.OutputWindow = hwnd;
+    swapChainDesc.SampleDesc.Count = 1;
+    swapChainDesc.SampleDesc.Quality = 0;
+    swapChainDesc.Windowed = TRUE;
+    swapChainDesc.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
+
+    UINT deviceFlags = 0;
+#ifdef _DEBUG
+    deviceFlags |= D3D11_CREATE_DEVICE_DEBUG;
+#endif
+
+    const D3D_FEATURE_LEVEL featureLevels[] = {
+        D3D_FEATURE_LEVEL_11_1,
+        D3D_FEATURE_LEVEL_11_0,
+        D3D_FEATURE_LEVEL_10_1,
+        D3D_FEATURE_LEVEL_10_0,
+    };
+
+    D3D_FEATURE_LEVEL featureLevel{};
+    HRESULT hr = D3D11CreateDeviceAndSwapChain(
+        nullptr,
+        D3D_DRIVER_TYPE_HARDWARE,
+        nullptr,
+        deviceFlags,
+        featureLevels,
+        static_cast<UINT>(std::size(featureLevels)),
+        D3D11_SDK_VERSION,
+        &swapChainDesc,
+        &m_swapChain,
+        &m_device,
+        &featureLevel,
+        &m_context);
+
+    if (FAILED(hr)) {
+        Core::LogError("D3D11CreateDeviceAndSwapChain failed");
+        return false;
+    }
+
+    // Disable Alt+Enter fullscreen toggling for now; the engine owns sizing.
+    Microsoft::WRL::ComPtr<IDXGIFactory> factory;
+    if (SUCCEEDED(m_swapChain->GetParent(IID_PPV_ARGS(&factory)))) {
+        factory->MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
+    }
+
+    return CreateRenderTargets();
+}
+
+bool GraphicsDevice::CreateRenderTargets() {
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> backBuffer;
+    HRESULT hr = m_swapChain->GetBuffer(0, IID_PPV_ARGS(&backBuffer));
+    if (FAILED(hr)) {
+        Core::LogError("SwapChain GetBuffer failed");
+        return false;
+    }
+
+    hr = m_device->CreateRenderTargetView(backBuffer.Get(), nullptr, &m_renderTargetView);
+    if (FAILED(hr)) {
+        Core::LogError("CreateRenderTargetView failed");
+        return false;
+    }
+
+    // Depth buffer for 3D rendering (used from M1 onward).
+    D3D11_TEXTURE2D_DESC depthDesc{};
+    depthDesc.Width = m_width;
+    depthDesc.Height = m_height;
+    depthDesc.MipLevels = 1;
+    depthDesc.ArraySize = 1;
+    depthDesc.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
+    depthDesc.SampleDesc.Count = 1;
+    depthDesc.SampleDesc.Quality = 0;
+    depthDesc.Usage = D3D11_USAGE_DEFAULT;
+    depthDesc.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> depthBuffer;
+    hr = m_device->CreateTexture2D(&depthDesc, nullptr, &depthBuffer);
+    if (FAILED(hr)) {
+        Core::LogError("CreateTexture2D (depth) failed");
+        return false;
+    }
+
+    hr = m_device->CreateDepthStencilView(depthBuffer.Get(), nullptr, &m_depthStencilView);
+    if (FAILED(hr)) {
+        Core::LogError("CreateDepthStencilView failed");
+        return false;
+    }
+
+    m_context->OMSetRenderTargets(1, m_renderTargetView.GetAddressOf(), m_depthStencilView.Get());
+
+    D3D11_VIEWPORT viewport{};
+    viewport.TopLeftX = 0.0f;
+    viewport.TopLeftY = 0.0f;
+    viewport.Width = static_cast<float>(m_width);
+    viewport.Height = static_cast<float>(m_height);
+    viewport.MinDepth = 0.0f;
+    viewport.MaxDepth = 1.0f;
+    m_context->RSSetViewports(1, &viewport);
+
+    return true;
+}
+
+void GraphicsDevice::ReleaseRenderTargets() {
+    if (m_context) {
+        m_context->OMSetRenderTargets(0, nullptr, nullptr);
+    }
+    m_renderTargetView.Reset();
+    m_depthStencilView.Reset();
+}
+
+void GraphicsDevice::Resize(std::uint32_t width, std::uint32_t height) {
+    if (!m_swapChain || width == 0 || height == 0) {
+        return;
+    }
+    if (width == m_width && height == m_height) {
+        return;
+    }
+
+    m_width = width;
+    m_height = height;
+
+    ReleaseRenderTargets();
+    HRESULT hr = m_swapChain->ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, 0);
+    if (FAILED(hr)) {
+        Core::LogError("SwapChain ResizeBuffers failed");
+        return;
+    }
+    CreateRenderTargets();
+}
+
+void GraphicsDevice::BeginFrame(const Core::Color& clearColor) {
+    const float color[4] = {clearColor.r, clearColor.g, clearColor.b, clearColor.a};
+    m_context->ClearRenderTargetView(m_renderTargetView.Get(), color);
+    m_context->ClearDepthStencilView(
+        m_depthStencilView.Get(), D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1.0f, 0);
+}
+
+void GraphicsDevice::EndFrame(bool vsync) {
+    m_swapChain->Present(vsync ? 1 : 0, 0);
+}
+
+} // namespace MuDX::Graphics
