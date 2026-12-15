@@ -4,6 +4,7 @@
 #include <fstream>
 #include <map>
 #include <sstream>
+#include <string>
 #include <tuple>
 
 #include "../Core/Log.h"
@@ -32,10 +33,13 @@ int ResolveIndex(int index, std::size_t count) {
 FaceVertex ParseFaceVertex(const std::string& token, std::size_t positionCount,
                            std::size_t uvCount, std::size_t normalCount) {
     FaceVertex result;
-    std::stringstream stream(token);
-    std::string part;
+    // "v/vt/vn" 形式を '/' で分割する（空欄は未指定）。
+    std::size_t start = 0;
     int field = 0;
-    while (std::getline(stream, part, '/')) {
+    while (start <= token.size()) {
+        const std::size_t slash = token.find('/', start);
+        const std::string part = token.substr(
+            start, slash == std::string::npos ? std::string::npos : slash - start);
         if (!part.empty()) {
             int value = 0;
             try {
@@ -51,6 +55,10 @@ FaceVertex ParseFaceVertex(const std::string& token, std::size_t positionCount,
                 result.normal = ResolveIndex(value, normalCount);
             }
         }
+        if (slash == std::string::npos) {
+            break;
+        }
+        start = slash + 1;
         ++field;
     }
     return result;
@@ -60,7 +68,8 @@ FaceVertex ParseFaceVertex(const std::string& token, std::size_t positionCount,
 
 bool LoadObjModel(const std::wstring& path, std::vector<ModelVertex>& outVertices,
                   std::vector<std::uint32_t>& outIndices) {
-    std::ifstream stream(std::filesystem::path(path));
+    // 括弧初期化だと関数宣言と解釈されるため、波括弧で初期化する。
+    std::ifstream stream{std::filesystem::path(path)};
     if (!stream) {
         Core::LogError("LoadObjModel: file not found");
         return false;
@@ -71,8 +80,11 @@ bool LoadObjModel(const std::wstring& path, std::vector<ModelVertex>& outVertice
     std::vector<Core::Vec3> normals;
     std::vector<std::vector<FaceVertex>> faces;
 
+    const std::string content((std::istreambuf_iterator<char>(stream)),
+                              std::istreambuf_iterator<char>());
+    std::stringstream contentStream(content);
     std::string line;
-    while (std::getline(stream, line)) {
+    while (std::getline(contentStream, line)) {
         std::stringstream lineStream(line);
         std::string keyword;
         lineStream >> keyword;
