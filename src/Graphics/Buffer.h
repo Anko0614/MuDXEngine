@@ -38,6 +38,9 @@ public:
     bool Create(ID3D11Device* device, std::uint32_t size);
     void Update(ID3D11DeviceContext* context, const void* data, std::uint32_t size);
     void BindVertexShader(ID3D11DeviceContext* context, std::uint32_t slot) const;
+    // ピクセルシェーダ側の cbuffer へバインドする。シェーダが使うステージごとに
+    // バインドが必要で、未バインドの cbuffer はゼロとして読まれる。
+    void BindPixelShader(ID3D11DeviceContext* context, std::uint32_t slot) const;
 
 private:
     Microsoft::WRL::ComPtr<ID3D11Buffer> m_buffer;
