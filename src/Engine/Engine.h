@@ -5,6 +5,7 @@
 
 #include "../Core/Math.h"
 #include "../Graphics/GraphicsDevice.h"
+#include "../Platform/Input.h"
 #include "../Platform/Window.h"
 
 namespace MuDX::Engine {
@@ -30,10 +31,12 @@ public:
 
     Graphics::GraphicsDevice& GetGraphics() { return m_graphics; }
     Platform::Window& GetWindow() { return m_window; }
+    Platform::Input& GetInput() { return m_input; }
 
 private:
     EngineConfig m_config;
     Platform::Window m_window;
+    Platform::Input m_input;
     Graphics::GraphicsDevice m_graphics;
 };
 
