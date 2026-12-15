@@ -14,9 +14,9 @@
 
 namespace MuDX::Graphics {
 
-// DirectX 11 device, swap chain and frame targets.
-// DirectX types stay inside the Graphics layer; the rest of the engine
-// only sees this class and Core types.
+// DirectX 11 のデバイス、スワップチェーン、描画ターゲットを管理する。
+// DirectX固有の型は Graphics 層の中に閉じ込め、エンジンの他層には
+// このクラスと Core の型だけを見せる（将来の DirectX 12 移行に備える）。
 class GraphicsDevice {
 public:
     GraphicsDevice() = default;
@@ -28,7 +28,9 @@ public:
     bool Initialize(HWND hwnd, std::uint32_t width, std::uint32_t height);
     void Resize(std::uint32_t width, std::uint32_t height);
 
+    // フレーム開始: 画面と深度バッファをクリアする。
     void BeginFrame(const Core::Color& clearColor);
+    // フレーム終了: バックバッファを画面に表示する。
     void EndFrame(bool vsync = true);
 
     ID3D11Device* GetDevice() const { return m_device.Get(); }
