@@ -27,6 +27,9 @@ enum class Key {
     E,
     Space,
     Escape,
+    Enter,
+    Num1,
+    Num2,
 };
 
 // キーボードとマウスの入力状態を毎フレーム取り込む。
@@ -43,6 +46,7 @@ public:
     Core::Vec2 GetMousePosition() const;
     // button: 0=左、1=右、2=中。
     bool IsMouseButtonDown(int button) const;
+    bool IsMouseButtonPressed(int button) const;
 
 private:
     static int KeyToVirtualKey(Key key);

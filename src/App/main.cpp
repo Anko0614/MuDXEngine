@@ -1,15 +1,15 @@
 #include "../Core/Log.h"
 #include "../Engine/Engine.h"
-#include "BreakoutScene.h"
+#include "Game.h"
 
-// M4a: ブロック崩し。
-// マウス / 左右キーでパドル操作、スペースキーで発射、Esc で終了。
+// M4: メニューから2つのゲーム（ブロック崩し / コイン集め）を選べる。
 int main() {
     MuDX::Engine::EngineConfig config;
-    config.title = L"MuDXEngine - Breakout";
+    config.title = L"MuDXEngine";
     config.width = 1280;
     config.height = 720;
     config.clearColor = {0.05f, 0.06f, 0.10f, 1.0f};
+    config.exitOnEscape = false; // Escはメニュー遷移に使う
 
     MuDX::Engine::Engine engine;
     if (!engine.Initialize(config)) {
@@ -17,13 +17,13 @@ int main() {
         return 1;
     }
 
-    MuDX::App::BreakoutScene scene;
-    if (!scene.Initialize(engine.GetGraphics(), engine.GetInput())) {
-        MuDX::Core::LogError("Scene initialization failed");
+    MuDX::App::Game game;
+    if (!game.Initialize(engine)) {
+        MuDX::Core::LogError("Game initialization failed");
         return 1;
     }
 
     return engine.Run(
-        [&scene](float deltaTime) { scene.Update(deltaTime); },
-        [&scene]() { scene.Render(); });
+        [&game](float deltaTime) { game.Update(deltaTime); },
+        [&game]() { game.Render(); });
 }
