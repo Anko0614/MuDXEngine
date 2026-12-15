@@ -72,6 +72,7 @@ private:
     Mesh m_cylinderMesh;
     Mesh m_sphereMesh;
     Mesh m_wireCubeMesh;
+    Mesh m_wireSphereMesh;
     Mesh m_gridMesh;
     Mesh m_gridXYMesh;
     Mesh m_spriteQuadMesh;

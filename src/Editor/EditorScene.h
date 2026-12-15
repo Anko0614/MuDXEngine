@@ -7,6 +7,7 @@
 #include "../Engine/Engine.h"
 #include "../Engine/Scene.h"
 #include "../Engine/SceneRenderer.h"
+#include "../Engine/ScriptSystem.h"
 
 namespace MuDX::Editor {
 
@@ -64,6 +65,10 @@ private:
     std::string ImportAssetFile(const std::wstring& sourcePath);
     void ApplyAssetDrop(const std::string& relativePath, bool createEntity);
     void CreateEntityFromAsset(const std::string& relativePath);
+    // エンティティ用のLuaスクリプト雛形を assets/ に作って割り当てる。
+    void CreateScriptForEntity(Engine::Entity& entity);
+    // スクリプトファイルを既定のテキストエディタで開く。
+    void OpenScriptFile(const std::string& relativePath);
 
     void NewScene();
     void OpenScene();
@@ -76,6 +81,7 @@ private:
     Engine::Engine* m_engine = nullptr;
     Engine::Scene m_scene;
     Engine::SceneRenderer m_sceneRenderer;
+    Engine::ScriptSystem m_scriptSystem;
     Engine::Camera m_editorCamera;
 
     bool m_initialized = false;

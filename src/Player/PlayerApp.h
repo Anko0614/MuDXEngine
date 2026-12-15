@@ -5,6 +5,7 @@
 #include "../Engine/Engine.h"
 #include "../Engine/Scene.h"
 #include "../Engine/SceneRenderer.h"
+#include "../Engine/ScriptSystem.h"
 
 namespace MuDX::Player {
 
@@ -21,6 +22,7 @@ private:
     Engine::Engine* m_engine = nullptr;
     Engine::Scene m_scene;
     Engine::SceneRenderer m_sceneRenderer;
+    Engine::ScriptSystem m_scriptSystem;
 };
 
 } // namespace MuDX::Player

@@ -33,6 +33,9 @@
     <ClCompile Include="src\Engine\SceneRenderer.cpp">
       <Filter>src\Engine</Filter>
     </ClCompile>
+    <ClCompile Include="src\Engine\ScriptSystem.cpp">
+      <Filter>src\Engine</Filter>
+    </ClCompile>
     <ClCompile Include="src\Graphics\Buffer.cpp">
       <Filter>src\Graphics</Filter>
     </ClCompile>
@@ -57,6 +60,102 @@
     <ClCompile Include="src\Platform\Window.cpp">
       <Filter>src\Platform</Filter>
     </ClCompile>
+    <ClCompile Include="third_party\lua\lapi.c">
+      <Filter>third_party\lua</Filter>
+    </ClCompile>
+    <ClCompile Include="third_party\lua\lauxlib.c">
+      <Filter>third_party\lua</Filter>
+    </ClCompile>
+    <ClCompile Include="third_party\lua\lbaselib.c">
+      <Filter>third_party\lua</Filter>
+    </ClCompile>
+    <ClCompile Include="third_party\lua\lcode.c">
+      <Filter>third_party\lua</Filter>
+    </ClCompile>
+    <ClCompile Include="third_party\lua\lcorolib.c">
+      <Filter>third_party\lua</Filter>
+    </ClCompile>
+    <ClCompile Include="third_party\lua\lctype.c">
+      <Filter>third_party\lua</Filter>
+    </ClCompile>
+    <ClCompile Include="third_party\lua\ldblib.c">
+      <Filter>third_party\lua</Filter>
+    </ClCompile>
+    <ClCompile Include="third_party\lua\ldebug.c">
+      <Filter>third_party\lua</Filter>
+    </ClCompile>
+    <ClCompile Include="third_party\lua\ldo.c">
+      <Filter>third_party\lua</Filter>
+    </ClCompile>
+    <ClCompile Include="third_party\lua\ldump.c">
+      <Filter>third_party\lua</Filter>
+    </ClCompile>
+    <ClCompile Include="third_party\lua\lfunc.c">
+      <Filter>third_party\lua</Filter>
+    </ClCompile>
+    <ClCompile Include="third_party\lua\lgc.c">
+      <Filter>third_party\lua</Filter>
+    </ClCompile>
+    <ClCompile Include="third_party\lua\linit.c">
+      <Filter>third_party\lua</Filter>
+    </ClCompile>
+    <ClCompile Include="third_party\lua\liolib.c">
+      <Filter>third_party\lua</Filter>
+    </ClCompile>
+    <ClCompile Include="third_party\lua\llex.c">
+      <Filter>third_party\lua</Filter>
+    </ClCompile>
+    <ClCompile Include="third_party\lua\lmathlib.c">
+      <Filter>third_party\lua</Filter>
+    </ClCompile>
+    <ClCompile Include="third_party\lua\lmem.c">
+      <Filter>third_party\lua</Filter>
+    </ClCompile>
+    <ClCompile Include="third_party\lua\loadlib.c">
+      <Filter>third_party\lua</Filter>
+    </ClCompile>
+    <ClCompile Include="third_party\lua\lobject.c">
+      <Filter>third_party\lua</Filter>
+    </ClCompile>
+    <ClCompile Include="third_party\lua\lopcodes.c">
+      <Filter>third_party\lua</Filter>
+    </ClCompile>
+    <ClCompile Include="third_party\lua\loslib.c">
+      <Filter>third_party\lua</Filter>
+    </ClCompile>
+    <ClCompile Include="third_party\lua\lparser.c">
+      <Filter>third_party\lua</Filter>
+    </ClCompile>
+    <ClCompile Include="third_party\lua\lstate.c">
+      <Filter>third_party\lua</Filter>
+    </ClCompile>
+    <ClCompile Include="third_party\lua\lstring.c">
+      <Filter>third_party\lua</Filter>
+    </ClCompile>
+    <ClCompile Include="third_party\lua\lstrlib.c">
+      <Filter>third_party\lua</Filter>
+    </ClCompile>
+    <ClCompile Include="third_party\lua\ltable.c">
+      <Filter>third_party\lua</Filter>
+    </ClCompile>
+    <ClCompile Include="third_party\lua\ltablib.c">
+      <Filter>third_party\lua</Filter>
+    </ClCompile>
+    <ClCompile Include="third_party\lua\ltm.c">
+      <Filter>third_party\lua</Filter>
+    </ClCompile>
+    <ClCompile Include="third_party\lua\lundump.c">
+      <Filter>third_party\lua</Filter>
+    </ClCompile>
+    <ClCompile Include="third_party\lua\lutf8lib.c">
+      <Filter>third_party\lua</Filter>
+    </ClCompile>
+    <ClCompile Include="third_party\lua\lvm.c">
+      <Filter>third_party\lua</Filter>
+    </ClCompile>
+    <ClCompile Include="third_party\lua\lzio.c">
+      <Filter>third_party\lua</Filter>
+    </ClCompile>
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="src\Core\Log.h">
@@ -78,6 +177,9 @@
       <Filter>src\Engine</Filter>
     </ClInclude>
     <ClInclude Include="src\Engine\SceneRenderer.h">
+      <Filter>src\Engine</Filter>
+    </ClInclude>
+    <ClInclude Include="src\Engine\ScriptSystem.h">
       <Filter>src\Engine</Filter>
     </ClInclude>
     <ClInclude Include="src\Graphics\Buffer.h">
