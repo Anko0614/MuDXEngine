@@ -106,6 +106,15 @@ struct RigidbodyComponent {
     float bounciness = 0.0f; // 反発係数（0:跳ねない、1:完全反発）
 };
 
+// 音声再生。playOnStart が true ならシーン開始時に自動再生する。
+struct AudioSourceComponent {
+    std::string clipPath; // 音声ファイルの相対パス（WAV/MP3/OGG）
+    float volume = 1.0f;
+    float pitch = 1.0f; // 再生速度（音程も変わる）
+    bool loop = false;
+    bool playOnStart = true;
+};
+
 // C#スクリプト（Play時にコンパイルされ、Playerではコンパイル済みDLLが読み込まれる）。
 struct ScriptComponent {
     std::string scriptPath; // .csファイルの相対パス（クラス名はファイル名と一致させる）
@@ -132,6 +141,7 @@ struct Entity {
     std::optional<ColliderComponent> collider;
     std::optional<RigidbodyComponent> rigidbody;
     std::optional<ScriptComponent> script;
+    std::optional<AudioSourceComponent> audioSource;
 };
 
 class Scene {

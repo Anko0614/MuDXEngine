@@ -27,6 +27,13 @@
       ]
     },
     {
+      "audio": {
+        "clip": "assets/bgm.wav",
+        "loop": true,
+        "pitch": 1.0,
+        "playOnStart": true,
+        "volume": 0.6000000238418579
+      },
       "id": 2,
       "name": "Title Panel",
       "parent": 0,
@@ -133,5 +140,5 @@
     }
   ],
   "name": "Title",
-  "version": 5
+  "version": 6
 }

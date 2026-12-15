@@ -22,6 +22,7 @@ bool Engine::Initialize(const EngineConfig& config) {
         return false;
     }
 
+    m_audio.Initialize(); // 失敗しても無音で続行する
     m_input.Initialize(m_window.GetHandle());
     // ウィンドウメッセージを入力状態へ反映させる。
     m_window.SetInput(&m_input);
@@ -78,6 +79,7 @@ int Engine::Run(const UpdateCallback& update, const RenderCallback& render,
 
         // 蓄積した入力イベントを今フレーム分として確定する。
         // 以降の処理はすべて同じ入力スナップショットを見る。
+        m_audio.Update();
         m_input.BeginFrame();
 
         if (m_config.exitOnEscape && m_input.IsKeyDown(Platform::Key::Escape)) {

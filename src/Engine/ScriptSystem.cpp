@@ -12,6 +12,7 @@
 
 #include "../Core/Log.h"
 #include "../Core/Math.h"
+#include "AudioSystem.h"
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -66,11 +67,15 @@ struct NativeApiTable {
     void (MUDX_CDECL* LoadScene)(const char*);
     void (MUDX_CDECL* SetText)(std::uint32_t, const char*);
     const char* (MUDX_CDECL* GetText)(std::uint32_t);
+    void (MUDX_CDECL* PlaySound)(const char*, float, int, float);
+    void (MUDX_CDECL* StopAllSounds)();
+    void (MUDX_CDECL* SetMasterVolume)(float);
 };
 
 // ネイティブAPIが参照する実行中コンテキスト（単一スレッドのゲームループ前提）。
 struct ScriptContext {
     Scene* scene = nullptr;
+    AudioSystem* audio = nullptr;
     const Platform::Input* input = nullptr;
     std::vector<std::uint32_t>* pendingDestroy = nullptr;
     std::string* pendingSceneLoad = nullptr;
@@ -267,6 +272,24 @@ const char* MUDX_CDECL NativeGetText(std::uint32_t id) {
     return buffer.c_str();
 }
 
+void MUDX_CDECL NativePlaySound(const char* path, float volume, int loop, float pitch) {
+    if (g_context.audio && path) {
+        g_context.audio->Play(path, volume, loop != 0, pitch);
+    }
+}
+
+void MUDX_CDECL NativeStopAllSounds() {
+    if (g_context.audio) {
+        g_context.audio->StopAll();
+    }
+}
+
+void MUDX_CDECL NativeSetMasterVolume(float volume) {
+    if (g_context.audio) {
+        g_context.audio->SetMasterVolume(volume);
+    }
+}
+
 void MUDX_CDECL NativeLoadScene(const char* path) {
     if (g_context.pendingSceneLoad && g_context.hasPendingSceneLoad) {
         *g_context.pendingSceneLoad = path ? path : "";
@@ -309,6 +332,9 @@ NativeApiTable MakeNativeApiTable() {
     table.LoadScene = &NativeLoadScene;
     table.SetText = &NativeSetText;
     table.GetText = &NativeGetText;
+    table.PlaySound = &NativePlaySound;
+    table.StopAllSounds = &NativeStopAllSounds;
+    table.SetMasterVolume = &NativeSetMasterVolume;
     return table;
 }
 
@@ -685,6 +711,7 @@ struct ScriptSystem::Impl {
     Mode mode = Mode::CompileSources;
     std::wstring assetBaseDirectory;
     Scene* scene = nullptr;
+    AudioSystem* audio = nullptr;
     std::vector<Instance> instances;
     std::vector<std::uint32_t> pendingDestroy;
     std::string pendingSceneLoad;
@@ -843,6 +870,7 @@ struct ScriptSystem::Impl {
 
     void SetContext(const Platform::Input* input) {
         g_context.scene = scene;
+        g_context.audio = audio;
         g_context.input = input;
         g_context.pendingDestroy = &pendingDestroy;
         g_context.pendingSceneLoad = &pendingSceneLoad;
@@ -856,6 +884,10 @@ ScriptSystem::~ScriptSystem() = default;
 
 void ScriptSystem::SetMode(Mode mode) {
     m_impl->mode = mode;
+}
+
+void ScriptSystem::SetAudioSystem(AudioSystem* audio) {
+    m_impl->audio = audio;
 }
 
 void ScriptSystem::SetAssetBaseDirectory(const std::wstring& directory) {

@@ -117,6 +117,7 @@ enum class DialogKind {
     Folder,
     Project,
     Font,
+    Audio,
 };
 
 std::wstring ShowFileDialog(HWND owner, bool saveDialog, DialogKind kind,
@@ -165,6 +166,12 @@ std::wstring ShowFileDialog(HWND owner, bool saveDialog, DialogKind kind,
     } else if (kind == DialogKind::Project) {
         const COMDLG_FILTERSPEC filters[] = {
             {L"MuDX Project (project.json)", L"project.json"},
+            {L"All Files (*.*)", L"*.*"},
+        };
+        dialog->SetFileTypes(static_cast<UINT>(std::size(filters)), filters);
+    } else if (kind == DialogKind::Audio) {
+        const COMDLG_FILTERSPEC filters[] = {
+            {L"Audio (*.wav;*.mp3;*.ogg)", L"*.wav;*.mp3;*.ogg"},
             {L"All Files (*.*)", L"*.*"},
         };
         dialog->SetFileTypes(static_cast<UINT>(std::size(filters)), filters);
@@ -258,6 +265,11 @@ bool IsModelPath(const std::string& path) {
 
 bool IsScriptPath(const std::string& path) {
     return HasExtension(path, ".cs");
+}
+
+bool IsAudioPath(const std::string& path) {
+    return HasExtension(path, ".wav") || HasExtension(path, ".mp3") ||
+           HasExtension(path, ".ogg");
 }
 
 bool IsFontPath(const std::string& path) {
@@ -710,15 +722,18 @@ void EditorScene::LoadSceneForPlay(const std::string& relativePath) {
         return;
     }
     m_scriptSystem.Stop();
+    m_engine->GetAudio().StopAll();
     if (!m_scene.Deserialize(text)) {
         // Deserialize は失敗時に元のシーンを保つため、スクリプトだけ再開する。
         Core::LogError("Scene load failed: invalid scene file: " + target);
         m_scriptSystem.Start(m_scene, &m_engine->GetInput());
+    m_engine->GetAudio().PlaySceneSources(m_scene);
         return;
     }
     m_playScenePath = target;
     m_selectedId = 0;
     m_scriptSystem.Start(m_scene, &m_engine->GetInput());
+    m_engine->GetAudio().PlaySceneSources(m_scene);
     Core::LogInfo("Editor: scene loaded for play: " + target);
 }
 
@@ -899,6 +914,9 @@ void EditorScene::BuildGame() {
             if (entity.textRenderer && !entity.textRenderer->fontPath.empty()) {
                 assetPaths.insert(entity.textRenderer->fontPath);
             }
+            if (entity.audioSource && !entity.audioSource->clipPath.empty()) {
+                assetPaths.insert(entity.audioSource->clipPath);
+            }
             if (entity.script && !entity.script->scriptPath.empty()) {
                 scriptPaths.push_back(entity.script->scriptPath);
             }
@@ -1054,11 +1072,13 @@ void EditorScene::StartPlay() {
         }
     }
     m_scriptSystem.Start(m_scene, &m_engine->GetInput());
+    m_engine->GetAudio().PlaySceneSources(m_scene);
     Core::LogInfo("Editor: play started");
 }
 
 void EditorScene::StopPlay() {
     m_scriptSystem.Stop();
+    m_engine->GetAudio().StopAll();
     m_scene.Deserialize(m_playSnapshot);
     m_lastEditJson = m_playSnapshot;
     m_playing = false;
@@ -1091,6 +1111,8 @@ std::wstring EditorScene::GetProjectDirectory() const {
 void EditorScene::RefreshAssetBaseDirectory() {
     m_sceneRenderer.SetAssetBaseDirectory(GetProjectDirectory());
     m_scriptSystem.SetAssetBaseDirectory(GetProjectDirectory());
+    m_engine->GetAudio().SetAssetBaseDirectory(GetProjectDirectory());
+    m_scriptSystem.SetAudioSystem(&m_engine->GetAudio());
 }
 
 std::string EditorScene::ImportAssetFile(const std::wstring& sourcePath) {
@@ -1170,6 +1192,17 @@ void EditorScene::ApplyAssetDrop(const std::string& relativePath, bool createEnt
         return;
     }
     Engine::Entity* entity = m_scene.FindEntity(m_selectedId);
+    if (IsAudioPath(relativePath)) {
+        if (entity && entity->audioSource) {
+            entity->audioSource->clipPath = relativePath;
+            return;
+        }
+        Engine::Entity& created = m_scene.CreateEntity("Audio Source");
+        created.audioSource = Engine::AudioSourceComponent{};
+        created.audioSource->clipPath = relativePath;
+        m_selectedId = created.id;
+        return;
+    }
     if (IsFontPath(relativePath)) {
         if (entity && entity->textRenderer) {
             entity->textRenderer->fontPath = relativePath;
@@ -1475,6 +1508,11 @@ void EditorScene::DrawMenuBar() {
                 entity.spriteRenderer = Engine::SpriteRendererComponent{};
                 m_selectedId = entity.id;
             }
+            if (ImGui::MenuItem("Create Audio Source")) {
+                Engine::Entity& entity = m_scene.CreateEntity("Audio Source");
+                entity.audioSource = Engine::AudioSourceComponent{};
+                m_selectedId = entity.id;
+            }
             if (ImGui::MenuItem("Create Text")) {
                 Engine::Entity& entity = m_scene.CreateEntity("Text");
                 entity.transform.position = {0.0f, 0.5f, 0.0f};
@@ -1660,7 +1698,7 @@ void EditorScene::DrawProjectPanel() {
         const std::string relative =
             WideToUtf8(fs::relative(entry.path(), sceneDir).generic_wstring());
         if (!IsTexturePath(relative) && !IsModelPath(relative) && !IsScriptPath(relative) &&
-            !IsFontPath(relative)) {
+            !IsFontPath(relative) && !IsAudioPath(relative)) {
             continue;
         }
         ImGui::PushID(relative.c_str());
@@ -1921,6 +1959,58 @@ void EditorScene::DrawInspectorPanel() {
         }
     } else if (ImGui::Button("Add Text Renderer")) {
         entity->textRenderer = Engine::TextRendererComponent{};
+    }
+    ImGui::PopID();
+
+    // AudioSource。
+    ImGui::PushID("AudioSource");
+    if (entity->audioSource) {
+        if (ImGui::CollapsingHeader("Audio Source", ImGuiTreeNodeFlags_DefaultOpen)) {
+            const std::string clipLabel = entity->audioSource->clipPath.empty()
+                                              ? "(Drop audio / Click to select)"
+                                              : entity->audioSource->clipPath;
+            if (ImGui::Button(clipLabel.c_str())) {
+                const std::wstring path = ShowFileDialog(
+                    m_engine->GetWindow().GetHandle(), false, DialogKind::Audio, L"");
+                if (!path.empty()) {
+                    const std::string relative = ImportAssetFile(path);
+                    if (!relative.empty()) {
+                        entity->audioSource->clipPath = relative;
+                    }
+                }
+            }
+            if (ImGui::BeginDragDropTarget()) {
+                if (const ImGuiPayload* payload = ImGui::AcceptDragDropPayload("MUDX_ASSET")) {
+                    const std::string dropped(static_cast<const char*>(payload->Data),
+                                              static_cast<std::size_t>(payload->DataSize - 1));
+                    if (IsAudioPath(dropped)) {
+                        entity->audioSource->clipPath = dropped;
+                    }
+                }
+                ImGui::EndDragDropTarget();
+            }
+            ImGui::SameLine();
+            ImGui::TextUnformatted("Clip");
+            ImGui::DragFloat("Volume", &entity->audioSource->volume, 0.01f, 0.0f, 4.0f);
+            ImGui::DragFloat("Pitch", &entity->audioSource->pitch, 0.01f, 0.25f, 4.0f);
+            ImGui::Checkbox("Loop", &entity->audioSource->loop);
+            ImGui::SameLine();
+            ImGui::Checkbox("Play On Start", &entity->audioSource->playOnStart);
+            if (ImGui::Button("Preview Play")) {
+                m_engine->GetAudio().Play(entity->audioSource->clipPath,
+                                          entity->audioSource->volume, entity->audioSource->loop,
+                                          entity->audioSource->pitch);
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Stop All")) {
+                m_engine->GetAudio().StopAll();
+            }
+            if (ImGui::Button("Remove Audio Source")) {
+                entity->audioSource.reset();
+            }
+        }
+    } else if (ImGui::Button("Add Audio Source")) {
+        entity->audioSource = Engine::AudioSourceComponent{};
     }
     ImGui::PopID();
 

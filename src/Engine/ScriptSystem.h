@@ -10,6 +10,8 @@
 
 namespace MuDX::Engine {
 
+class AudioSystem;
+
 // C#スクリプトの実行管理（Play / Player中のみ動く）。
 //
 // スクリプトは MuDX.Scripting の ScriptBehaviour を継承したクラスで書く。
@@ -37,6 +39,8 @@ public:
     void SetMode(Mode mode);
     // スクリプト相対パスの解決基準フォルダ（エディタ: シーンのフォルダ、Player: exeのフォルダ）。
     void SetAssetBaseDirectory(const std::wstring& directory);
+    // スクリプトからの音声再生に使う（Audio.Play など）。
+    void SetAudioSystem(AudioSystem* audio);
     // コンパイル済みスクリプトDLLのパス（Build Game のコピー元）。
     std::wstring GetCompiledAssemblyPath() const;
 
