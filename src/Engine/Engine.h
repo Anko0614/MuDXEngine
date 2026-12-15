@@ -29,12 +29,16 @@ public:
     bool Initialize(const EngineConfig& config);
     int Run(const UpdateCallback& update, const RenderCallback& render);
 
+    // 次のフレームでゲームループを終了するよう要求する。
+    void RequestExit() { m_exitRequested = true; }
+
     Graphics::GraphicsDevice& GetGraphics() { return m_graphics; }
     Platform::Window& GetWindow() { return m_window; }
     Platform::Input& GetInput() { return m_input; }
 
 private:
     EngineConfig m_config;
+    bool m_exitRequested = false;
     Platform::Window m_window;
     Platform::Input m_input;
     Graphics::GraphicsDevice m_graphics;
