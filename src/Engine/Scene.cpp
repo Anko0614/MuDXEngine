@@ -24,6 +24,17 @@ Core::Vec3 Vec3FromJson(const Json& json, Core::Vec3 fallback) {
     return {json[0].get<float>(), json[1].get<float>(), json[2].get<float>()};
 }
 
+Json Vec2ToJson(Core::Vec2 v) {
+    return Json::array({v.x, v.y});
+}
+
+Core::Vec2 Vec2FromJson(const Json& json, Core::Vec2 fallback) {
+    if (!json.is_array() || json.size() < 2 || !json[0].is_number() || !json[1].is_number()) {
+        return fallback;
+    }
+    return {json[0].get<float>(), json[1].get<float>()};
+}
+
 Json ColorToJson(Core::Color c) {
     return Json::array({c.r, c.g, c.b, c.a});
 }
@@ -165,7 +176,8 @@ const Entity* Scene::FindLight() const {
     return nullptr;
 }
 
-bool Scene::GetMainCameraView(Core::Mat4& outView, float& outFovY) const {
+bool Scene::GetMainCameraProjection(float aspect, Core::Mat4& outView,
+                                    Core::Mat4& outProjection) const {
     const Entity* mainCamera = FindMainCamera();
     if (!mainCamera) {
         return false;
@@ -177,7 +189,13 @@ bool Scene::GetMainCameraView(Core::Mat4& outView, float& outFovY) const {
     const Core::Vec3 up =
         Core::Mat4TransformDirection(world, {0.0f, 1.0f, 0.0f}).Normalized();
     outView = Core::Mat4LookAtLH(position, position + forward, up);
-    outFovY = mainCamera->camera->fovY;
+    if (mainCamera->camera->orthographic) {
+        const float halfHeight = std::max(mainCamera->camera->orthoHalfHeight, 0.01f);
+        outProjection = Core::Mat4OrthographicLH(halfHeight * 2.0f * aspect, halfHeight * 2.0f,
+                                                 0.1f, 200.0f);
+    } else {
+        outProjection = Core::Mat4PerspectiveFovLH(mainCamera->camera->fovY, aspect, 0.1f, 200.0f);
+    }
     return true;
 }
 
@@ -194,7 +212,7 @@ void Scene::Update(float deltaTime) {
 
 std::string Scene::Serialize() const {
     Json root;
-    root["version"] = 2;
+    root["version"] = 3;
     root["name"] = name;
     root["entities"] = Json::array();
 
@@ -216,6 +234,16 @@ std::string Scene::Serialize() const {
                 {"model", entity.meshRenderer->modelPath},
             };
         }
+        if (entity.spriteRenderer) {
+            item["sprite"] = {
+                {"texture", entity.spriteRenderer->texturePath},
+                {"color", ColorToJson(entity.spriteRenderer->color)},
+                {"size", Vec2ToJson(entity.spriteRenderer->size)},
+                {"flipX", entity.spriteRenderer->flipX},
+                {"flipY", entity.spriteRenderer->flipY},
+                {"sortingOrder", entity.spriteRenderer->sortingOrder},
+            };
+        }
         if (entity.light) {
             item["light"] = {
                 {"color", ColorToJson(entity.light->color)},
@@ -226,6 +254,8 @@ std::string Scene::Serialize() const {
             item["camera"] = {
                 {"fovY", entity.camera->fovY},
                 {"isMain", entity.camera->isMain},
+                {"orthographic", entity.camera->orthographic},
+                {"orthoHalfHeight", entity.camera->orthoHalfHeight},
             };
         }
         if (entity.rotator) {
@@ -269,6 +299,16 @@ bool Scene::Deserialize(const std::string& jsonText) {
                     mesh.modelPath = item["mesh"].value("model", std::string{});
                     entity.meshRenderer = mesh;
                 }
+                if (item.contains("sprite")) {
+                    SpriteRendererComponent sprite;
+                    sprite.texturePath = item["sprite"].value("texture", std::string{});
+                    sprite.color = ColorFromJson(item["sprite"].value("color", Json()), {1.0f, 1.0f, 1.0f, 1.0f});
+                    sprite.size = Vec2FromJson(item["sprite"].value("size", Json()), {1.0f, 1.0f});
+                    sprite.flipX = item["sprite"].value("flipX", false);
+                    sprite.flipY = item["sprite"].value("flipY", false);
+                    sprite.sortingOrder = item["sprite"].value("sortingOrder", 0);
+                    entity.spriteRenderer = sprite;
+                }
                 if (item.contains("light")) {
                     LightComponent light;
                     light.color = ColorFromJson(item["light"].value("color", Json()), {1.0f, 1.0f, 1.0f, 1.0f});
@@ -279,6 +319,8 @@ bool Scene::Deserialize(const std::string& jsonText) {
                     CameraComponent camera;
                     camera.fovY = item["camera"].value("fovY", 1.0471975f);
                     camera.isMain = item["camera"].value("isMain", false);
+                    camera.orthographic = item["camera"].value("orthographic", false);
+                    camera.orthoHalfHeight = item["camera"].value("orthoHalfHeight", 5.0f);
                     entity.camera = camera;
                 }
                 if (item.contains("rotator")) {
@@ -378,6 +420,14 @@ void Scene::CreateDefaultScene() {
     coin.transform.scale = {1.0f, 0.12f, 1.0f};
     coin.meshRenderer = MeshRendererComponent{MeshType::Cylinder, {1.0f, 0.82f, 0.25f, 1.0f}, false, 1.0f};
     coin.rotator = RotatorComponent{{0.0f, 120.0f, 0.0f}};
+
+    // 2Dスプライトのサンプル（テクスチャなしの色付き四角形）。
+    Entity& sprite = CreateEntity("Sprite");
+    sprite.transform.position = {0.8f, 1.7f, -1.5f};
+    SpriteRendererComponent spriteRenderer;
+    spriteRenderer.color = {1.0f, 0.9f, 0.4f, 1.0f};
+    spriteRenderer.size = {1.6f, 1.6f};
+    sprite.spriteRenderer = spriteRenderer;
 }
 
 } // namespace MuDX::Engine

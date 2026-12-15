@@ -38,6 +38,26 @@ public:
     // フレーム終了: バックバッファを画面に表示する。
     void EndFrame(bool vsync = true);
 
+    // オフスクリーン描画ターゲット（エディタのViewport表示などに使う）。
+    // 色テクスチャ（描画先＋表示用ビュー）と専用の深度バッファを持つ。
+    struct RenderTarget {
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
+        Microsoft::WRL::ComPtr<ID3D11RenderTargetView> renderTargetView;
+        Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> shaderResourceView;
+        Microsoft::WRL::ComPtr<ID3D11DepthStencilView> depthStencilView;
+        std::uint32_t width = 0;
+        std::uint32_t height = 0;
+    };
+
+    // 指定サイズの描画ターゲットを作る（既存のものは置き換える）。
+    bool CreateRenderTarget(RenderTarget& target, std::uint32_t width, std::uint32_t height);
+    // 描画ターゲットを現在の出力先にする（ビューポートも合わせる）。
+    void BindRenderTarget(RenderTarget& target);
+    // 描画ターゲットをクリアする（色と深度）。
+    void ClearRenderTarget(RenderTarget& target, const Core::Color& clearColor);
+    // 出力先をバックバッファに戻す。
+    void BindBackBuffer();
+
     ID3D11Device* GetDevice() const { return m_device.Get(); }
     ID3D11DeviceContext* GetContext() const { return m_context.Get(); }
     std::uint32_t GetWidth() const { return m_width; }

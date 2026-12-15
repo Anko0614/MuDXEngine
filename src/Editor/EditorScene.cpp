@@ -248,6 +248,8 @@ bool EditorScene::Initialize(Engine::Engine& engine) {
     if (!m_sceneRenderer.Initialize(engine.GetGraphics())) {
         return false;
     }
+    // Viewport表示用レンダーターゲット（パネルサイズに合わせて後で作り直す）。
+    engine.GetGraphics().CreateRenderTarget(m_viewportTarget, 1280, 720);
     m_scene.CreateDefaultScene();
     m_savedJson = m_scene.Serialize();
     RefreshAssetBaseDirectory();
@@ -279,12 +281,51 @@ bool EditorScene::Initialize(Engine::Engine& engine) {
     return true;
 }
 
+void EditorScene::EnsureViewportRenderTarget() {
+    if (m_viewportWidth < 16.0f || m_viewportHeight < 16.0f) {
+        return;
+    }
+    const auto width = static_cast<std::uint32_t>(m_viewportWidth);
+    const auto height = static_cast<std::uint32_t>(m_viewportHeight);
+    if (m_viewportTarget.width != width || m_viewportTarget.height != height) {
+        m_engine->GetGraphics().CreateRenderTarget(m_viewportTarget, width, height);
+    }
+}
+
+Core::Mat4 EditorScene::GetEditorView() const {
+    if (m_viewport2D) {
+        // XY平面を正面から見る（カメラは-Z側）。
+        return Core::Mat4LookAtLH({m_camera2DCenter.x, m_camera2DCenter.y, -10.0f},
+                                  {m_camera2DCenter.x, m_camera2DCenter.y, 0.0f},
+                                  {0.0f, 1.0f, 0.0f});
+    }
+    return m_editorCamera.GetViewMatrix();
+}
+
+Core::Mat4 EditorScene::GetEditorProjection(float aspect) const {
+    if (m_viewport2D) {
+        return Core::Mat4OrthographicLH(m_orthoHalfHeight * 2.0f * aspect,
+                                        m_orthoHalfHeight * 2.0f, 0.1f, 100.0f);
+    }
+    return Core::Mat4PerspectiveFovLH(kEditorFovY, aspect, 0.1f, 200.0f);
+}
+
+bool EditorScene::IsMouseInViewport() const {
+    if (m_viewportWidth <= 0.0f || m_viewportHeight <= 0.0f) {
+        return false;
+    }
+    const Core::Vec2 mouse = m_engine->GetInput().GetMousePosition();
+    return mouse.x >= m_viewportPosX && mouse.x < m_viewportPosX + m_viewportWidth &&
+           mouse.y >= m_viewportPosY && mouse.y < m_viewportPosY + m_viewportHeight;
+}
+
 void EditorScene::UpdateEditorCamera(float deltaTime) {
-    // ImGui のキャプチャ判定は今フレームの NewFrame 後の値を読む（1フレーム遅れなし）。
+    // Viewportパネルのホバー状態と矩形は前フレームの描画結果を使う
+    // （パネル配置は急には変わらないため実用上問題ない）。
     // キー・マウスの状態そのものは Platform::Input の今フレーム分を使う。
     ImGuiIO& io = ImGui::GetIO();
     Platform::Input& input = m_engine->GetInput();
-    const bool viewportHovered = !io.WantCaptureMouse;
+    const bool viewportHovered = m_viewportHovered && IsMouseInViewport();
     const bool rightHeld = input.IsMouseButtonDown(Platform::MouseButton::Right);
     const bool middleHeld = input.IsMouseButtonDown(Platform::MouseButton::Middle);
     const Core::Vec2 mouseDelta = input.GetMouseDelta();
@@ -294,6 +335,36 @@ void EditorScene::UpdateEditorCamera(float deltaTime) {
         if (input.IsKeyPressed(Platform::Key::W)) m_gizmoOperation = 0;
         if (input.IsKeyPressed(Platform::Key::E)) m_gizmoOperation = 1;
         if (input.IsKeyPressed(Platform::Key::R)) m_gizmoOperation = 2;
+    }
+
+    // 2D表示: ドラッグでパン、ホイールでズーム、右ボタン+WASDでもパンする。
+    if (m_viewport2D) {
+        const float worldPerPixel =
+            m_viewportHeight > 0.0f ? (m_orthoHalfHeight * 2.0f) / m_viewportHeight : 0.01f;
+        if (viewportHovered && (rightHeld || middleHeld)) {
+            m_camera2DCenter.x -= mouseDelta.x * worldPerPixel;
+            m_camera2DCenter.y += mouseDelta.y * worldPerPixel;
+        }
+        if (viewportHovered && rightHeld) {
+            const bool fast = input.IsKeyDown(Platform::Key::LeftShift) ||
+                              input.IsKeyDown(Platform::Key::RightShift);
+            const float speed = m_orthoHalfHeight * (fast ? 4.5f : 1.5f);
+            Core::Vec2 move{};
+            if (input.IsKeyDown(Platform::Key::W)) move.y += 1.0f;
+            if (input.IsKeyDown(Platform::Key::S)) move.y -= 1.0f;
+            if (input.IsKeyDown(Platform::Key::D)) move.x += 1.0f;
+            if (input.IsKeyDown(Platform::Key::A)) move.x -= 1.0f;
+            const float length = move.Length();
+            if (length > 0.0f) {
+                m_camera2DCenter = m_camera2DCenter + move * (speed * deltaTime / length);
+            }
+        }
+        const float wheel = input.GetMouseWheelDelta();
+        if (viewportHovered && !ImGuizmo::IsUsing() && wheel != 0.0f) {
+            m_orthoHalfHeight =
+                std::clamp(m_orthoHalfHeight * std::pow(0.9f, wheel), 0.5f, 100.0f);
+        }
+        return;
     }
 
     // Unity風: 右マウスを押している間だけ視点回転とWASD/QE移動が効く。
@@ -334,29 +405,36 @@ void EditorScene::UpdateEditorCamera(float deltaTime) {
 }
 
 void EditorScene::PickEntityAtMouse() {
-    const ImGuiViewport* viewport = ImGui::GetMainViewport();
-    const float width = viewport->Size.x;
-    const float height = viewport->Size.y;
-    if (width <= 0.0f || height <= 0.0f) {
+    if (m_viewportWidth <= 0.0f || m_viewportHeight <= 0.0f) {
         return;
     }
     const Core::Vec2 mouse = m_engine->GetInput().GetMousePosition();
-    const float ndcX = ((mouse.x - viewport->Pos.x) / width) * 2.0f - 1.0f;
-    const float ndcY = 1.0f - ((mouse.y - viewport->Pos.y) / height) * 2.0f;
-    const float aspect = width / height;
-    const float tanHalf = std::tan(kEditorFovY * 0.5f);
+    const float ndcX = ((mouse.x - m_viewportPosX) / m_viewportWidth) * 2.0f - 1.0f;
+    const float ndcY = 1.0f - ((mouse.y - m_viewportPosY) / m_viewportHeight) * 2.0f;
+    const float aspect = m_viewportWidth / m_viewportHeight;
 
-    const Core::Vec3 origin = m_editorCamera.GetPosition();
-    const Core::Vec3 forward = m_editorCamera.GetForward();
-    const Core::Vec3 right = m_editorCamera.GetRight();
-    const Core::Vec3 up = Core::Vec3Cross(forward, right);
-    const Core::Vec3 rayDir =
-        (forward + right * (ndcX * tanHalf * aspect) + up * (ndcY * tanHalf)).Normalized();
+    Core::Vec3 origin;
+    Core::Vec3 rayDir;
+    if (m_viewport2D) {
+        // 平行投影ではレイは画面位置ごとに平行に飛ぶ。
+        const float halfWidth = m_orthoHalfHeight * aspect;
+        origin = {m_camera2DCenter.x + ndcX * halfWidth,
+                  m_camera2DCenter.y + ndcY * m_orthoHalfHeight, -10.0f};
+        rayDir = {0.0f, 0.0f, 1.0f};
+    } else {
+        const float tanHalf = std::tan(kEditorFovY * 0.5f);
+        origin = m_editorCamera.GetPosition();
+        const Core::Vec3 forward = m_editorCamera.GetForward();
+        const Core::Vec3 right = m_editorCamera.GetRight();
+        const Core::Vec3 up = Core::Vec3Cross(forward, right);
+        rayDir =
+            (forward + right * (ndcX * tanHalf * aspect) + up * (ndcY * tanHalf)).Normalized();
+    }
 
     std::uint32_t bestId = 0;
     float bestT = 1e9f;
     for (const Engine::Entity& entity : m_scene.GetEntities()) {
-        if (!entity.meshRenderer) {
+        if (!entity.meshRenderer && !entity.spriteRenderer) {
             continue;
         }
         const Core::Mat4 world = m_scene.GetWorldMatrix(entity);
@@ -366,7 +444,30 @@ void EditorScene::PickEntityAtMouse() {
         const float scaleZ = Core::Vec3{world.m[2][0], world.m[2][1], world.m[2][2]}.Length();
 
         float t = -1.0f;
-        if (entity.meshRenderer->mesh == Engine::MeshType::Plane) {
+        if (entity.spriteRenderer) {
+            // スプライト四角形（XY平面）との交差で判定する。
+            const Core::Vec3 normal =
+                Core::Mat4TransformDirection(world, {0.0f, 0.0f, 1.0f}).Normalized();
+            const float denom = Core::Vec3Dot(rayDir, normal);
+            if (std::abs(denom) > 1e-6f) {
+                const float planeT = Core::Vec3Dot(center - origin, normal) / denom;
+                if (planeT > 0.0f) {
+                    const Core::Vec3 hit = origin + rayDir * planeT;
+                    const Core::Vec3 offset = hit - center;
+                    const Core::Vec3 rightAxis =
+                        Core::Mat4TransformDirection(world, {1.0f, 0.0f, 0.0f}).Normalized();
+                    const Core::Vec3 upAxis =
+                        Core::Mat4TransformDirection(world, {0.0f, 1.0f, 0.0f}).Normalized();
+                    if (std::abs(Core::Vec3Dot(offset, rightAxis)) <=
+                            0.5f * entity.spriteRenderer->size.x * scaleX &&
+                        std::abs(Core::Vec3Dot(offset, upAxis)) <=
+                            0.5f * entity.spriteRenderer->size.y * scaleY) {
+                        t = planeT;
+                    }
+                }
+            }
+        }
+        if (entity.meshRenderer && entity.meshRenderer->mesh == Engine::MeshType::Plane) {
             // 平面との交差で判定する。
             const Core::Vec3 normal =
                 Core::Mat4TransformDirection(world, {0.0f, 1.0f, 0.0f}).Normalized();
@@ -381,7 +482,8 @@ void EditorScene::PickEntityAtMouse() {
                     const Core::Vec3 forwardAxis =
                         Core::Mat4TransformDirection(world, {0.0f, 0.0f, 1.0f}).Normalized();
                     if (std::abs(Core::Vec3Dot(offset, rightAxis)) <= 0.5f * scaleX &&
-                        std::abs(Core::Vec3Dot(offset, forwardAxis)) <= 0.5f * scaleZ) {
+                        std::abs(Core::Vec3Dot(offset, forwardAxis)) <= 0.5f * scaleZ &&
+                        (t < 0.0f || planeT < t)) {
                         t = planeT;
                     }
                 }
@@ -395,7 +497,7 @@ void EditorScene::PickEntityAtMouse() {
             const float discriminant = b * b - c;
             if (discriminant >= 0.0f) {
                 const float sphereT = -b - std::sqrt(discriminant);
-                if (sphereT > 0.0f) {
+                if (sphereT > 0.0f && (t < 0.0f || sphereT < t)) {
                     t = sphereT;
                 }
             }
@@ -432,8 +534,8 @@ void EditorScene::FrameUpdate(float deltaTime) {
     Platform::Input& input = m_engine->GetInput();
     // ImGuizmo の IsOver/IsUsing は前フレームの描画結果を指すが、
     // ギズモのホバー状態は急には変わらないため実用上問題ない。
-    if (!io.WantCaptureMouse && !ImGuizmo::IsOver() && !ImGuizmo::IsUsing() &&
-        input.IsMouseButtonPressed(Platform::MouseButton::Left)) {
+    if (m_viewportHovered && IsMouseInViewport() && !ImGuizmo::IsOver() &&
+        !ImGuizmo::IsUsing() && input.IsMouseButtonPressed(Platform::MouseButton::Left)) {
         PickEntityAtMouse();
     }
 
@@ -556,6 +658,9 @@ void EditorScene::BuildGame() {
                 assetPaths.insert(entity.meshRenderer->modelPath);
             }
         }
+        if (entity.spriteRenderer && !entity.spriteRenderer->texturePath.empty()) {
+            assetPaths.insert(entity.spriteRenderer->texturePath);
+        }
     }
     int copiedAssets = 0;
     int failedAssets = 0;
@@ -655,9 +760,12 @@ void EditorScene::CreateEntityFromAsset(const std::string& relativePath) {
             Engine::MeshType::Custom, {1.0f, 1.0f, 1.0f, 1.0f}, false, 1.0f, {}, relativePath};
         m_selectedId = entity.id;
     } else if (IsTexturePath(relativePath)) {
-        Engine::Entity& entity = m_scene.CreateEntity("Cube");
-        entity.meshRenderer = Engine::MeshRendererComponent{
-            Engine::MeshType::Cube, {1.0f, 1.0f, 1.0f, 1.0f}, false, 1.0f, relativePath, {}};
+        // 画像アセットはスプライトとして配置する。
+        Engine::Entity& entity = m_scene.CreateEntity("Sprite");
+        entity.transform.position = {0.0f, 0.5f, 0.0f};
+        Engine::SpriteRendererComponent sprite;
+        sprite.texturePath = relativePath;
+        entity.spriteRenderer = sprite;
         m_selectedId = entity.id;
     }
 }
@@ -668,16 +776,26 @@ void EditorScene::ApplyAssetDrop(const std::string& relativePath, bool createEnt
         return;
     }
     Engine::Entity* entity = m_scene.FindEntity(m_selectedId);
-    if (!entity || !entity->meshRenderer) {
+    if (IsTexturePath(relativePath)) {
+        if (entity && entity->spriteRenderer) {
+            entity->spriteRenderer->texturePath = relativePath;
+            return;
+        }
+        if (entity && entity->meshRenderer) {
+            entity->meshRenderer->texturePath = relativePath;
+            entity->meshRenderer->checkerTexture = false;
+            return;
+        }
         CreateEntityFromAsset(relativePath);
         return;
     }
-    if (IsTexturePath(relativePath)) {
-        entity->meshRenderer->texturePath = relativePath;
-        entity->meshRenderer->checkerTexture = false;
-    } else if (IsModelPath(relativePath)) {
-        entity->meshRenderer->mesh = Engine::MeshType::Custom;
-        entity->meshRenderer->modelPath = relativePath;
+    if (IsModelPath(relativePath)) {
+        if (entity && entity->meshRenderer) {
+            entity->meshRenderer->mesh = Engine::MeshType::Custom;
+            entity->meshRenderer->modelPath = relativePath;
+            return;
+        }
+        CreateEntityFromAsset(relativePath);
     }
 }
 
@@ -699,6 +817,7 @@ void EditorScene::BuildDefaultDockLayout(unsigned int dockspaceId) {
 
     ImGui::DockBuilderDockWindow("Hierarchy", leftId);
     ImGui::DockBuilderDockWindow("Inspector", rightId);
+    ImGui::DockBuilderDockWindow("Viewport", centerId);
     ImGui::DockBuilderDockWindow("Project", projectId);
     ImGui::DockBuilderDockWindow("Console", consoleId);
     ImGui::DockBuilderFinish(dockspaceId);
@@ -706,21 +825,20 @@ void EditorScene::BuildDefaultDockLayout(unsigned int dockspaceId) {
 
 void EditorScene::DrawGizmo() {
     Engine::Entity* entity = m_scene.FindEntity(m_selectedId);
-    if (!entity || m_playing) {
+    if (!entity || m_playing || m_viewportWidth <= 0.0f || m_viewportHeight <= 0.0f) {
         return;
     }
 
-    const ImGuiViewport* viewport = ImGui::GetMainViewport();
-    const float aspect = viewport->Size.x / viewport->Size.y;
-    const Core::Mat4 view = m_editorCamera.GetViewMatrix();
-    const Core::Mat4 projection = Core::Mat4PerspectiveFovLH(kEditorFovY, aspect, 0.1f, 200.0f);
+    const float aspect = m_viewportWidth / m_viewportHeight;
+    const Core::Mat4 view = GetEditorView();
+    const Core::Mat4 projection = GetEditorProjection(aspect);
 
     // ImGuizmoは本エンジンと同じ行優先・行ベクトル規約のため、行列をそのまま渡せる。
     Core::Mat4 world = m_scene.GetWorldMatrix(*entity);
 
-    ImGuizmo::SetOrthographic(false);
-    ImGuizmo::SetDrawlist(ImGui::GetBackgroundDrawList());
-    ImGuizmo::SetRect(viewport->Pos.x, viewport->Pos.y, viewport->Size.x, viewport->Size.y);
+    ImGuizmo::SetOrthographic(m_viewport2D);
+    ImGuizmo::SetDrawlist(ImGui::GetWindowDrawList());
+    ImGuizmo::SetRect(m_viewportPosX, m_viewportPosY, m_viewportWidth, m_viewportHeight);
 
     const ImGuizmo::OPERATION operation =
         m_gizmoOperation == 1 ? ImGuizmo::ROTATE
@@ -794,6 +912,12 @@ void EditorScene::DrawMenuBar() {
                 Engine::Entity& entity = m_scene.CreateEntity("Plane");
                 entity.meshRenderer = Engine::MeshRendererComponent{
                     Engine::MeshType::Plane, {1.0f, 1.0f, 1.0f, 1.0f}, false, 1.0f};
+                m_selectedId = entity.id;
+            }
+            if (ImGui::MenuItem("Create Sprite")) {
+                Engine::Entity& entity = m_scene.CreateEntity("Sprite");
+                entity.transform.position = {0.0f, 0.5f, 0.0f};
+                entity.spriteRenderer = Engine::SpriteRendererComponent{};
                 m_selectedId = entity.id;
             }
             if (ImGui::MenuItem("Create Camera")) {
@@ -1102,6 +1226,56 @@ void EditorScene::DrawInspectorPanel() {
         entity->meshRenderer = Engine::MeshRendererComponent{};
     }
 
+    // SpriteRenderer。
+    ImGui::PushID("SpriteRenderer");
+    if (entity->spriteRenderer) {
+        if (ImGui::CollapsingHeader("Sprite Renderer", ImGuiTreeNodeFlags_DefaultOpen)) {
+            const std::string textureLabel = entity->spriteRenderer->texturePath.empty()
+                                                 ? "(Drop texture / Click to select)"
+                                                 : entity->spriteRenderer->texturePath;
+            if (ImGui::Button(textureLabel.c_str())) {
+                const std::wstring path = ShowFileDialog(
+                    m_engine->GetWindow().GetHandle(), false, DialogKind::Texture, L"");
+                if (!path.empty()) {
+                    const std::string relative = ImportAssetFile(path);
+                    if (!relative.empty()) {
+                        entity->spriteRenderer->texturePath = relative;
+                    }
+                }
+            }
+            if (ImGui::BeginDragDropTarget()) {
+                if (const ImGuiPayload* payload = ImGui::AcceptDragDropPayload("MUDX_ASSET")) {
+                    const std::string dropped(static_cast<const char*>(payload->Data),
+                                              static_cast<std::size_t>(payload->DataSize - 1));
+                    if (IsTexturePath(dropped)) {
+                        entity->spriteRenderer->texturePath = dropped;
+                    }
+                }
+                ImGui::EndDragDropTarget();
+            }
+            ImGui::SameLine();
+            ImGui::TextUnformatted("Texture");
+            if (!entity->spriteRenderer->texturePath.empty()) {
+                ImGui::SameLine();
+                if (ImGui::Button("Clear Texture")) {
+                    entity->spriteRenderer->texturePath.clear();
+                }
+            }
+            ImGui::ColorEdit4("Color", &entity->spriteRenderer->color.r);
+            ImGui::DragFloat2("Size", &entity->spriteRenderer->size.x, 0.05f, 0.01f, 100.0f);
+            ImGui::Checkbox("Flip X", &entity->spriteRenderer->flipX);
+            ImGui::SameLine();
+            ImGui::Checkbox("Flip Y", &entity->spriteRenderer->flipY);
+            ImGui::DragInt("Sorting Order", &entity->spriteRenderer->sortingOrder, 1.0f, -100, 100);
+            if (ImGui::Button("Remove Sprite Renderer")) {
+                entity->spriteRenderer.reset();
+            }
+        }
+    } else if (ImGui::Button("Add Sprite Renderer")) {
+        entity->spriteRenderer = Engine::SpriteRendererComponent{};
+    }
+    ImGui::PopID();
+
     // Light。
     if (entity->light) {
         if (ImGui::CollapsingHeader("Light", ImGuiTreeNodeFlags_DefaultOpen)) {
@@ -1118,9 +1292,14 @@ void EditorScene::DrawInspectorPanel() {
     // Camera。
     if (entity->camera) {
         if (ImGui::CollapsingHeader("Camera", ImGuiTreeNodeFlags_DefaultOpen)) {
-            float fovDeg = entity->camera->fovY * kRadToDeg;
-            if (ImGui::SliderFloat("FOV", &fovDeg, 20.0f, 120.0f)) {
-                entity->camera->fovY = fovDeg * kDegToRad;
+            ImGui::Checkbox("Orthographic (2D)", &entity->camera->orthographic);
+            if (entity->camera->orthographic) {
+                ImGui::SliderFloat("Ortho Size", &entity->camera->orthoHalfHeight, 0.5f, 50.0f);
+            } else {
+                float fovDeg = entity->camera->fovY * kRadToDeg;
+                if (ImGui::SliderFloat("FOV", &fovDeg, 20.0f, 120.0f)) {
+                    entity->camera->fovY = fovDeg * kDegToRad;
+                }
             }
             bool isMain = entity->camera->isMain;
             if (ImGui::Checkbox("Main Camera", &isMain)) {
@@ -1203,29 +1382,82 @@ void EditorScene::UpdateWindowTitle() {
     }
 }
 
+void EditorScene::DrawViewportPanel() {
+    // 旧レイアウト（Viewportパネルなし）から移行した場合も中央にドッキングする。
+    if (ImGuiDockNode* central = ImGui::DockBuilderGetCentralNode(m_dockspaceId)) {
+        ImGui::SetNextWindowDockID(central->ID, ImGuiCond_FirstUseEver);
+    }
+    ImGui::Begin("Viewport");
+
+    ImGui::BeginDisabled(m_playing);
+    ImGui::Checkbox("2D", &m_viewport2D);
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    ImGui::TextDisabled(m_playing ? "Playing: main camera view"
+                                  : (m_viewport2D ? "2D view" : "3D view"));
+
+    const ImVec2 avail = ImGui::GetContentRegionAvail();
+    const ImVec2 imagePos = ImGui::GetCursorScreenPos();
+    m_viewportPosX = imagePos.x;
+    m_viewportPosY = imagePos.y;
+    m_viewportWidth = avail.x;
+    m_viewportHeight = avail.y;
+    m_viewportHovered = ImGui::IsWindowHovered();
+
+    if (m_viewportTarget.shaderResourceView && avail.x > 0.0f && avail.y > 0.0f) {
+        ImGui::Image(reinterpret_cast<ImTextureID>(m_viewportTarget.shaderResourceView.Get()),
+                     avail);
+    } else {
+        ImGui::TextDisabled("Viewport is not available.");
+    }
+
+    // ギズモはViewport画像の上に描く（このウィンドウのドローリストを使う）。
+    DrawGizmo();
+
+    // 操作案内を画像下部に重ねる。
+    const char* help =
+        m_playing ? "Playing: main camera view. Press Stop to return to editing."
+                  : (m_viewport2D
+                         ? "Viewport 2D: Left-click = Select, W/E/R = Gizmo, Drag = Pan, Wheel = Zoom"
+                         : "Viewport: Left-click = Select, W/E/R = Gizmo, Right-hold + WASD = Fly (Shift = Fast), Middle-drag = Pan, Wheel = Dolly");
+    ImGui::GetWindowDrawList()->AddText(
+        {imagePos.x + 10.0f, imagePos.y + avail.y - 22.0f}, IM_COL32(200, 210, 225, 200), help);
+
+    ImGui::End();
+}
+
 void EditorScene::Render() {
     if (!m_initialized) {
         return;
     }
-    // 3Dシーンを先に描き、その上にエディタUIを重ねる。
-    Core::Mat4 view;
-    float fovY = kEditorFovY;
-    if (m_playing && m_scene.GetMainCameraView(view, fovY)) {
-        m_sceneRenderer.Render(m_scene, view, fovY, 0, false);
-    } else {
-        m_sceneRenderer.Render(m_scene, m_editorCamera.GetViewMatrix(), kEditorFovY,
-                               m_playing ? 0 : m_selectedId, !m_playing);
+
+    // シーンはViewport用レンダーターゲットへ描き、パネルに画像として表示する。
+    EnsureViewportRenderTarget();
+    Graphics::GraphicsDevice& graphics = m_engine->GetGraphics();
+    if (m_viewportTarget.renderTargetView) {
+        const float aspect = static_cast<float>(m_viewportTarget.width) /
+                             static_cast<float>(m_viewportTarget.height);
+        graphics.BindRenderTarget(m_viewportTarget);
+        graphics.ClearRenderTarget(m_viewportTarget, {0.05f, 0.06f, 0.10f, 1.0f});
+        Core::Mat4 view;
+        Core::Mat4 projection;
+        if (m_playing && m_scene.GetMainCameraProjection(aspect, view, projection)) {
+            m_sceneRenderer.Render(m_scene, view, projection, 0, false);
+        } else {
+            m_sceneRenderer.Render(m_scene, GetEditorView(), GetEditorProjection(aspect),
+                                   m_playing ? 0 : m_selectedId, !m_playing, m_viewport2D);
+        }
+        graphics.BindBackBuffer();
     }
 
     // ImGuiフレームは FrameUpdate で開始済み。ここでは描画だけを行う。
 
-    const ImGuiID dockspaceId = ImGui::GetID("MuDXEditorDockSpace");
-    ImGui::DockSpaceOverViewport(dockspaceId, ImGui::GetMainViewport(),
-                                 ImGuiDockNodeFlags_PassthruCentralNode);
+    m_dockspaceId = ImGui::GetID("MuDXEditorDockSpace");
+    ImGui::DockSpaceOverViewport(m_dockspaceId, ImGui::GetMainViewport());
     if (!m_dockLayoutBuilt) {
-        ImGuiDockNode* node = ImGui::DockBuilderGetNode(dockspaceId);
+        ImGuiDockNode* node = ImGui::DockBuilderGetNode(m_dockspaceId);
         if (node && node->ChildNodes[0] == nullptr && node->Windows.empty()) {
-            BuildDefaultDockLayout(dockspaceId);
+            BuildDefaultDockLayout(m_dockspaceId);
         }
         m_dockLayoutBuilt = true;
     }
@@ -1237,17 +1469,9 @@ void EditorScene::Render() {
     DrawInspectorPanel();
     DrawProjectPanel();
     ImGui::EndDisabled();
+    DrawViewportPanel();
     DrawConsolePanel();
-    DrawGizmo();
     DrawResultPopup();
-
-    // Viewport操作の案内（中央下部）。
-    const ImGuiViewport* viewport = ImGui::GetMainViewport();
-    ImGui::GetForegroundDrawList()->AddText(
-        {viewport->Pos.x + 12.0f, viewport->Pos.y + viewport->Size.y - 24.0f},
-        IM_COL32(200, 210, 225, 200),
-        m_playing ? "Playing: main camera view. Press Stop to return to editing."
-                  : "Viewport: Left-click = Select, W/E/R = Gizmo, Right-hold + WASD = Fly (Shift = Fast), Middle-drag = Pan, Wheel = Dolly");
 
     UpdateWindowTitle();
 

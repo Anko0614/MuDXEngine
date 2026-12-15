@@ -67,13 +67,16 @@ void PlayerApp::Update(float deltaTime) {
 }
 
 void PlayerApp::Render() {
+    const float aspect = static_cast<float>(m_engine->GetGraphics().GetWidth()) /
+                         static_cast<float>(m_engine->GetGraphics().GetHeight());
     Core::Mat4 view;
-    float fovY = 1.0471975f;
-    if (!m_scene.GetMainCameraView(view, fovY)) {
+    Core::Mat4 projection;
+    if (!m_scene.GetMainCameraProjection(aspect, view, projection)) {
         // メインカメラがない場合は既定の視点で描く。
         view = Core::Mat4LookAtLH({0.0f, 2.0f, -6.0f}, {0.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f});
+        projection = Core::Mat4PerspectiveFovLH(1.0471975f, aspect, 0.1f, 200.0f);
     }
-    m_sceneRenderer.Render(m_scene, view, fovY, 0, false);
+    m_sceneRenderer.Render(m_scene, view, projection, 0, false);
 }
 
 } // namespace MuDX::Player

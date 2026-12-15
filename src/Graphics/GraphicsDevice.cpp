@@ -227,4 +227,98 @@ void GraphicsDevice::EndFrame(bool vsync) {
     m_swapChain->Present(vsync ? 1 : 0, 0);
 }
 
+bool GraphicsDevice::CreateRenderTarget(RenderTarget& target, std::uint32_t width,
+                                        std::uint32_t height) {
+    if (width == 0 || height == 0) {
+        return false;
+    }
+    target = RenderTarget{};
+
+    // 色テクスチャ: 描画先（RTV）と表示用（SRV）の両方に使う。
+    D3D11_TEXTURE2D_DESC colorDesc{};
+    colorDesc.Width = width;
+    colorDesc.Height = height;
+    colorDesc.MipLevels = 1;
+    colorDesc.ArraySize = 1;
+    colorDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    colorDesc.SampleDesc.Count = 1;
+    colorDesc.SampleDesc.Quality = 0;
+    colorDesc.Usage = D3D11_USAGE_DEFAULT;
+    colorDesc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+
+    HRESULT hr = m_device->CreateTexture2D(&colorDesc, nullptr, &target.texture);
+    if (FAILED(hr)) {
+        Core::LogError("CreateTexture2D (render target) failed");
+        return false;
+    }
+    hr = m_device->CreateRenderTargetView(target.texture.Get(), nullptr,
+                                          &target.renderTargetView);
+    if (FAILED(hr)) {
+        Core::LogError("CreateRenderTargetView (render target) failed");
+        return false;
+    }
+    hr = m_device->CreateShaderResourceView(target.texture.Get(), nullptr,
+                                            &target.shaderResourceView);
+    if (FAILED(hr)) {
+        Core::LogError("CreateShaderResourceView (render target) failed");
+        return false;
+    }
+
+    // 専用の深度バッファ。
+    D3D11_TEXTURE2D_DESC depthDesc{};
+    depthDesc.Width = width;
+    depthDesc.Height = height;
+    depthDesc.MipLevels = 1;
+    depthDesc.ArraySize = 1;
+    depthDesc.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
+    depthDesc.SampleDesc.Count = 1;
+    depthDesc.SampleDesc.Quality = 0;
+    depthDesc.Usage = D3D11_USAGE_DEFAULT;
+    depthDesc.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> depthBuffer;
+    hr = m_device->CreateTexture2D(&depthDesc, nullptr, &depthBuffer);
+    if (FAILED(hr)) {
+        Core::LogError("CreateTexture2D (render target depth) failed");
+        return false;
+    }
+    hr = m_device->CreateDepthStencilView(depthBuffer.Get(), nullptr, &target.depthStencilView);
+    if (FAILED(hr)) {
+        Core::LogError("CreateDepthStencilView (render target) failed");
+        return false;
+    }
+
+    target.width = width;
+    target.height = height;
+    return true;
+}
+
+void GraphicsDevice::BindRenderTarget(RenderTarget& target) {
+    // 表示用に使っているテクスチャを描画先にするため、SRVのバインドを外しておく。
+    ID3D11ShaderResourceView* nullView = nullptr;
+    m_context->PSSetShaderResources(0, 1, &nullView);
+    m_context->OMSetRenderTargets(1, target.renderTargetView.GetAddressOf(),
+                                  target.depthStencilView.Get());
+
+    D3D11_VIEWPORT viewport{};
+    viewport.TopLeftX = 0.0f;
+    viewport.TopLeftY = 0.0f;
+    viewport.Width = static_cast<float>(target.width);
+    viewport.Height = static_cast<float>(target.height);
+    viewport.MinDepth = 0.0f;
+    viewport.MaxDepth = 1.0f;
+    m_context->RSSetViewports(1, &viewport);
+}
+
+void GraphicsDevice::ClearRenderTarget(RenderTarget& target, const Core::Color& clearColor) {
+    const float color[4] = {clearColor.r, clearColor.g, clearColor.b, clearColor.a};
+    m_context->ClearRenderTargetView(target.renderTargetView.Get(), color);
+    m_context->ClearDepthStencilView(
+        target.depthStencilView.Get(), D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1.0f, 0);
+}
+
+void GraphicsDevice::BindBackBuffer() {
+    AcquireCurrentRenderTarget();
+}
+
 } // namespace MuDX::Graphics

@@ -26,10 +26,11 @@ public:
     // アセット相対パスの解決基準フォルダ（エディタ: シーンのフォルダ、Player: exeのフォルダ）。
     void SetAssetBaseDirectory(const std::wstring& directory) { m_assetBaseDirectory = directory; }
 
-    // ビュー行列と視野角は呼び出し側が決める（エディタカメラ / メインカメラ）。
-    // selectedId が0なら選択枠なし。drawGrid で地面グリッドを描く。
-    void Render(const Scene& scene, const Core::Mat4& view, float fovY,
-                std::uint32_t selectedId, bool drawGrid);
+    // ビュー行列と投影行列は呼び出し側が決める（エディタカメラ / メインカメラ）。
+    // selectedId が0なら選択枠なし。drawGrid でグリッドを描く
+    // （gridOnXY が true ならXY平面、false なら地面XZ平面）。
+    void Render(const Scene& scene, const Core::Mat4& view, const Core::Mat4& projection,
+                std::uint32_t selectedId, bool drawGrid, bool gridOnXY = false);
 
 private:
     struct Mesh {
@@ -40,6 +41,9 @@ private:
     void DrawMesh(Mesh& mesh, const Core::Mat4& world, const Core::Mat4& viewProjection,
                   Graphics::Texture& texture, const Core::Color& tint, float uvRepeat,
                   D3D11_PRIMITIVE_TOPOLOGY topology);
+    // スプライト（半透明）を奥から順に描く。不透明メッシュの後に呼ぶ。
+    void DrawSprites(const Scene& scene, const Core::Mat4& view,
+                     const Core::Mat4& viewProjection);
 
     // 相対パスのテクスチャを取得する（キャッシュ付き）。失敗時は白テクスチャ。
     Graphics::Texture& GetTexture(const std::string& relativePath);
@@ -55,12 +59,22 @@ private:
     Graphics::Texture m_whiteTexture;
     Graphics::Texture m_checkerTexture;
 
+    // スプライト用（ライティングなし、アルファブレンド）。
+    Graphics::VertexShader m_spriteVertexShader;
+    Graphics::PixelShader m_spritePixelShader;
+    Graphics::ConstantBuffer m_spriteConstantBuffer;
+    Microsoft::WRL::ComPtr<ID3D11BlendState> m_spriteBlendState;
+    Microsoft::WRL::ComPtr<ID3D11DepthStencilState> m_spriteDepthState;
+    Microsoft::WRL::ComPtr<ID3D11RasterizerState> m_spriteRasterizerState;
+
     Mesh m_cubeMesh;
     Mesh m_planeMesh;
     Mesh m_cylinderMesh;
     Mesh m_sphereMesh;
     Mesh m_wireCubeMesh;
     Mesh m_gridMesh;
+    Mesh m_gridXYMesh;
+    Mesh m_spriteQuadMesh;
 
     // Render() がシーンのライトから設定する現在のライト定数。
     Core::Color m_lightDirection{0.4f, 0.8f, -0.3f, 1.0f};
