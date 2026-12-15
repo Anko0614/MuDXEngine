@@ -10,6 +10,7 @@
 #include <string>
 #include <vector>
 
+#include <shellapi.h>
 #include <shobjidl.h>
 #include <wrl/client.h>
 
@@ -110,6 +111,7 @@ enum class DialogKind {
     Scene,
     Texture,
     Model,
+    Script,
     Asset,
     Folder,
 };
@@ -151,9 +153,16 @@ std::wstring ShowFileDialog(HWND owner, bool saveDialog, DialogKind kind,
             {L"All Files (*.*)", L"*.*"},
         };
         dialog->SetFileTypes(static_cast<UINT>(std::size(filters)), filters);
+    } else if (kind == DialogKind::Script) {
+        const COMDLG_FILTERSPEC filters[] = {
+            {L"Lua Script (*.lua)", L"*.lua"},
+            {L"All Files (*.*)", L"*.*"},
+        };
+        dialog->SetFileTypes(static_cast<UINT>(std::size(filters)), filters);
     } else if (kind == DialogKind::Asset) {
         const COMDLG_FILTERSPEC filters[] = {
-            {L"Assets (*.png;*.jpg;*.jpeg;*.bmp;*.obj)", L"*.png;*.jpg;*.jpeg;*.bmp;*.obj"},
+            {L"Assets (*.png;*.jpg;*.jpeg;*.bmp;*.obj;*.lua)",
+             L"*.png;*.jpg;*.jpeg;*.bmp;*.obj;*.lua"},
             {L"All Files (*.*)", L"*.*"},
         };
         dialog->SetFileTypes(static_cast<UINT>(std::size(filters)), filters);
@@ -230,6 +239,10 @@ bool IsTexturePath(const std::string& path) {
 
 bool IsModelPath(const std::string& path) {
     return HasExtension(path, ".obj");
+}
+
+bool IsScriptPath(const std::string& path) {
+    return HasExtension(path, ".lua");
 }
 
 } // namespace
@@ -550,7 +563,10 @@ void EditorScene::FrameUpdate(float deltaTime) {
 void EditorScene::Update(float deltaTime) {
     // 固定タイムステップ側はシミュレーション専用。入力処理は FrameUpdate に置く。
     if (m_playing) {
+        // スクリプト（入力→速度設定など）→ 物理 → 衝突通知、の順で進める。
+        m_scriptSystem.Update(m_scene, deltaTime, m_engine->GetInput());
         m_scene.Update(deltaTime);
+        m_scriptSystem.DispatchCollisions(m_scene);
     }
 }
 
@@ -661,6 +677,9 @@ void EditorScene::BuildGame() {
         if (entity.spriteRenderer && !entity.spriteRenderer->texturePath.empty()) {
             assetPaths.insert(entity.spriteRenderer->texturePath);
         }
+        if (entity.script && !entity.script->scriptPath.empty()) {
+            assetPaths.insert(entity.script->scriptPath);
+        }
     }
     int copiedAssets = 0;
     int failedAssets = 0;
@@ -694,10 +713,12 @@ void EditorScene::BuildGame() {
 void EditorScene::StartPlay() {
     m_playSnapshot = m_scene.Serialize();
     m_playing = true;
+    m_scriptSystem.Start(m_scene);
     Core::LogInfo("Editor: play started");
 }
 
 void EditorScene::StopPlay() {
+    m_scriptSystem.Stop();
     m_scene.Deserialize(m_playSnapshot);
     m_playing = false;
     if (m_selectedId != 0 && !m_scene.FindEntity(m_selectedId)) {
@@ -721,6 +742,7 @@ std::wstring EditorScene::GetSceneDirectory() const {
 
 void EditorScene::RefreshAssetBaseDirectory() {
     m_sceneRenderer.SetAssetBaseDirectory(GetSceneDirectory());
+    m_scriptSystem.SetAssetBaseDirectory(GetSceneDirectory());
 }
 
 std::string EditorScene::ImportAssetFile(const std::wstring& sourcePath) {
@@ -754,7 +776,18 @@ std::string EditorScene::ImportAssetFile(const std::wstring& sourcePath) {
 }
 
 void EditorScene::CreateEntityFromAsset(const std::string& relativePath) {
-    if (IsModelPath(relativePath)) {
+    if (IsScriptPath(relativePath)) {
+        // スクリプトアセットはスクリプト付きエンティティとして配置する。
+        const std::string stem =
+            std::filesystem::path(std::u8string(relativePath.begin(), relativePath.end()))
+                .stem()
+                .string();
+        Engine::Entity& entity = m_scene.CreateEntity(stem.empty() ? "Script" : stem);
+        Engine::ScriptComponent script;
+        script.scriptPath = relativePath;
+        entity.script = script;
+        m_selectedId = entity.id;
+    } else if (IsModelPath(relativePath)) {
         Engine::Entity& entity = m_scene.CreateEntity("Model");
         entity.meshRenderer = Engine::MeshRendererComponent{
             Engine::MeshType::Custom, {1.0f, 1.0f, 1.0f, 1.0f}, false, 1.0f, {}, relativePath};
@@ -796,7 +829,82 @@ void EditorScene::ApplyAssetDrop(const std::string& relativePath, bool createEnt
             return;
         }
         CreateEntityFromAsset(relativePath);
+        return;
     }
+    if (IsScriptPath(relativePath)) {
+        if (entity) {
+            Engine::ScriptComponent script;
+            script.scriptPath = relativePath;
+            entity->script = script;
+            return;
+        }
+        CreateEntityFromAsset(relativePath);
+    }
+}
+
+void EditorScene::CreateScriptForEntity(Engine::Entity& entity) {
+    namespace fs = std::filesystem;
+    const fs::path assetsDir = fs::path(GetSceneDirectory()) / L"assets";
+    std::error_code error;
+    fs::create_directories(assetsDir, error);
+
+    // エンティティ名からファイル名を作る（使えない文字は _ に置き換える）。
+    std::string fileStem;
+    for (char c : entity.name) {
+        const bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                        (c >= '0' && c <= '9') || c == '_' || c == '-';
+        fileStem += ok ? c : '_';
+    }
+    if (fileStem.empty()) {
+        fileStem = "script";
+    }
+    fs::path destination = assetsDir / fs::path(std::u8string(fileStem.begin(), fileStem.end()) +
+                                                std::u8string(u8".lua"));
+    for (int suffix = 1; fs::exists(destination); ++suffix) {
+        const std::string suffixText = std::to_string(suffix);
+        destination = assetsDir / fs::path(std::u8string(fileStem.begin(), fileStem.end()) +
+                                           std::u8string(u8"_") +
+                                           std::u8string(suffixText.begin(), suffixText.end()) +
+                                           std::u8string(u8".lua"));
+    }
+
+    const std::string templateText =
+        "-- MuDXEngine スクリプト: " + entity.name + "\n"
+        "-- self: このエンティティ / input: キー入力 / log(): Consoleへ出力\n"
+        "\n"
+        "function on_start()\n"
+        "    log(self.name .. \" started\")\n"
+        "end\n"
+        "\n"
+        "function on_update(dt)\n"
+        "    -- 例: WASDで移動する\n"
+        "    -- if input.is_key_down(\"W\") then self:move(0, 0, 3 * dt) end\n"
+        "end\n"
+        "\n"
+        "function on_collision(other)\n"
+        "    -- トリガーでないコライダに当たったときに呼ばれる\n"
+        "end\n"
+        "\n"
+        "function on_trigger(other)\n"
+        "    -- トリガーに触れたときに呼ばれる\n"
+        "end\n";
+    if (!WriteTextFile(destination.wstring(), templateText)) {
+        ShowResult("Create Script Failed", "Could not write the script file.");
+        return;
+    }
+    Engine::ScriptComponent script;
+    script.scriptPath = WideToUtf8(fs::relative(destination, fs::path(GetSceneDirectory()), error)
+                                       .generic_wstring());
+    entity.script = script;
+    Core::LogInfo("Editor: script created");
+    OpenScriptFile(script.scriptPath);
+}
+
+void EditorScene::OpenScriptFile(const std::string& relativePath) {
+    const std::filesystem::path path =
+        std::filesystem::path(GetSceneDirectory()) /
+        std::filesystem::path(std::u8string(relativePath.begin(), relativePath.end()));
+    ShellExecuteW(nullptr, L"open", path.wstring().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
 }
 
 void EditorScene::BuildDefaultDockLayout(unsigned int dockspaceId) {
@@ -1071,7 +1179,7 @@ void EditorScene::DrawProjectPanel() {
         }
         const std::string relative =
             WideToUtf8(fs::relative(entry.path(), sceneDir).generic_wstring());
-        if (!IsTexturePath(relative) && !IsModelPath(relative)) {
+        if (!IsTexturePath(relative) && !IsModelPath(relative) && !IsScriptPath(relative)) {
             continue;
         }
         ImGui::PushID(relative.c_str());
@@ -1331,6 +1439,104 @@ void EditorScene::DrawInspectorPanel() {
     } else if (ImGui::Button("Add Rotator")) {
         entity->rotator = Engine::RotatorComponent{};
     }
+
+    // Collider。
+    ImGui::PushID("Collider");
+    if (entity->collider) {
+        if (ImGui::CollapsingHeader("Collider", ImGuiTreeNodeFlags_DefaultOpen)) {
+            const char* shapeName =
+                entity->collider->shape == Engine::ColliderShape::Sphere ? "Sphere" : "Box";
+            if (ImGui::BeginCombo("Shape", shapeName)) {
+                if (ImGui::Selectable("Box",
+                                      entity->collider->shape == Engine::ColliderShape::Box)) {
+                    entity->collider->shape = Engine::ColliderShape::Box;
+                }
+                if (ImGui::Selectable("Sphere",
+                                      entity->collider->shape == Engine::ColliderShape::Sphere)) {
+                    entity->collider->shape = Engine::ColliderShape::Sphere;
+                }
+                ImGui::EndCombo();
+            }
+            if (entity->collider->shape == Engine::ColliderShape::Sphere) {
+                ImGui::DragFloat("Radius", &entity->collider->radius, 0.02f, 0.01f, 100.0f);
+            } else {
+                ImGui::DragFloat3("Size", &entity->collider->size.x, 0.05f, 0.01f, 100.0f);
+            }
+            ImGui::DragFloat3("Offset", &entity->collider->offset.x, 0.05f);
+            ImGui::Checkbox("Is Trigger", &entity->collider->isTrigger);
+            if (ImGui::Button("Remove Collider")) {
+                entity->collider.reset();
+            }
+        }
+    } else if (ImGui::Button("Add Collider")) {
+        entity->collider = Engine::ColliderComponent{};
+    }
+    ImGui::PopID();
+
+    // Rigidbody。
+    ImGui::PushID("Rigidbody");
+    if (entity->rigidbody) {
+        if (ImGui::CollapsingHeader("Rigidbody", ImGuiTreeNodeFlags_DefaultOpen)) {
+            ImGui::DragFloat3("Velocity", &entity->rigidbody->velocity.x, 0.1f);
+            ImGui::Checkbox("Use Gravity", &entity->rigidbody->useGravity);
+            ImGui::SliderFloat("Bounciness", &entity->rigidbody->bounciness, 0.0f, 1.0f);
+            if (ImGui::Button("Remove Rigidbody")) {
+                entity->rigidbody.reset();
+            }
+        }
+    } else if (ImGui::Button("Add Rigidbody")) {
+        entity->rigidbody = Engine::RigidbodyComponent{};
+    }
+    ImGui::PopID();
+
+    // Script。
+    ImGui::PushID("Script");
+    if (entity->script) {
+        if (ImGui::CollapsingHeader("Script", ImGuiTreeNodeFlags_DefaultOpen)) {
+            const std::string scriptLabel = entity->script->scriptPath.empty()
+                                                ? "(Drop .lua / Click to select)"
+                                                : entity->script->scriptPath;
+            if (ImGui::Button(scriptLabel.c_str())) {
+                const std::wstring path = ShowFileDialog(
+                    m_engine->GetWindow().GetHandle(), false, DialogKind::Script, L"");
+                if (!path.empty()) {
+                    const std::string relative = ImportAssetFile(path);
+                    if (!relative.empty()) {
+                        entity->script->scriptPath = relative;
+                    }
+                }
+            }
+            if (ImGui::BeginDragDropTarget()) {
+                if (const ImGuiPayload* payload = ImGui::AcceptDragDropPayload("MUDX_ASSET")) {
+                    const std::string dropped(static_cast<const char*>(payload->Data),
+                                              static_cast<std::size_t>(payload->DataSize - 1));
+                    if (IsScriptPath(dropped)) {
+                        entity->script->scriptPath = dropped;
+                    }
+                }
+                ImGui::EndDragDropTarget();
+            }
+            ImGui::SameLine();
+            ImGui::TextUnformatted("Script");
+            if (!entity->script->scriptPath.empty()) {
+                if (ImGui::Button("Open Script")) {
+                    OpenScriptFile(entity->script->scriptPath);
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("Clear Script")) {
+                    entity->script->scriptPath.clear();
+                }
+            } else if (ImGui::Button("Create Script")) {
+                CreateScriptForEntity(*entity);
+            }
+            if (ImGui::Button("Remove Script")) {
+                entity->script.reset();
+            }
+        }
+    } else if (ImGui::Button("Add Script")) {
+        entity->script = Engine::ScriptComponent{};
+    }
+    ImGui::PopID();
 
     ImGui::End();
 }

@@ -294,6 +294,37 @@ bool CreateWireCubeMesh(Graphics::GraphicsDevice& graphics,
     return CreateMesh(graphics, vertices, indices, vb, ib);
 }
 
+// コライダ表示用のワイヤーフレーム球（3つの大円、線リスト用）。
+bool CreateWireSphereMesh(Graphics::GraphicsDevice& graphics,
+                          Graphics::VertexBuffer& vb, Graphics::IndexBuffer& ib) {
+    constexpr int kSegments = 24;
+    constexpr float kRadius = 0.5f;
+    constexpr float kPi = 3.14159265f;
+    std::vector<Vertex> vertices;
+    std::vector<std::uint32_t> indices;
+    const auto addCircle = [&vertices, &indices](int plane) {
+        const std::uint32_t base = static_cast<std::uint32_t>(vertices.size());
+        for (int i = 0; i < kSegments; ++i) {
+            const float angle = 2.0f * kPi * static_cast<float>(i) / kSegments;
+            const float c = kRadius * std::cos(angle);
+            const float s = kRadius * std::sin(angle);
+            Core::Vec3 point{};
+            if (plane == 0) point = {c, s, 0.0f};       // XY
+            if (plane == 1) point = {c, 0.0f, s};       // XZ
+            if (plane == 2) point = {0.0f, c, s};       // YZ
+            vertices.push_back({point, {0.0f, 1.0f, 0.0f}, {0.0f, 0.0f}, kWhite});
+        }
+        for (int i = 0; i < kSegments; ++i) {
+            indices.push_back(base + static_cast<std::uint32_t>(i));
+            indices.push_back(base + static_cast<std::uint32_t>((i + 1) % kSegments));
+        }
+    };
+    addCircle(0);
+    addCircle(1);
+    addCircle(2);
+    return CreateMesh(graphics, vertices, indices, vb, ib);
+}
+
 // 地面グリッド（±10、1間隔の線）。
 bool CreateGridMesh(Graphics::GraphicsDevice& graphics,
                     Graphics::VertexBuffer& vb, Graphics::IndexBuffer& ib) {
@@ -408,6 +439,10 @@ bool SceneRenderer::Initialize(Graphics::GraphicsDevice& graphics) {
         return false;
     }
     if (!CreateWireCubeMesh(graphics, m_wireCubeMesh.vertexBuffer, m_wireCubeMesh.indexBuffer)) {
+        return false;
+    }
+    if (!CreateWireSphereMesh(graphics, m_wireSphereMesh.vertexBuffer,
+                              m_wireSphereMesh.indexBuffer)) {
         return false;
     }
     if (!CreateGridMesh(graphics, m_gridMesh.vertexBuffer, m_gridMesh.indexBuffer)) {
@@ -662,6 +697,29 @@ void SceneRenderer::Render(const Scene& scene, const Core::Mat4& view,
             }
             DrawMesh(m_wireCubeMesh, world, viewProjection, m_whiteTexture,
                      {1.0f, 0.85f, 0.25f, 1.0f}, 1.0f, D3D11_PRIMITIVE_TOPOLOGY_LINELIST);
+
+            // 選択中エンティティのコライダ形状（緑、トリガーは水色）。
+            if (selected->collider) {
+                const ColliderComponent& collider = *selected->collider;
+                const Core::Vec3 colliderScale =
+                    collider.shape == ColliderShape::Sphere
+                        ? Core::Vec3{collider.radius * 2.0f, collider.radius * 2.0f,
+                                     collider.radius * 2.0f}
+                        : collider.size;
+                const Core::Mat4 colliderWorld = Core::Mat4Multiply(
+                    Core::Mat4Multiply(
+                        Core::Mat4Scaling(colliderScale.x, colliderScale.y, colliderScale.z),
+                        Core::Mat4Translation(collider.offset.x, collider.offset.y,
+                                              collider.offset.z)),
+                    scene.GetWorldMatrix(*selected));
+                const Core::Color colliderColor =
+                    collider.isTrigger ? Core::Color{0.3f, 0.9f, 1.0f, 1.0f}
+                                       : Core::Color{0.35f, 1.0f, 0.45f, 1.0f};
+                DrawMesh(collider.shape == ColliderShape::Sphere ? m_wireSphereMesh
+                                                                 : m_wireCubeMesh,
+                         colliderWorld, viewProjection, m_whiteTexture, colliderColor, 1.0f,
+                         D3D11_PRIMITIVE_TOPOLOGY_LINELIST);
+            }
         }
     }
 }

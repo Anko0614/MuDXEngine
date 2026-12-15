@@ -43,6 +43,8 @@ bool PlayerApp::Initialize(Engine::Engine& engine, const std::wstring& scenePath
     // アセットの相対パスはシーンファイルのあるフォルダを基準に解決する。
     m_sceneRenderer.SetAssetBaseDirectory(
         std::filesystem::path(scenePath).parent_path().wstring());
+    m_scriptSystem.SetAssetBaseDirectory(
+        std::filesystem::path(scenePath).parent_path().wstring());
 
     std::ifstream stream(std::filesystem::path(scenePath), std::ios::binary);
     if (stream) {
@@ -58,12 +60,16 @@ bool PlayerApp::Initialize(Engine::Engine& engine, const std::wstring& scenePath
     }
 
     engine.GetWindow().SetTitle(Utf8ToWide(m_scene.name));
+    m_scriptSystem.Start(m_scene);
     Core::LogInfo("MuDX Player initialized");
     return true;
 }
 
 void PlayerApp::Update(float deltaTime) {
+    // スクリプト（入力→速度設定など）→ 物理 → 衝突通知、の順で進める。
+    m_scriptSystem.Update(m_scene, deltaTime, m_engine->GetInput());
     m_scene.Update(deltaTime);
+    m_scriptSystem.DispatchCollisions(m_scene);
 }
 
 void PlayerApp::Render() {

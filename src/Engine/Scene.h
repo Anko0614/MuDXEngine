@@ -2,7 +2,9 @@
 
 #include <cstdint>
 #include <optional>
+#include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "../Core/Math.h"
@@ -64,6 +66,40 @@ struct RotatorComponent {
     Core::Vec3 degreesPerSecond{0.0f, 90.0f, 0.0f};
 };
 
+enum class ColliderShape {
+    Box,    // 軸平行ボックス（回転は考慮しない簡易判定）
+    Sphere, // 球
+};
+
+// 当たり判定の形。Rigidbodyと組み合わせると物理で動く。
+// RigidbodyなしのColliderは静的（壁・床）として扱う。
+struct ColliderComponent {
+    ColliderShape shape = ColliderShape::Box;
+    Core::Vec3 size{1.0f, 1.0f, 1.0f}; // Boxの大きさ（ワールド単位、scaleで拡縮）
+    float radius = 0.5f;               // Sphereの半径
+    Core::Vec3 offset{};               // エンティティ原点からのずれ（ローカル）
+    bool isTrigger = false;            // すり抜けて接触だけ検出する
+};
+
+// 簡易物理。重力と速度で動き、Collider同士の衝突で押し戻される。
+struct RigidbodyComponent {
+    Core::Vec3 velocity{}; // 初期速度（実行中に変化する）
+    bool useGravity = true;
+    float bounciness = 0.0f; // 反発係数（0:跳ねない、1:完全反発）
+};
+
+// Luaスクリプト（Play / Player実行時に読み込まれる）。
+struct ScriptComponent {
+    std::string scriptPath; // .luaファイルの相対パス
+};
+
+// 衝突・トリガー接触の発生（接触し始めたステップでのみ発生する）。
+struct CollisionEvent {
+    std::uint32_t entityA = 0;
+    std::uint32_t entityB = 0;
+    bool isTrigger = false;
+};
+
 struct Entity {
     std::uint32_t id = 0;       // 0は無効
     std::string name;
@@ -74,6 +110,9 @@ struct Entity {
     std::optional<LightComponent> light;
     std::optional<CameraComponent> camera;
     std::optional<RotatorComponent> rotator;
+    std::optional<ColliderComponent> collider;
+    std::optional<RigidbodyComponent> rigidbody;
+    std::optional<ScriptComponent> script;
 };
 
 class Scene {
@@ -93,6 +132,8 @@ public:
     // 親子を辿ってワールド行列を合成する。
     Core::Mat4 GetWorldMatrix(const Entity& entity) const;
     Core::Vec3 GetWorldPosition(const Entity& entity) const;
+    // ワールド座標で位置を設定する（親がいる場合はローカルへ変換する）。
+    void SetWorldPosition(Entity& entity, Core::Vec3 worldPosition);
     // ancestorId が id の祖先かどうか（循環する親子付けの防止に使う）。
     bool IsDescendantOf(std::uint32_t id, std::uint32_t ancestorId) const;
 
@@ -105,10 +146,12 @@ public:
     bool GetMainCameraProjection(float aspect, Core::Mat4& outView,
                                  Core::Mat4& outProjection) const;
 
-    // ゲーム実行中の更新（Rotatorなど）。エディタの編集モードでは呼ばない。
+    // ゲーム実行中の更新（Rotator、物理）。エディタの編集モードでは呼ばない。
     void Update(float deltaTime);
+    // 直近のUpdateで発生した衝突イベント（スクリプトへの通知用）。
+    const std::vector<CollisionEvent>& GetCollisionEvents() const { return m_collisionEvents; }
 
-    // JSON形式で保存・読み込みする（形式バージョン3。旧バージョンも読める）。
+    // JSON形式で保存・読み込みする（形式バージョン4。旧バージョンも読める）。
     std::string Serialize() const;
     bool Deserialize(const std::string& jsonText);
 
@@ -116,8 +159,14 @@ public:
     void CreateDefaultScene();
 
 private:
+    // 物理ステップ（重力・移動・衝突解決・イベント収集）。
+    void StepPhysics(float deltaTime);
+
     std::vector<Entity> m_entities;
     std::uint32_t m_nextId = 1;
+    std::vector<CollisionEvent> m_collisionEvents;
+    // 接触中のペア（接触開始イベントの重複防止用）。
+    std::set<std::pair<std::uint32_t, std::uint32_t>> m_activePairs;
 };
 
 } // namespace MuDX::Engine

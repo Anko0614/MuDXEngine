@@ -22,7 +22,9 @@ UnityやUnrealのように、エディタでシーンを作り、ゲームとし
 ## エディタの使い方
 
 - **Hierarchy**: エンティティの階層ツリー。クリックで選択、Deleteキーで削除。シーン名もここで変更
-- **Inspector**: 選択中エンティティの名前・親・位置/回転/拡大・メッシュ・スプライト・色・ライト・カメラ・Rotatorを編集。コンポーネントの追加・削除もここ。カメラは平行投影（2D用）にも切り替え可能
+- **Inspector**: 選択中エンティティの名前・親・位置/回転/拡大・メッシュ・スプライト・色・ライト・カメラ・Rotator・Collider・Rigidbody・Scriptを編集。コンポーネントの追加・削除もここ。カメラは平行投影（2D用）にも切り替え可能
+- **物理**: Collider（Box/Sphere、トリガー可）と Rigidbody（重力・速度・反発）を付けると、Play中に落下・衝突・押し戻しが働く。選択中のコライダ形状は緑（トリガーは水色）の枠で表示。初期シーンの Ball が落下して跳ねる
+- **スクリプト**: Luaスクリプトでゲームロジックを書ける。Inspectorの Script から「Create Script」で雛形を作成し「Open Script」で編集。`on_start` / `on_update(dt)` / `on_collision(other)` / `on_trigger(other)`、`self:move()` `self:set_velocity()`、`input.is_key_down("W")`、`log()` などが使える。サンプル: `samples/player_move.lua`（WASD移動＋ジャンプ）、`samples/spin_collect.lua`（回転コイン）
 - **Viewport**: 中央のシーンビュー（レンダーターゲット表示）。左クリックで選択、W/E/Rキーでギズモ（移動・回転・拡大）を切り替えてドラッグ編集、右マウスを押しながらWASD/QEで飛行（Shiftで高速）、中マウスドラッグで平行移動、ホイールで前後移動。左上の「2D」チェックで2D表示（平行投影の正面ビュー、ドラッグでパン、ホイールでズーム）に切り替え
 - **スプライト**: GameObject > Create Sprite、または画像アセットをHierarchyへドロップして配置。Inspectorでテクスチャ・色（透明度含む）・大きさ・反転・重なり順（Sorting Order）を編集
 - **Project**: シーンフォルダ配下の `assets/` にあるテクスチャとOBJモデルを一覧表示。ドラッグ＆ドロップで配置・適用、ダブルクリックでも適用
@@ -86,12 +88,14 @@ third_party/
   ドラッグ＆ドロップ、ビルド出力へのアセット同梱
 - E3: レンダーターゲットViewport、2D表示モード、スプライトコンポーネント、
   カメラの平行投影（シーンJSON形式 v3）
+- E4: 当たり判定・簡易物理（Collider / Rigidbody）、Luaスクリプト
+  （シーンJSON形式 v4）
 
-サンプルアセット（`samples/`）: cube.obj、pyramid.obj。
+サンプルアセット（`samples/`）: cube.obj、pyramid.obj、player_move.lua、spin_collect.lua。
 テクスチャは `python samples/make_sample_textures.py` で checker_red.png / gradient.png / sprite_circle.png を生成できます。
 Projectパネルの「Import Asset...」から取り込んで試せます。
 
 ## 今後の候補
 
-- 当たり判定・簡易物理、スクリプト
 - Undo / Redo
+- プロジェクト形式と配布整備
