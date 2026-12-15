@@ -43,7 +43,10 @@ int Engine::Run(const UpdateCallback& update, const RenderCallback& render) {
         // 入力状態をフレームの最初に取り込む。「押された瞬間」の判定はこのフレーム内で有効。
         m_input.Update();
 
-        if (m_input.IsKeyDown(Platform::Key::Escape)) {
+        if (m_exitRequested) {
+            break;
+        }
+        if (m_config.exitOnEscape && m_input.IsKeyDown(Platform::Key::Escape)) {
             break;
         }
         if (m_window.IsMinimized()) {
