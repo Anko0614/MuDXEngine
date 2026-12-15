@@ -1,15 +1,15 @@
 #include "../Core/Log.h"
 #include "../Engine/Engine.h"
-#include "CubeScene.h"
+#include "BreakoutScene.h"
 
-// M3: 回転する立方体と3Dカメラ。
-// WASD で移動、矢印キー / マウスドラッグで視点回転、Q/E で上下移動、Esc で終了。
+// M4a: ブロック崩し。
+// マウス / 左右キーでパドル操作、スペースキーで発射、Esc で終了。
 int main() {
     MuDX::Engine::EngineConfig config;
-    config.title = L"MuDXEngine";
+    config.title = L"MuDXEngine - Breakout";
     config.width = 1280;
     config.height = 720;
-    config.clearColor = {0.08f, 0.10f, 0.16f, 1.0f};
+    config.clearColor = {0.05f, 0.06f, 0.10f, 1.0f};
 
     MuDX::Engine::Engine engine;
     if (!engine.Initialize(config)) {
@@ -17,7 +17,7 @@ int main() {
         return 1;
     }
 
-    MuDX::App::CubeScene scene;
+    MuDX::App::BreakoutScene scene;
     if (!scene.Initialize(engine.GetGraphics(), engine.GetInput())) {
         MuDX::Core::LogError("Scene initialization failed");
         return 1;
