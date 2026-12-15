@@ -1,5 +1,7 @@
 # MuDXEngine
 
+[![Build](https://github.com/Anko0614/MuDXEngine/actions/workflows/build.yml/badge.svg)](https://github.com/Anko0614/MuDXEngine/actions/workflows/build.yml)
+
 C++20 + DirectX 11 のゲームエンジンと、そのエディタです。
 UnityやUnrealのように、エディタでシーンを作り、ゲームとしてビルドできます。
 
