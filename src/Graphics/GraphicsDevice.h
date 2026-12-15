@@ -57,6 +57,8 @@ public:
     void ClearRenderTarget(RenderTarget& target, const Core::Color& clearColor);
     // 出力先をバックバッファに戻す。
     void BindBackBuffer();
+    // 現在バインド中の深度ステンシルのステンシルだけをクリアする。
+    void ClearStencil();
 
     ID3D11Device* GetDevice() const { return m_device.Get(); }
     ID3D11DeviceContext* GetContext() const { return m_context.Get(); }

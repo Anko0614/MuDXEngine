@@ -58,9 +58,10 @@ private:
                   Graphics::Texture& texture, const Core::Color& tint, float uvRepeat,
                   D3D11_PRIMITIVE_TOPOLOGY topology, bool useSubMeshTextures = false,
                   bool transparentPass = false);
-    // メッシュを画面上で膨らませて単色で描く（選択輪郭の下地）。
+    // ステンシル方式で選択輪郭を描く（本体の内側には描かれない）。
     void DrawSelectionOutline(Mesh& mesh, const Core::Mat4& world,
-                              const Core::Mat4& viewProjection, const Core::Color& color);
+                              const Core::Mat4& viewProjection, Graphics::Texture& texture,
+                              bool useSubMeshTextures, const Core::Color& color);
     // サブメッシュのアルファ描画方式をテクスチャのアルファ統計から決める。
     // 0: 不透明、1: 切り抜き、2: 半透明ブレンド。
     int SubMeshAlphaMode(Mesh::SubMesh& subMesh, Graphics::Texture& fallbackTexture);
@@ -104,6 +105,9 @@ private:
     Graphics::IndexBuffer m_particleIndexBuffer;
     Microsoft::WRL::ComPtr<ID3D11DepthStencilState> m_spriteDepthState;
     Microsoft::WRL::ComPtr<ID3D11RasterizerState> m_spriteRasterizerState;
+    Microsoft::WRL::ComPtr<ID3D11DepthStencilState> m_stencilMaskState;
+    Microsoft::WRL::ComPtr<ID3D11DepthStencilState> m_stencilOutlineState;
+    Microsoft::WRL::ComPtr<ID3D11BlendState> m_noColorBlendState;
     Core::Mat4 m_currentView;
     Core::Mat4 m_currentProjection;
 
