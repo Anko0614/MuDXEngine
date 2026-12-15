@@ -1,8 +1,9 @@
 #include "../Core/Log.h"
 #include "../Engine/Engine.h"
-#include "TriangleScene.h"
+#include "SpriteScene.h"
 
-// M1: 回転する三角形を描画する。
+// M2: スプライト表示とキーボード入力。
+// 矢印キー / WASD で移動、Q/E で回転、Esc で終了。
 int main() {
     MuDX::Engine::EngineConfig config;
     config.title = L"MuDXEngine";
@@ -16,8 +17,8 @@ int main() {
         return 1;
     }
 
-    MuDX::App::TriangleScene scene;
-    if (!scene.Initialize(engine.GetGraphics())) {
+    MuDX::App::SpriteScene scene;
+    if (!scene.Initialize(engine.GetGraphics(), engine.GetInput())) {
         MuDX::Core::LogError("Scene initialization failed");
         return 1;
     }
