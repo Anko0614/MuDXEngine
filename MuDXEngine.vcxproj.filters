@@ -36,8 +36,20 @@
     <ClCompile Include="src\Graphics\GraphicsDevice.cpp">
       <Filter>src\Graphics</Filter>
     </ClCompile>
+    <ClCompile Include="src\App\SpriteScene.cpp">
+      <Filter>src\App</Filter>
+    </ClCompile>
     <ClCompile Include="src\Graphics\Shader.cpp">
       <Filter>src\Graphics</Filter>
+    </ClCompile>
+    <ClCompile Include="src\Graphics\SpriteBatch.cpp">
+      <Filter>src\Graphics</Filter>
+    </ClCompile>
+    <ClCompile Include="src\Graphics\Texture.cpp">
+      <Filter>src\Graphics</Filter>
+    </ClCompile>
+    <ClCompile Include="src\Platform\Input.cpp">
+      <Filter>src\Platform</Filter>
     </ClCompile>
     <ClCompile Include="src\Platform\Window.cpp">
       <Filter>src\Platform</Filter>
@@ -62,8 +74,20 @@
     <ClInclude Include="src\Graphics\GraphicsDevice.h">
       <Filter>src\Graphics</Filter>
     </ClInclude>
+    <ClInclude Include="src\App\SpriteScene.h">
+      <Filter>src\App</Filter>
+    </ClInclude>
     <ClInclude Include="src\Graphics\Shader.h">
       <Filter>src\Graphics</Filter>
+    </ClInclude>
+    <ClInclude Include="src\Graphics\SpriteBatch.h">
+      <Filter>src\Graphics</Filter>
+    </ClInclude>
+    <ClInclude Include="src\Graphics\Texture.h">
+      <Filter>src\Graphics</Filter>
+    </ClInclude>
+    <ClInclude Include="src\Platform\Input.h">
+      <Filter>src\Platform</Filter>
     </ClInclude>
     <ClInclude Include="src\Platform\Window.h">
       <Filter>src\Platform</Filter>
