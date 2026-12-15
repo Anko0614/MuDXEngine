@@ -99,19 +99,6 @@ bool GraphicsDevice::Initialize(HWND hwnd, std::uint32_t width, std::uint32_t he
 }
 
 bool GraphicsDevice::CreateRenderTargets() {
-    Microsoft::WRL::ComPtr<ID3D11Texture2D> backBuffer;
-    HRESULT hr = m_swapChain->GetBuffer(0, IID_PPV_ARGS(&backBuffer));
-    if (FAILED(hr)) {
-        Core::LogError("SwapChain GetBuffer failed");
-        return false;
-    }
-
-    hr = m_device->CreateRenderTargetView(backBuffer.Get(), nullptr, &m_renderTargetView);
-    if (FAILED(hr)) {
-        Core::LogError("CreateRenderTargetView failed");
-        return false;
-    }
-
     // 3D描画用の深度バッファ（M1以降で使う）。
     D3D11_TEXTURE2D_DESC depthDesc{};
     depthDesc.Width = m_width;
@@ -125,7 +112,7 @@ bool GraphicsDevice::CreateRenderTargets() {
     depthDesc.BindFlags = D3D11_BIND_DEPTH_STENCIL;
 
     Microsoft::WRL::ComPtr<ID3D11Texture2D> depthBuffer;
-    hr = m_device->CreateTexture2D(&depthDesc, nullptr, &depthBuffer);
+    HRESULT hr = m_device->CreateTexture2D(&depthDesc, nullptr, &depthBuffer);
     if (FAILED(hr)) {
         Core::LogError("CreateTexture2D (depth) failed");
         return false;
@@ -137,6 +124,49 @@ bool GraphicsDevice::CreateRenderTargets() {
         return false;
     }
 
+    // 描画ターゲット（バックバッファ）はフレームごとに取得する。
+    return AcquireCurrentRenderTarget();
+}
+
+bool GraphicsDevice::AcquireCurrentRenderTarget() {
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> backBuffer;
+    HRESULT hr = m_swapChain->GetBuffer(0, IID_PPV_ARGS(&backBuffer));
+    if (FAILED(hr)) {
+        if (!m_renderTargetErrorLogged) {
+            Core::LogError("SwapChain GetBuffer failed");
+            m_renderTargetErrorLogged = true;
+        }
+        return false;
+    }
+
+    // バッファごとに作ったビューを再利用する（バッファは2枚で交互に入れ替わる）。
+    for (const RenderTargetEntry& entry : m_renderTargetCache) {
+        if (entry.texture.Get() == backBuffer.Get()) {
+            m_renderTargetView = entry.view;
+            BindRenderTarget();
+            m_renderTargetErrorLogged = false;
+            return true;
+        }
+    }
+
+    Microsoft::WRL::ComPtr<ID3D11RenderTargetView> view;
+    hr = m_device->CreateRenderTargetView(backBuffer.Get(), nullptr, &view);
+    if (FAILED(hr)) {
+        if (!m_renderTargetErrorLogged) {
+            Core::LogError("CreateRenderTargetView failed");
+            m_renderTargetErrorLogged = true;
+        }
+        return false;
+    }
+
+    m_renderTargetCache.push_back(RenderTargetEntry{backBuffer, view});
+    m_renderTargetView = view;
+    BindRenderTarget();
+    m_renderTargetErrorLogged = false;
+    return true;
+}
+
+void GraphicsDevice::BindRenderTarget() {
     m_context->OMSetRenderTargets(1, m_renderTargetView.GetAddressOf(), m_depthStencilView.Get());
 
     D3D11_VIEWPORT viewport{};
@@ -147,8 +177,6 @@ bool GraphicsDevice::CreateRenderTargets() {
     viewport.MinDepth = 0.0f;
     viewport.MaxDepth = 1.0f;
     m_context->RSSetViewports(1, &viewport);
-
-    return true;
 }
 
 void GraphicsDevice::ReleaseRenderTargets() {
@@ -156,6 +184,8 @@ void GraphicsDevice::ReleaseRenderTargets() {
         m_context->OMSetRenderTargets(0, nullptr, nullptr);
     }
     m_renderTargetView.Reset();
+    // キャッシュがバックバッファへの参照を持つため、ResizeBuffers の前に手放す。
+    m_renderTargetCache.clear();
     m_depthStencilView.Reset();
 }
 
@@ -181,6 +211,12 @@ void GraphicsDevice::Resize(std::uint32_t width, std::uint32_t height) {
 }
 
 void GraphicsDevice::BeginFrame(const Core::Color& clearColor) {
+    // フリップモデルでは Present のたびにバックバッファが入れ替わる。
+    // 初期化時に取得したビューを使い続けると、表示されていないバッファへ
+    // 描き続けて画面が真っ黒になるため、フレームごとに取得し直す。
+    if (!AcquireCurrentRenderTarget()) {
+        return;
+    }
     const float color[4] = {clearColor.r, clearColor.g, clearColor.b, clearColor.a};
     m_context->ClearRenderTargetView(m_renderTargetView.Get(), color);
     m_context->ClearDepthStencilView(
