@@ -103,6 +103,10 @@ Core::Vec2 BreakoutScene::BrickPosition(int col, int row) const {
     return {x, y};
 }
 
+void BreakoutScene::Reset() {
+    ResetGame();
+}
+
 void BreakoutScene::ResetGame() {
     m_score = 0;
     m_lives = 3;
