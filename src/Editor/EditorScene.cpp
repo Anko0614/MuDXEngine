@@ -277,6 +277,7 @@ bool EditorScene::Initialize(Engine::Engine& engine) {
     engine.GetGraphics().CreateRenderTarget(m_viewportTarget, 1280, 720);
     m_scene.CreateDefaultScene();
     m_savedJson = m_scene.Serialize();
+    ResetUndoHistory();
     RefreshAssetBaseDirectory();
     m_editorCamera.SetPosition({6.0f, 5.0f, -8.0f});
     m_editorCamera.SetYawPitch(-0.64f, -0.46f);
@@ -570,6 +571,100 @@ void EditorScene::FrameUpdate(float deltaTime) {
         m_scene.DestroyEntity(m_selectedId);
         m_selectedId = 0;
     }
+
+    // 編集ショートカット（文字入力中はImGui側の操作を優先する）。
+    if (!io.WantTextInput) {
+        const bool ctrl = input.IsKeyDown(Platform::Key::LeftControl) ||
+                          input.IsKeyDown(Platform::Key::RightControl);
+        const bool shift = input.IsKeyDown(Platform::Key::LeftShift) ||
+                           input.IsKeyDown(Platform::Key::RightShift);
+        if (ctrl && input.IsKeyPressed(Platform::Key::Z)) {
+            if (shift) {
+                Redo();
+            } else {
+                Undo();
+            }
+        }
+        if (ctrl && input.IsKeyPressed(Platform::Key::Y)) {
+            Redo();
+        }
+        if (ctrl && input.IsKeyPressed(Platform::Key::S)) {
+            SaveScene(false);
+        }
+        if (ctrl && input.IsKeyPressed(Platform::Key::D)) {
+            DuplicateSelected();
+        }
+    }
+}
+
+void EditorScene::Undo() {
+    if (m_playing || m_undoStack.empty()) {
+        return;
+    }
+    m_redoStack.push_back(m_scene.Serialize());
+    const std::string json = m_undoStack.back();
+    m_undoStack.pop_back();
+    if (m_scene.Deserialize(json)) {
+        m_lastEditJson = json;
+        if (m_selectedId != 0 && !m_scene.FindEntity(m_selectedId)) {
+            m_selectedId = 0;
+        }
+        Core::LogInfo("Editor: undo");
+    }
+}
+
+void EditorScene::Redo() {
+    if (m_playing || m_redoStack.empty()) {
+        return;
+    }
+    m_undoStack.push_back(m_scene.Serialize());
+    const std::string json = m_redoStack.back();
+    m_redoStack.pop_back();
+    if (m_scene.Deserialize(json)) {
+        m_lastEditJson = json;
+        if (m_selectedId != 0 && !m_scene.FindEntity(m_selectedId)) {
+            m_selectedId = 0;
+        }
+        Core::LogInfo("Editor: redo");
+    }
+}
+
+void EditorScene::CommitUndoIfChanged() {
+    if (m_playing) {
+        return;
+    }
+    // ドラッグ中（Inspectorの数値ドラッグ、ギズモ操作、文字入力）は確定を待つ。
+    // 離した時点で1回だけ履歴に積むことで、1操作=1Undoになる。
+    if (ImGui::IsAnyItemActive() || ImGuizmo::IsUsingAny()) {
+        return;
+    }
+    const std::string current = m_scene.Serialize();
+    if (current == m_lastEditJson) {
+        return;
+    }
+    m_undoStack.push_back(m_lastEditJson);
+    if (m_undoStack.size() > 100) {
+        m_undoStack.erase(m_undoStack.begin());
+    }
+    m_redoStack.clear();
+    m_lastEditJson = current;
+}
+
+void EditorScene::ResetUndoHistory() {
+    m_undoStack.clear();
+    m_redoStack.clear();
+    m_lastEditJson = m_scene.Serialize();
+}
+
+void EditorScene::DuplicateSelected() {
+    if (m_playing || m_selectedId == 0) {
+        return;
+    }
+    const std::uint32_t newId = m_scene.DuplicateEntity(m_selectedId);
+    if (newId != 0) {
+        m_selectedId = newId;
+        Core::LogInfo("Editor: entity duplicated");
+    }
 }
 
 void EditorScene::Update(float deltaTime) {
@@ -636,6 +731,7 @@ void EditorScene::NewScene() {
     m_selectedId = 0;
     m_scenePath.clear();
     m_savedJson = m_scene.Serialize();
+    ResetUndoHistory();
     RefreshAssetBaseDirectory();
     Core::LogInfo("Editor: new scene created");
 }
@@ -658,6 +754,7 @@ void EditorScene::OpenSceneFile(const std::wstring& path) {
     m_scenePath = path;
     m_savedJson = m_scene.Serialize();
     m_selectedId = 0;
+    ResetUndoHistory();
     RefreshAssetBaseDirectory();
     Core::LogInfo("Editor: scene loaded");
 }
@@ -929,6 +1026,7 @@ void EditorScene::BuildGame() {
 void EditorScene::StartPlay() {
     namespace fs = std::filesystem;
     m_playSnapshot = m_scene.Serialize();
+    m_lastEditJson = m_playSnapshot;
     m_playing = true;
     // 現在のシーンの相対パスを覚えておく（Scene.Reload と遷移の基準）。
     m_playScenePath.clear();
@@ -947,6 +1045,7 @@ void EditorScene::StartPlay() {
 void EditorScene::StopPlay() {
     m_scriptSystem.Stop();
     m_scene.Deserialize(m_playSnapshot);
+    m_lastEditJson = m_playSnapshot;
     m_playing = false;
     if (m_selectedId != 0 && !m_scene.FindEntity(m_selectedId)) {
         m_selectedId = 0;
@@ -1288,6 +1387,25 @@ void EditorScene::DrawMenuBar() {
             if (ImGui::MenuItem("Exit")) {
                 m_engine->RequestExit();
             }
+            ImGui::EndMenu();
+        }
+        if (ImGui::BeginMenu("Edit")) {
+            ImGui::BeginDisabled(m_playing);
+            if (ImGui::MenuItem("Undo", "Ctrl+Z", false, !m_undoStack.empty())) {
+                Undo();
+            }
+            if (ImGui::MenuItem("Redo", "Ctrl+Y", false, !m_redoStack.empty())) {
+                Redo();
+            }
+            ImGui::Separator();
+            if (ImGui::MenuItem("Duplicate", "Ctrl+D", false, m_selectedId != 0)) {
+                DuplicateSelected();
+            }
+            if (ImGui::MenuItem("Delete", "Del", false, m_selectedId != 0)) {
+                m_scene.DestroyEntity(m_selectedId);
+                m_selectedId = 0;
+            }
+            ImGui::EndDisabled();
             ImGui::EndMenu();
         }
         if (ImGui::BeginMenu("GameObject")) {
@@ -2006,6 +2124,7 @@ void EditorScene::Render() {
     DrawConsolePanel();
     DrawResultPopup();
 
+    CommitUndoIfChanged();
     UpdateWindowTitle();
 
     ImGui::Render();

@@ -35,6 +35,8 @@ enum class Key {
     Num3,
     F1,
     M,
+    Z,
+    Y,
     LeftShift,
     RightShift,
     LeftControl,

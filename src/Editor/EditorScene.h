@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 #include "../Engine/Camera.h"
 #include "../Engine/Engine.h"
@@ -86,6 +87,14 @@ private:
     void StopPlay();
     void ShowResult(const std::string& title, const std::string& message);
 
+    // Undo/Redo（シーンJSONスナップショット方式）。
+    void Undo();
+    void Redo();
+    // 編集が確定していたら（ドラッグ中でなければ）履歴へ積む。
+    void CommitUndoIfChanged();
+    void ResetUndoHistory();
+    void DuplicateSelected();
+
     Engine::Engine* m_engine = nullptr;
     Engine::Scene m_scene;
     Engine::SceneRenderer m_sceneRenderer;
@@ -119,6 +128,11 @@ private:
     std::wstring m_projectPath; // project.json のパス（空ならプロジェクト未オープン）
     Engine::ProjectSettings m_projectSettings;
     std::string m_playScenePath; // Play中の現在シーン（プロジェクト基準の相対パス）
+
+    // Undo/Redo履歴（シーンJSONのスナップショット）。
+    std::vector<std::string> m_undoStack;
+    std::vector<std::string> m_redoStack;
+    std::string m_lastEditJson; // 最後に確定した編集状態
     std::string m_lastTitle;
 
     bool m_popupRequested = false;

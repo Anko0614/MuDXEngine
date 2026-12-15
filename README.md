@@ -31,7 +31,8 @@ UnityやUnrealのように、エディタでシーンを作り、ゲームとし
 - **Console**: エンジンのログとFPS
 - **Play / Stop**: メニューバーのボタンでゲーム再生。メインカメラ視点で動き、Stopで編集状態に戻る。Play中のシーン遷移（`Scene.Load`）もここで確認できる
 - **File > New Project... / Open Project...**: プロジェクト（`project.json` + `scenes/` + `assets/`）を作成・開く。ゲームの名前・開始シーン・ウィンドウサイズは `project.json` に保存される。開始シーンは「File > Set Current Scene as Start Scene」で変更できる
-- **File > Save Scene**: シーンをJSONファイルに保存（Ctrl+Sは未対応）
+- **File > Save Scene**: シーンをJSONファイルに保存（Ctrl+Sでも保存できる）
+- **Edit**: Undo（Ctrl+Z）/ Redo（Ctrl+Y、Ctrl+Shift+Z）で編集を戻す・やり直す。ドラッグ操作は離した時点で1回分として記録される。Duplicate（Ctrl+D）で選択エンティティを子孫ごと複製、Deleteキーで削除
 - **File > Build Game...**: 出力フォルダを選ぶと、ゲーム実行ファイルとシーン・アセットが出力される。プロジェクトを開いている場合は `project.json` と全シーンが同梱され、開始シーンから起動する
 
 プロジェクトのフォルダ構成:

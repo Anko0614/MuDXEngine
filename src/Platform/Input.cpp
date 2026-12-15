@@ -134,6 +134,8 @@ int Input::KeyToVirtualKey(Key key) {
     case Key::Num3: return '3';
     case Key::F1: return VK_F1;
     case Key::M: return 'M';
+    case Key::Z: return 'Z';
+    case Key::Y: return 'Y';
     case Key::LeftShift: return VK_LSHIFT;
     case Key::RightShift: return VK_RSHIFT;
     case Key::LeftControl: return VK_LCONTROL;

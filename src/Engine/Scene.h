@@ -123,6 +123,8 @@ public:
     Entity& CreateEntity(const std::string& name, std::uint32_t parentId = 0);
     // エンティティとその子孫を削除する。
     void DestroyEntity(std::uint32_t id);
+    // エンティティを子孫ごと複製し、新しいルートのIDを返す（見つからなければ0）。
+    std::uint32_t DuplicateEntity(std::uint32_t id);
     void Clear();
 
     Entity* FindEntity(std::uint32_t id);
