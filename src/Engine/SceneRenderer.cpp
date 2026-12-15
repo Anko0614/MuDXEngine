@@ -29,7 +29,8 @@ struct SceneConstants {
     Core::Color lightDirection; // xyz: 光源への方向、w: 強さ
     Core::Color lightColor;
     float uvRepeat;
-    float padding[3];
+    float alphaCutout; // 1でテクスチャのアルファ切り抜き有効
+    float padding[2];
 };
 
 constexpr const char* kShaderSource = R"(
@@ -41,7 +42,8 @@ cbuffer Scene : register(b0)
     float4 lightDirection;
     float4 lightColor;
     float uvRepeat;
-    float3 padding;
+    float alphaCutout;
+    float2 padding;
 };
 
 Texture2D meshTexture : register(t0);
@@ -73,12 +75,18 @@ VSOutput VSMain(VSInput input)
     return output;
 }
 
-float4 PSMain(VSOutput input) : SV_TARGET
+float4 PSMain(VSOutput input, bool isFrontFace : SV_IsFrontFace) : SV_TARGET
 {
+    float4 texColor = meshTexture.Sample(meshSampler, input.uv);
+    if (alphaCutout > 0.5f && texColor.a < 0.5f) {
+        discard;
+    }
     float3 normal = normalize(input.normal);
+    if (!isFrontFace) {
+        normal = -normal; // 両面描画時に裏面の法線を反転する
+    }
     float diffuse = max(dot(normal, normalize(lightDirection.xyz)), 0.0f);
     float3 lighting = 0.35f + lightColor.rgb * diffuse * lightDirection.w * 0.65f;
-    float4 texColor = meshTexture.Sample(meshSampler, input.uv);
     return float4(texColor.rgb * input.color.rgb * tint.rgb * lighting,
                   texColor.a * input.color.a * tint.a);
 }
@@ -592,7 +600,8 @@ void SceneRenderer::DrawMesh(Mesh& mesh, const Core::Mat4& world, const Core::Ma
     constants.mvp = Core::Mat4Multiply(world, viewProjection);
     constants.tint = tint;
     constants.uvRepeat = uvRepeat;
-    constants.padding[0] = constants.padding[1] = constants.padding[2] = 0.0f;
+    constants.alphaCutout = 0.0f;
+    constants.padding[0] = constants.padding[1] = 0.0f;
     // ライト定数は Render() がシーンから設定した現在値を使う。
     constants.lightDirection = m_lightDirection;
     constants.lightColor = m_lightColor;
@@ -612,8 +621,13 @@ void SceneRenderer::DrawMesh(Mesh& mesh, const Core::Mat4& world, const Core::Ma
             }
             ID3D11ShaderResourceView* view = subTexture->GetView();
             context->PSSetShaderResources(0, 1, &view);
+            // アルファ切り抜き（髪など）は両面描画＋discardで描く。
+            constants.alphaCutout = subMesh.alphaCutout ? 1.0f : 0.0f;
+            m_constantBuffer.Update(context, &constants, sizeof(constants));
+            context->RSSetState(subMesh.alphaCutout ? m_spriteRasterizerState.Get() : nullptr);
             context->DrawIndexed(subMesh.indexCount, subMesh.indexOffset, 0);
         }
+        context->RSSetState(nullptr);
         return;
     }
     ID3D11ShaderResourceView* view = texture.GetView();
@@ -1084,6 +1098,7 @@ SceneRenderer::Mesh& SceneRenderer::GetModelMesh(const std::string& relativePath
         Mesh::SubMesh subMesh;
         subMesh.indexOffset = modelSubMesh.indexOffset;
         subMesh.indexCount = modelSubMesh.indexCount;
+        subMesh.alphaCutout = modelSubMesh.alphaCutout;
         if (!modelSubMesh.texture.embedded.empty()) {
             if (subMesh.embeddedTexture.LoadFromMemory(m_graphics->GetDevice(),
                                                        modelSubMesh.texture.embedded.data(),

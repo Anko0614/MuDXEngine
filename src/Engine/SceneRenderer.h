@@ -44,6 +44,7 @@ private:
             std::string texturePath;           // アセット基準の相対パス
             Graphics::Texture embeddedTexture; // FBX埋め込みテクスチャ
             bool hasEmbeddedTexture = false;
+            bool alphaCutout = false; // アルファ切り抜き＋両面描画
         };
         Graphics::VertexBuffer vertexBuffer;
         Graphics::IndexBuffer indexBuffer;
