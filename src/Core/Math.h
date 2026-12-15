@@ -25,7 +25,21 @@ struct Vec3 {
     Vec3 operator-(Vec3 rhs) const { return {x - rhs.x, y - rhs.y, z - rhs.z}; }
     Vec3 operator*(float s) const { return {x * s, y * s, z * s}; }
     float Length() const { return std::sqrt(x * x + y * y + z * z); }
+    Vec3 Normalized() const {
+        const float length = Length();
+        return length > 0.0f ? (*this) * (1.0f / length) : Vec3{};
+    }
 };
+
+// 内積。2つのベクトルの向きの近さを表す。
+inline float Vec3Dot(Vec3 a, Vec3 b) {
+    return a.x * b.x + a.y * b.y + a.z * b.z;
+}
+
+// 外積。2つのベクトルに直交するベクトルを返す。
+inline Vec3 Vec3Cross(Vec3 a, Vec3 b) {
+    return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x};
+}
 
 // RGBAカラー。各成分は 0.0〜1.0。
 struct Color {
@@ -107,6 +121,50 @@ inline Mat4 Mat4OrthographicLH(float width, float height, float nearZ, float far
     result.m[1][1] = 2.0f / height;
     result.m[2][2] = 1.0f / (farZ - nearZ);
     result.m[3][2] = -nearZ / (farZ - nearZ);
+    return result;
+}
+
+// X軸まわりの回転行列。角度はラジアン。
+inline Mat4 Mat4RotationX(float radians) {
+    const float c = std::cos(radians);
+    const float s = std::sin(radians);
+    Mat4 result{};
+    result.m[1][1] = c;
+    result.m[1][2] = s;
+    result.m[2][1] = -s;
+    result.m[2][2] = c;
+    return result;
+}
+
+// 拡大縮小行列。
+inline Mat4 Mat4Scaling(float x, float y, float z) {
+    Mat4 result{};
+    result.m[0][0] = x;
+    result.m[1][1] = y;
+    result.m[2][2] = z;
+    return result;
+}
+
+// カメラのビュー行列（左手座標系）。
+// eye の位置から target を向き、up を上方向とする。
+inline Mat4 Mat4LookAtLH(Vec3 eye, Vec3 target, Vec3 up) {
+    const Vec3 zAxis = (target - eye).Normalized();
+    const Vec3 xAxis = Vec3Cross(up, zAxis).Normalized();
+    const Vec3 yAxis = Vec3Cross(zAxis, xAxis);
+
+    Mat4 result{};
+    result.m[0][0] = xAxis.x;
+    result.m[0][1] = yAxis.x;
+    result.m[0][2] = zAxis.x;
+    result.m[1][0] = xAxis.y;
+    result.m[1][1] = yAxis.y;
+    result.m[1][2] = zAxis.y;
+    result.m[2][0] = xAxis.z;
+    result.m[2][1] = yAxis.z;
+    result.m[2][2] = zAxis.z;
+    result.m[3][0] = -Vec3Dot(xAxis, eye);
+    result.m[3][1] = -Vec3Dot(yAxis, eye);
+    result.m[3][2] = -Vec3Dot(zAxis, eye);
     return result;
 }
 
