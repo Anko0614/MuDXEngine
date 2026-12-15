@@ -84,7 +84,8 @@ third_party/
 - E2: ギズモ（ImGuizmo）、テクスチャ / OBJモデル読み込み、Projectパネルと
   ドラッグ＆ドロップ、ビルド出力へのアセット同梱
 
-サンプルアセット（`samples/`）: cube.obj、pyramid.obj、checker_red.png、gradient.png。
+サンプルアセット（`samples/`）: cube.obj、pyramid.obj。
+テクスチャは `python samples/make_sample_textures.py` で checker_red.png / gradient.png を生成できます。
 Projectパネルの「Import Asset...」から取り込んで試せます。
 
 ## 今後の候補
