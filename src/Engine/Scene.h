@@ -18,6 +18,7 @@ enum class MeshType {
     Plane,
     Cylinder,
     Sphere,
+    Custom, // OBJモデルファイル（modelPath）
 };
 
 struct TransformComponent {
@@ -31,6 +32,8 @@ struct MeshRendererComponent {
     Core::Color color{1.0f, 1.0f, 1.0f, 1.0f};
     bool checkerTexture = false; // 市松模様テクスチャを使うか
     float uvRepeat = 1.0f;
+    std::string texturePath; // テクスチャ画像の相対パス（空なら色のみ）
+    std::string modelPath;   // OBJモデルの相対パス（Custom時のみ）
 };
 
 struct LightComponent {

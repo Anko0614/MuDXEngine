@@ -16,7 +16,9 @@ Json Vec3ToJson(Core::Vec3 v) {
 }
 
 Core::Vec3 Vec3FromJson(const Json& json, Core::Vec3 fallback) {
-    if (!json.is_array() || json.size() < 3) {
+    // 型が合わない値で例外にならないよう、数値であることを確認してから読む。
+    if (!json.is_array() || json.size() < 3 || !json[0].is_number() || !json[1].is_number() ||
+        !json[2].is_number()) {
         return fallback;
     }
     return {json[0].get<float>(), json[1].get<float>(), json[2].get<float>()};
@@ -27,7 +29,8 @@ Json ColorToJson(Core::Color c) {
 }
 
 Core::Color ColorFromJson(const Json& json, Core::Color fallback) {
-    if (!json.is_array() || json.size() < 4) {
+    if (!json.is_array() || json.size() < 4 || !json[0].is_number() || !json[1].is_number() ||
+        !json[2].is_number() || !json[3].is_number()) {
         return fallback;
     }
     return {json[0].get<float>(), json[1].get<float>(), json[2].get<float>(), json[3].get<float>()};
@@ -39,6 +42,7 @@ const char* MeshTypeToString(MeshType type) {
     case MeshType::Plane: return "Plane";
     case MeshType::Cylinder: return "Cylinder";
     case MeshType::Sphere: return "Sphere";
+    case MeshType::Custom: return "Custom";
     }
     return "Cube";
 }
@@ -47,6 +51,7 @@ MeshType MeshTypeFromString(const std::string& text) {
     if (text == "Plane") return MeshType::Plane;
     if (text == "Cylinder") return MeshType::Cylinder;
     if (text == "Sphere") return MeshType::Sphere;
+    if (text == "Custom") return MeshType::Custom;
     return MeshType::Cube;
 }
 
@@ -62,11 +67,12 @@ Entity& Scene::CreateEntity(const std::string& name, std::uint32_t parentId) {
 }
 
 void Scene::DestroyEntity(std::uint32_t id) {
-    // 子孫を集めてから一括で消す。
+    // 子孫を集めてから一括で消す。循環した親子関係でも無限に増えないよう重複を防ぐ。
     std::vector<std::uint32_t> toRemove{id};
     for (std::size_t i = 0; i < toRemove.size(); ++i) {
         for (const Entity& entity : m_entities) {
-            if (entity.parentId == toRemove[i]) {
+            if (entity.parentId == toRemove[i] &&
+                std::find(toRemove.begin(), toRemove.end(), entity.id) == toRemove.end()) {
                 toRemove.push_back(entity.id);
             }
         }
@@ -100,16 +106,29 @@ const Entity* Scene::FindEntity(std::uint32_t id) const {
 }
 
 Core::Mat4 Scene::GetWorldMatrix(const Entity& entity) const {
-    Core::Mat4 local = Core::Mat4ComposeTRS(entity.transform.position, entity.transform.rotation,
-                                            entity.transform.scale);
-    if (entity.parentId == 0) {
-        return local;
+    // 親を辿ってローカル行列を集め、ルート側から順に合成する。
+    // 再帰にしないことで、循環した親子関係でも無限ループにならない。
+    std::vector<Core::Mat4> locals;
+    std::vector<std::uint32_t> visited;
+    const Entity* current = &entity;
+    while (current) {
+        if (std::find(visited.begin(), visited.end(), current->id) != visited.end()) {
+            break; // 循環を検出したらそこで打ち切る
+        }
+        visited.push_back(current->id);
+        locals.push_back(Core::Mat4ComposeTRS(current->transform.position,
+                                              current->transform.rotation,
+                                              current->transform.scale));
+        if (current->parentId == 0) {
+            break;
+        }
+        current = FindEntity(current->parentId);
     }
-    const Entity* parent = FindEntity(entity.parentId);
-    if (!parent) {
-        return local;
+    Core::Mat4 world = Core::Mat4Identity();
+    for (auto it = locals.rbegin(); it != locals.rend(); ++it) {
+        world = Core::Mat4Multiply(*it, world);
     }
-    return Core::Mat4Multiply(local, GetWorldMatrix(*parent));
+    return world;
 }
 
 Core::Vec3 Scene::GetWorldPosition(const Entity& entity) const {
@@ -175,7 +194,7 @@ void Scene::Update(float deltaTime) {
 
 std::string Scene::Serialize() const {
     Json root;
-    root["version"] = 1;
+    root["version"] = 2;
     root["name"] = name;
     root["entities"] = Json::array();
 
@@ -193,6 +212,8 @@ std::string Scene::Serialize() const {
                 {"color", ColorToJson(entity.meshRenderer->color)},
                 {"checker", entity.meshRenderer->checkerTexture},
                 {"uvRepeat", entity.meshRenderer->uvRepeat},
+                {"texture", entity.meshRenderer->texturePath},
+                {"model", entity.meshRenderer->modelPath},
             };
         }
         if (entity.light) {
@@ -224,51 +245,101 @@ bool Scene::Deserialize(const std::string& jsonText) {
         return false;
     }
 
-    Clear();
-    name = root.value("name", std::string("Untitled"));
-
-    std::uint32_t maxId = 0;
-    if (root.contains("entities") && root["entities"].is_array()) {
-        for (const Json& item : root["entities"]) {
-            Entity entity;
-            entity.id = item.value("id", 0u);
-            entity.name = item.value("name", std::string("Entity"));
-            entity.parentId = item.value("parent", 0u);
-            entity.transform.position = Vec3FromJson(item.value("position", Json()), {});
-            entity.transform.rotation = Vec3FromJson(item.value("rotation", Json()), {});
-            entity.transform.scale = Vec3FromJson(item.value("scale", Json()), {1.0f, 1.0f, 1.0f});
-            if (item.contains("mesh")) {
-                MeshRendererComponent mesh;
-                mesh.mesh = MeshTypeFromString(item["mesh"].value("type", std::string("Cube")));
-                mesh.color = ColorFromJson(item["mesh"].value("color", Json()), {1.0f, 1.0f, 1.0f, 1.0f});
-                mesh.checkerTexture = item["mesh"].value("checker", false);
-                mesh.uvRepeat = item["mesh"].value("uvRepeat", 1.0f);
-                entity.meshRenderer = mesh;
+    // 読み込みに失敗しても現在のシーンを壊さないよう、まず一時領域へ組み立てる。
+    // 型の合わない値などは json ライブラリが例外を投げるため、捕捉して失敗として扱う。
+    try {
+        std::vector<Entity> loaded;
+        std::uint32_t maxId = 0;
+        if (root.contains("entities") && root["entities"].is_array()) {
+            for (const Json& item : root["entities"]) {
+                Entity entity;
+                entity.id = item.value("id", 0u);
+                entity.name = item.value("name", std::string("Entity"));
+                entity.parentId = item.value("parent", 0u);
+                entity.transform.position = Vec3FromJson(item.value("position", Json()), {});
+                entity.transform.rotation = Vec3FromJson(item.value("rotation", Json()), {});
+                entity.transform.scale = Vec3FromJson(item.value("scale", Json()), {1.0f, 1.0f, 1.0f});
+                if (item.contains("mesh")) {
+                    MeshRendererComponent mesh;
+                    mesh.mesh = MeshTypeFromString(item["mesh"].value("type", std::string("Cube")));
+                    mesh.color = ColorFromJson(item["mesh"].value("color", Json()), {1.0f, 1.0f, 1.0f, 1.0f});
+                    mesh.checkerTexture = item["mesh"].value("checker", false);
+                    mesh.uvRepeat = item["mesh"].value("uvRepeat", 1.0f);
+                    mesh.texturePath = item["mesh"].value("texture", std::string{});
+                    mesh.modelPath = item["mesh"].value("model", std::string{});
+                    entity.meshRenderer = mesh;
+                }
+                if (item.contains("light")) {
+                    LightComponent light;
+                    light.color = ColorFromJson(item["light"].value("color", Json()), {1.0f, 1.0f, 1.0f, 1.0f});
+                    light.intensity = item["light"].value("intensity", 1.0f);
+                    entity.light = light;
+                }
+                if (item.contains("camera")) {
+                    CameraComponent camera;
+                    camera.fovY = item["camera"].value("fovY", 1.0471975f);
+                    camera.isMain = item["camera"].value("isMain", false);
+                    entity.camera = camera;
+                }
+                if (item.contains("rotator")) {
+                    RotatorComponent rotator;
+                    rotator.degreesPerSecond =
+                        Vec3FromJson(item["rotator"].value("degreesPerSecond", Json()), {0.0f, 90.0f, 0.0f});
+                    entity.rotator = rotator;
+                }
+                maxId = std::max(maxId, entity.id);
+                loaded.push_back(std::move(entity));
             }
-            if (item.contains("light")) {
-                LightComponent light;
-                light.color = ColorFromJson(item["light"].value("color", Json()), {1.0f, 1.0f, 1.0f, 1.0f});
-                light.intensity = item["light"].value("intensity", 1.0f);
-                entity.light = light;
-            }
-            if (item.contains("camera")) {
-                CameraComponent camera;
-                camera.fovY = item["camera"].value("fovY", 1.0471975f);
-                camera.isMain = item["camera"].value("isMain", false);
-                entity.camera = camera;
-            }
-            if (item.contains("rotator")) {
-                RotatorComponent rotator;
-                rotator.degreesPerSecond =
-                    Vec3FromJson(item["rotator"].value("degreesPerSecond", Json()), {0.0f, 90.0f, 0.0f});
-                entity.rotator = rotator;
-            }
-            maxId = std::max(maxId, entity.id);
-            m_entities.push_back(std::move(entity));
         }
+
+        // IDの重複・欠落（0）を振り直す。
+        std::vector<std::uint32_t> seenIds;
+        for (Entity& entity : loaded) {
+            if (entity.id == 0 ||
+                std::find(seenIds.begin(), seenIds.end(), entity.id) != seenIds.end()) {
+                entity.id = ++maxId;
+            }
+            seenIds.push_back(entity.id);
+        }
+
+        // 親子関係を検証する。存在しない親・自己参照・循環はルート（親なし）に落とす。
+        const auto findLoaded = [&loaded](std::uint32_t id) -> const Entity* {
+            for (const Entity& entity : loaded) {
+                if (entity.id == id) {
+                    return &entity;
+                }
+            }
+            return nullptr;
+        };
+        for (Entity& entity : loaded) {
+            if (entity.parentId == 0) {
+                continue;
+            }
+            bool valid = entity.parentId != entity.id && findLoaded(entity.parentId) != nullptr;
+            std::vector<std::uint32_t> chain{entity.id};
+            const Entity* cursor = valid ? findLoaded(entity.parentId) : nullptr;
+            while (valid && cursor) {
+                if (std::find(chain.begin(), chain.end(), cursor->id) != chain.end()) {
+                    valid = false;
+                    break;
+                }
+                chain.push_back(cursor->id);
+                cursor = cursor->parentId != 0 ? findLoaded(cursor->parentId) : nullptr;
+            }
+            if (!valid) {
+                Core::LogError("Scene deserialize: invalid parent link fixed");
+                entity.parentId = 0;
+            }
+        }
+
+        name = root.value("name", std::string("Untitled"));
+        m_entities = std::move(loaded);
+        m_nextId = maxId + 1;
+        return true;
+    } catch (const std::exception&) {
+        Core::LogError("Scene deserialize failed: invalid value types");
+        return false;
     }
-    m_nextId = maxId + 1;
-    return true;
 }
 
 void Scene::CreateDefaultScene() {

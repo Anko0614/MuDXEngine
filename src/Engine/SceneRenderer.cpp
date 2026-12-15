@@ -2,11 +2,13 @@
 
 #include <cmath>
 #include <cstdint>
+#include <filesystem>
 #include <iterator>
 #include <vector>
 
 #include "../Core/Log.h"
 #include "../Core/Math.h"
+#include "ModelLoader.h"
 
 namespace MuDX::Engine {
 
@@ -181,7 +183,8 @@ bool CreateCylinderMesh(Graphics::GraphicsDevice& graphics,
     return CreateMesh(graphics, vertices, indices, vb, ib);
 }
 
-// 球（半径0.5）。巻き方向は投影計算で前面になることを確認済み。
+// 球（半径0.5）。三角形は外側から見て時計回りになるよう並べる
+// （逆向きだと裏面カリングで表側が消え、裏返って見える）。
 bool CreateSphereMesh(Graphics::GraphicsDevice& graphics,
                       Graphics::VertexBuffer& vb, Graphics::IndexBuffer& ib) {
     constexpr int kLatSegments = 12;
@@ -212,7 +215,7 @@ bool CreateSphereMesh(Graphics::GraphicsDevice& graphics,
             vertices.push_back({b, b.Normalized(), {1.0f, 1.0f}, kWhite});
             vertices.push_back({c, c.Normalized(), {1.0f, 0.0f}, kWhite});
             vertices.push_back({d, d.Normalized(), {0.0f, 0.0f}, kWhite});
-            indices.insert(indices.end(), {base, base + 1, base + 2, base, base + 2, base + 3});
+            indices.insert(indices.end(), {base, base + 2, base + 1, base, base + 3, base + 2});
         }
     }
     return CreateMesh(graphics, vertices, indices, vb, ib);
@@ -418,10 +421,15 @@ void SceneRenderer::Render(const Scene& scene, const Core::Mat4& view, float fov
         case MeshType::Plane: mesh = &m_planeMesh; break;
         case MeshType::Cylinder: mesh = &m_cylinderMesh; break;
         case MeshType::Sphere: mesh = &m_sphereMesh; break;
+        case MeshType::Custom: mesh = &GetModelMesh(entity.meshRenderer->modelPath); break;
         }
-        Graphics::Texture& texture =
-            entity.meshRenderer->checkerTexture ? m_checkerTexture : m_whiteTexture;
-        DrawMesh(*mesh, scene.GetWorldMatrix(entity), viewProjection, texture,
+        Graphics::Texture* texture = &m_whiteTexture;
+        if (entity.meshRenderer->checkerTexture) {
+            texture = &m_checkerTexture;
+        } else if (!entity.meshRenderer->texturePath.empty()) {
+            texture = &GetTexture(entity.meshRenderer->texturePath);
+        }
+        DrawMesh(*mesh, scene.GetWorldMatrix(entity), viewProjection, *texture,
                  entity.meshRenderer->color, entity.meshRenderer->uvRepeat,
                  D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     }
@@ -435,6 +443,62 @@ void SceneRenderer::Render(const Scene& scene, const Core::Mat4& view, float fov
                      {1.0f, 0.85f, 0.25f, 1.0f}, 1.0f, D3D11_PRIMITIVE_TOPOLOGY_LINELIST);
         }
     }
+}
+
+std::wstring SceneRenderer::ResolveAssetPath(const std::string& relativePath) const {
+    const std::filesystem::path relative =
+        std::filesystem::path(std::u8string(relativePath.begin(), relativePath.end()));
+    if (relative.is_absolute() || m_assetBaseDirectory.empty()) {
+        return relative.wstring();
+    }
+    return (std::filesystem::path(m_assetBaseDirectory) / relative).wstring();
+}
+
+Graphics::Texture& SceneRenderer::GetTexture(const std::string& relativePath) {
+    const auto it = m_textureCache.find(relativePath);
+    if (it != m_textureCache.end()) {
+        return it->second;
+    }
+    if (m_failedAssets.count(relativePath) > 0) {
+        return m_whiteTexture;
+    }
+    Graphics::Texture texture;
+    if (!texture.LoadFromFile(m_graphics->GetDevice(), ResolveAssetPath(relativePath))) {
+        Core::LogError("Texture load failed: " + relativePath);
+        m_failedAssets.insert(relativePath);
+        return m_whiteTexture;
+    }
+    Core::LogInfo("Texture loaded: " + relativePath);
+    return m_textureCache.emplace(relativePath, std::move(texture)).first->second;
+}
+
+SceneRenderer::Mesh& SceneRenderer::GetModelMesh(const std::string& relativePath) {
+    const auto it = m_modelCache.find(relativePath);
+    if (it != m_modelCache.end()) {
+        return it->second;
+    }
+    if (relativePath.empty() || m_failedAssets.count(relativePath) > 0) {
+        return m_cubeMesh;
+    }
+    std::vector<ModelVertex> modelVertices;
+    std::vector<std::uint32_t> indices;
+    if (!LoadObjModel(ResolveAssetPath(relativePath), modelVertices, indices)) {
+        Core::LogError("Model load failed: " + relativePath);
+        m_failedAssets.insert(relativePath);
+        return m_cubeMesh;
+    }
+    std::vector<Vertex> vertices;
+    vertices.reserve(modelVertices.size());
+    for (const ModelVertex& v : modelVertices) {
+        vertices.push_back({v.position, v.normal, v.uv, kWhite});
+    }
+    Mesh mesh;
+    if (!CreateMesh(*m_graphics, vertices, indices, mesh.vertexBuffer, mesh.indexBuffer)) {
+        Core::LogError("Model buffer creation failed: " + relativePath);
+        m_failedAssets.insert(relativePath);
+        return m_cubeMesh;
+    }
+    return m_modelCache.emplace(relativePath, std::move(mesh)).first->second;
 }
 
 } // namespace MuDX::Engine

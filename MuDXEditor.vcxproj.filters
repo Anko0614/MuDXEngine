@@ -15,6 +15,9 @@
     <ClCompile Include="src\Editor\EditorScene.cpp">
       <Filter>src\Editor</Filter>
     </ClCompile>
+    <ClCompile Include="third_party\imguizmo\ImGuizmo.cpp">
+      <Filter>third_party\imgui</Filter>
+    </ClCompile>
     <ClCompile Include="third_party\imgui\imgui.cpp">
       <Filter>third_party\imgui</Filter>
     </ClCompile>
@@ -37,6 +40,9 @@
   <ItemGroup>
     <ClInclude Include="src\Editor\EditorScene.h">
       <Filter>src\Editor</Filter>
+    </ClInclude>
+    <ClInclude Include="third_party\imguizmo\ImGuizmo.h">
+      <Filter>third_party\imgui</Filter>
     </ClInclude>
     <ClInclude Include="third_party\imgui\imgui.h">
       <Filter>third_party\imgui</Filter>

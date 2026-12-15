@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -19,6 +20,7 @@
 #include "imgui_impl_dx11.h"
 #include "imgui_impl_win32.h"
 #include "imgui_internal.h"
+#include "ImGuizmo.h"
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
@@ -63,10 +65,25 @@ std::wstring Utf8ToWide(const std::string& text) {
         return {};
     }
     const int length = MultiByteToWideChar(CP_UTF8, 0, text.c_str(), -1, nullptr, 0);
+    if (length <= 0) {
+        return {};
+    }
     std::wstring result(static_cast<std::size_t>(length), L'\0');
     MultiByteToWideChar(CP_UTF8, 0, text.c_str(), -1, result.data(), length);
     result.resize(static_cast<std::size_t>(length - 1));
     return result;
+}
+
+// UTF-8文字列をバッファへコピーする。文字の途中で切れないよう境界で止める
+// （壊れたUTF-8は保存時のJSON生成で例外になるため）。
+void CopyUtf8Truncated(char* destination, std::size_t destinationSize, const std::string& source) {
+    std::size_t length = std::min(source.size(), destinationSize - 1);
+    while (length > 0 && length < source.size() &&
+           (static_cast<unsigned char>(source[length]) & 0xC0) == 0x80) {
+        --length; // 継続バイトの位置では切らない
+    }
+    std::memcpy(destination, source.data(), length);
+    destination[length] = '\0';
 }
 
 std::wstring GetExeDirectory() {
@@ -89,7 +106,15 @@ std::wstring SanitizeFileName(const std::string& name) {
     return result.empty() ? L"MuDXGame" : result;
 }
 
-std::wstring ShowFileDialog(HWND owner, bool saveDialog, bool pickFolder,
+enum class DialogKind {
+    Scene,
+    Texture,
+    Model,
+    Asset,
+    Folder,
+};
+
+std::wstring ShowFileDialog(HWND owner, bool saveDialog, DialogKind kind,
                             const std::wstring& defaultFileName) {
     Microsoft::WRL::ComPtr<IFileDialog> dialog;
     const CLSID clsid = saveDialog ? CLSID_FileSaveDialog : CLSID_FileOpenDialog;
@@ -99,7 +124,7 @@ std::wstring ShowFileDialog(HWND owner, bool saveDialog, bool pickFolder,
     DWORD options = 0;
     dialog->GetOptions(&options);
     options |= FOS_FORCEFILESYSTEM;
-    if (pickFolder) {
+    if (kind == DialogKind::Folder) {
         options |= FOS_PICKFOLDERS;
     }
     if (saveDialog) {
@@ -107,13 +132,31 @@ std::wstring ShowFileDialog(HWND owner, bool saveDialog, bool pickFolder,
     }
     dialog->SetOptions(options);
 
-    if (!pickFolder) {
+    if (kind == DialogKind::Scene) {
         const COMDLG_FILTERSPEC filters[] = {
             {L"MuDX Scene (*.json)", L"*.json"},
             {L"All Files (*.*)", L"*.*"},
         };
         dialog->SetFileTypes(static_cast<UINT>(std::size(filters)), filters);
         dialog->SetDefaultExtension(L"json");
+    } else if (kind == DialogKind::Texture) {
+        const COMDLG_FILTERSPEC filters[] = {
+            {L"Images (*.png;*.jpg;*.jpeg;*.bmp)", L"*.png;*.jpg;*.jpeg;*.bmp"},
+            {L"All Files (*.*)", L"*.*"},
+        };
+        dialog->SetFileTypes(static_cast<UINT>(std::size(filters)), filters);
+    } else if (kind == DialogKind::Model) {
+        const COMDLG_FILTERSPEC filters[] = {
+            {L"OBJ Model (*.obj)", L"*.obj"},
+            {L"All Files (*.*)", L"*.*"},
+        };
+        dialog->SetFileTypes(static_cast<UINT>(std::size(filters)), filters);
+    } else if (kind == DialogKind::Asset) {
+        const COMDLG_FILTERSPEC filters[] = {
+            {L"Assets (*.png;*.jpg;*.jpeg;*.bmp;*.obj)", L"*.png;*.jpg;*.jpeg;*.bmp;*.obj"},
+            {L"All Files (*.*)", L"*.*"},
+        };
+        dialog->SetFileTypes(static_cast<UINT>(std::size(filters)), filters);
     }
     if (!defaultFileName.empty()) {
         dialog->SetFileName(defaultFileName.c_str());
@@ -153,6 +196,42 @@ bool ReadTextFile(const std::wstring& path, std::string& outText) {
     return true;
 }
 
+std::string WideToUtf8(const std::wstring& text) {
+    if (text.empty()) {
+        return {};
+    }
+    const int length = WideCharToMultiByte(CP_UTF8, 0, text.c_str(), -1, nullptr, 0, nullptr, nullptr);
+    std::string result(static_cast<std::size_t>(length), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, text.c_str(), -1, result.data(), length, nullptr, nullptr);
+    result.resize(static_cast<std::size_t>(length - 1));
+    return result;
+}
+
+std::string ToLowerAscii(std::string text) {
+    for (char& c : text) {
+        if (c >= 'A' && c <= 'Z') {
+            c = static_cast<char>(c - 'A' + 'a');
+        }
+    }
+    return text;
+}
+
+bool HasExtension(const std::string& path, const char* extension) {
+    const std::string lower = ToLowerAscii(path);
+    const std::string ext = extension;
+    return lower.size() >= ext.size() &&
+           lower.compare(lower.size() - ext.size(), ext.size(), ext) == 0;
+}
+
+bool IsTexturePath(const std::string& path) {
+    return HasExtension(path, ".png") || HasExtension(path, ".jpg") ||
+           HasExtension(path, ".jpeg") || HasExtension(path, ".bmp");
+}
+
+bool IsModelPath(const std::string& path) {
+    return HasExtension(path, ".obj");
+}
+
 } // namespace
 
 EditorScene::~EditorScene() {
@@ -171,6 +250,7 @@ bool EditorScene::Initialize(Engine::Engine& engine) {
     }
     m_scene.CreateDefaultScene();
     m_savedJson = m_scene.Serialize();
+    RefreshAssetBaseDirectory();
     m_editorCamera.SetPosition({6.0f, 5.0f, -8.0f});
     m_editorCamera.SetYawPitch(-0.64f, -0.46f);
 
@@ -202,15 +282,20 @@ bool EditorScene::Initialize(Engine::Engine& engine) {
 void EditorScene::UpdateEditorCamera(float deltaTime) {
     ImGuiIO& io = ImGui::GetIO();
     const bool viewportHovered = !io.WantCaptureMouse;
+    const bool rightHeld = ImGui::IsMouseDown(ImGuiMouseButton_Right);
 
-    // 右マウスドラッグで視点回転。WASD/QEは右ボタン押下中かViewport上でのみ効く。
-    if (viewportHovered && ImGui::IsMouseDown(ImGuiMouseButton_Right)) {
+    // ギズモのモード切替（W/E/R）。右ボタン飛行中と文字入力中は除く。
+    if (viewportHovered && !rightHeld && !io.WantCaptureKeyboard) {
+        if (ImGui::IsKeyPressed(ImGuiKey_W)) m_gizmoOperation = 0;
+        if (ImGui::IsKeyPressed(ImGuiKey_E)) m_gizmoOperation = 1;
+        if (ImGui::IsKeyPressed(ImGuiKey_R)) m_gizmoOperation = 2;
+    }
+
+    // Unity風: 右マウスを押している間だけ視点回転とWASD/QE移動が効く。
+    if (viewportHovered && rightHeld) {
         const ImVec2 delta = io.MouseDelta;
         m_editorCamera.Rotate(delta.x * 0.005f, -delta.y * 0.005f);
-    }
-    const bool flyActive = viewportHovered &&
-        (ImGui::IsMouseDown(ImGuiMouseButton_Right) || !io.WantCaptureKeyboard);
-    if (flyActive) {
+
         constexpr float kSpeed = 8.0f;
         const Core::Vec3 forward = m_editorCamera.GetForward();
         const Core::Vec3 right = m_editorCamera.GetRight();
@@ -225,9 +310,10 @@ void EditorScene::UpdateEditorCamera(float deltaTime) {
         if (move.Length() > 0.0f) {
             m_editorCamera.Move(move.Normalized() * (kSpeed * deltaTime));
         }
-        if (io.MouseWheel != 0.0f) {
-            m_editorCamera.Move(forward * (io.MouseWheel * 1.5f));
-        }
+    }
+    // ホイールの前後移動はViewport上ならいつでも効く（ギズモ操作中を除く）。
+    if (viewportHovered && !ImGuizmo::IsUsing() && io.MouseWheel != 0.0f) {
+        m_editorCamera.Move(m_editorCamera.GetForward() * (io.MouseWheel * 1.5f));
     }
 }
 
@@ -316,7 +402,8 @@ void EditorScene::Update(float deltaTime) {
     UpdateEditorCamera(deltaTime);
 
     ImGuiIO& io = ImGui::GetIO();
-    if (!io.WantCaptureMouse && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+    if (!io.WantCaptureMouse && !ImGuizmo::IsOver() && !ImGuizmo::IsUsing() &&
+        ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
         PickEntityAtMouse();
     }
 
@@ -349,12 +436,13 @@ void EditorScene::NewScene() {
     m_selectedId = 0;
     m_scenePath.clear();
     m_savedJson = m_scene.Serialize();
+    RefreshAssetBaseDirectory();
     Core::LogInfo("Editor: new scene created");
 }
 
 void EditorScene::OpenScene() {
     const std::wstring path =
-        ShowFileDialog(m_engine->GetWindow().GetHandle(), false, false, L"");
+        ShowFileDialog(m_engine->GetWindow().GetHandle(), false, DialogKind::Scene, L"");
     if (path.empty()) {
         return;
     }
@@ -366,13 +454,14 @@ void EditorScene::OpenScene() {
     m_scenePath = path;
     m_savedJson = m_scene.Serialize();
     m_selectedId = 0;
+    RefreshAssetBaseDirectory();
     Core::LogInfo("Editor: scene loaded");
 }
 
 void EditorScene::SaveScene(bool saveAs) {
     std::wstring path = m_scenePath;
     if (saveAs || path.empty()) {
-        path = ShowFileDialog(m_engine->GetWindow().GetHandle(), true, false,
+        path = ShowFileDialog(m_engine->GetWindow().GetHandle(), true, DialogKind::Scene,
                               SanitizeFileName(m_scene.name) + L".json");
         if (path.empty()) {
             return;
@@ -385,12 +474,13 @@ void EditorScene::SaveScene(bool saveAs) {
     }
     m_scenePath = path;
     m_savedJson = text;
+    RefreshAssetBaseDirectory();
     Core::LogInfo("Editor: scene saved");
 }
 
 void EditorScene::BuildGame() {
     const std::wstring folder =
-        ShowFileDialog(m_engine->GetWindow().GetHandle(), false, true, L"");
+        ShowFileDialog(m_engine->GetWindow().GetHandle(), false, DialogKind::Folder, L"");
     if (folder.empty()) {
         return;
     }
@@ -415,10 +505,48 @@ void EditorScene::BuildGame() {
         return;
     }
 
+    // シーンが参照するアセットを相対パスを保ってコピーする。
+    namespace fs = std::filesystem;
+    const fs::path sceneDir(GetSceneDirectory());
+    const fs::path outputDir(folder);
+    std::set<std::string> assetPaths;
+    for (const Engine::Entity& entity : m_scene.GetEntities()) {
+        if (entity.meshRenderer) {
+            if (!entity.meshRenderer->texturePath.empty()) {
+                assetPaths.insert(entity.meshRenderer->texturePath);
+            }
+            if (!entity.meshRenderer->modelPath.empty()) {
+                assetPaths.insert(entity.meshRenderer->modelPath);
+            }
+        }
+    }
+    int copiedAssets = 0;
+    int failedAssets = 0;
+    for (const std::string& relativePath : assetPaths) {
+        const fs::path relative(
+            std::u8string(relativePath.begin(), relativePath.end()));
+        const fs::path source = sceneDir / relative;
+        const fs::path destination = outputDir / relative;
+        std::error_code error;
+        fs::create_directories(destination.parent_path(), error);
+        if (CopyFileW(source.wstring().c_str(), destination.wstring().c_str(), FALSE)) {
+            ++copiedAssets;
+        } else {
+            ++failedAssets;
+            Core::LogError("Build: asset copy failed: " + relativePath);
+        }
+    }
+
     Core::LogInfo("Editor: game built");
-    ShowResult("Build Succeeded",
-               "The game was built to the selected folder.\n"
-               "Run the .exe there to play. scene.json must stay next to it.");
+    std::string message =
+        "The game was built to the selected folder.\n"
+        "Run the .exe there to play. scene.json and assets must stay next to it.\n"
+        "Assets copied: " +
+        std::to_string(copiedAssets);
+    if (failedAssets > 0) {
+        message += " (failed: " + std::to_string(failedAssets) + ", see Console)";
+    }
+    ShowResult("Build Succeeded", message);
 }
 
 void EditorScene::StartPlay() {
@@ -442,6 +570,80 @@ void EditorScene::ShowResult(const std::string& title, const std::string& messag
     m_popupRequested = true;
 }
 
+std::wstring EditorScene::GetSceneDirectory() const {
+    if (!m_scenePath.empty()) {
+        return std::filesystem::path(m_scenePath).parent_path().wstring();
+    }
+    return GetExeDirectory();
+}
+
+void EditorScene::RefreshAssetBaseDirectory() {
+    m_sceneRenderer.SetAssetBaseDirectory(GetSceneDirectory());
+}
+
+std::string EditorScene::ImportAssetFile(const std::wstring& sourcePath) {
+    namespace fs = std::filesystem;
+    const fs::path source(sourcePath);
+    const fs::path sceneDir(GetSceneDirectory());
+
+    // シーンフォルダ配下なら、そのまま相対パスで参照する。
+    std::error_code error;
+    const fs::path relative = fs::relative(source, sceneDir, error);
+    if (!error && !relative.empty() && relative.native().rfind(L"..", 0) != 0) {
+        return WideToUtf8(relative.generic_wstring());
+    }
+
+    // 配下でなければ assets/ フォルダへコピーして取り込む。
+    const fs::path assetsDir = sceneDir / L"assets";
+    fs::create_directories(assetsDir, error);
+    fs::path destination = assetsDir / source.filename();
+    for (int suffix = 1; fs::exists(destination) &&
+                         fs::canonical(destination, error) != fs::canonical(source, error);
+         ++suffix) {
+        destination = assetsDir / (source.stem().wstring() + L"_" +
+                                   std::to_wstring(suffix) + source.extension().wstring());
+    }
+    if (!CopyFileW(sourcePath.c_str(), destination.wstring().c_str(), FALSE)) {
+        ShowResult("Import Failed", "Could not copy the asset file.");
+        return {};
+    }
+    Core::LogInfo("Editor: asset imported");
+    return WideToUtf8(fs::relative(destination, sceneDir, error).generic_wstring());
+}
+
+void EditorScene::CreateEntityFromAsset(const std::string& relativePath) {
+    if (IsModelPath(relativePath)) {
+        Engine::Entity& entity = m_scene.CreateEntity("Model");
+        entity.meshRenderer = Engine::MeshRendererComponent{
+            Engine::MeshType::Custom, {1.0f, 1.0f, 1.0f, 1.0f}, false, 1.0f, {}, relativePath};
+        m_selectedId = entity.id;
+    } else if (IsTexturePath(relativePath)) {
+        Engine::Entity& entity = m_scene.CreateEntity("Cube");
+        entity.meshRenderer = Engine::MeshRendererComponent{
+            Engine::MeshType::Cube, {1.0f, 1.0f, 1.0f, 1.0f}, false, 1.0f, relativePath, {}};
+        m_selectedId = entity.id;
+    }
+}
+
+void EditorScene::ApplyAssetDrop(const std::string& relativePath, bool createEntity) {
+    if (createEntity) {
+        CreateEntityFromAsset(relativePath);
+        return;
+    }
+    Engine::Entity* entity = m_scene.FindEntity(m_selectedId);
+    if (!entity || !entity->meshRenderer) {
+        CreateEntityFromAsset(relativePath);
+        return;
+    }
+    if (IsTexturePath(relativePath)) {
+        entity->meshRenderer->texturePath = relativePath;
+        entity->meshRenderer->checkerTexture = false;
+    } else if (IsModelPath(relativePath)) {
+        entity->meshRenderer->mesh = Engine::MeshType::Custom;
+        entity->meshRenderer->modelPath = relativePath;
+    }
+}
+
 void EditorScene::BuildDefaultDockLayout(unsigned int dockspaceId) {
     ImGui::DockBuilderRemoveNode(dockspaceId);
     ImGui::DockBuilderAddNode(dockspaceId, ImGuiDockNodeFlags_DockSpace);
@@ -454,16 +656,58 @@ void EditorScene::BuildDefaultDockLayout(unsigned int dockspaceId) {
     ImGui::DockBuilderSplitNode(centerId, ImGuiDir_Right, 0.28f, &rightId, &centerId);
     ImGuiID bottomId = 0;
     ImGui::DockBuilderSplitNode(centerId, ImGuiDir_Down, 0.25f, &bottomId, &centerId);
+    ImGuiID projectId = 0;
+    ImGuiID consoleId = 0;
+    ImGui::DockBuilderSplitNode(bottomId, ImGuiDir_Left, 0.45f, &projectId, &consoleId);
 
     ImGui::DockBuilderDockWindow("Hierarchy", leftId);
     ImGui::DockBuilderDockWindow("Inspector", rightId);
-    ImGui::DockBuilderDockWindow("Console", bottomId);
+    ImGui::DockBuilderDockWindow("Project", projectId);
+    ImGui::DockBuilderDockWindow("Console", consoleId);
     ImGui::DockBuilderFinish(dockspaceId);
+}
+
+void EditorScene::DrawGizmo() {
+    Engine::Entity* entity = m_scene.FindEntity(m_selectedId);
+    if (!entity || m_playing) {
+        return;
+    }
+
+    const ImGuiViewport* viewport = ImGui::GetMainViewport();
+    const float aspect = viewport->Size.x / viewport->Size.y;
+    const Core::Mat4 view = m_editorCamera.GetViewMatrix();
+    const Core::Mat4 projection = Core::Mat4PerspectiveFovLH(kEditorFovY, aspect, 0.1f, 200.0f);
+
+    // ImGuizmoは本エンジンと同じ行優先・行ベクトル規約のため、行列をそのまま渡せる。
+    Core::Mat4 world = m_scene.GetWorldMatrix(*entity);
+
+    ImGuizmo::SetOrthographic(false);
+    ImGuizmo::SetDrawlist(ImGui::GetBackgroundDrawList());
+    ImGuizmo::SetRect(viewport->Pos.x, viewport->Pos.y, viewport->Size.x, viewport->Size.y);
+
+    const ImGuizmo::OPERATION operation =
+        m_gizmoOperation == 1 ? ImGuizmo::ROTATE
+                              : (m_gizmoOperation == 2 ? ImGuizmo::SCALE : ImGuizmo::TRANSLATE);
+    const ImGuizmo::MODE mode = m_gizmoLocal ? ImGuizmo::LOCAL : ImGuizmo::WORLD;
+
+    ImGuizmo::Manipulate(&view.m[0][0], &projection.m[0][0], operation, mode, &world.m[0][0]);
+
+    if (ImGuizmo::IsUsing()) {
+        // ワールド行列の変更をローカルTransformへ戻す。
+        Core::Mat4 local = world;
+        if (const Engine::Entity* parent = m_scene.FindEntity(entity->parentId)) {
+            local = Core::Mat4Multiply(world, Core::Mat4Inverse(m_scene.GetWorldMatrix(*parent)));
+        }
+        Core::Mat4DecomposeTRS(local, entity->transform.position, entity->transform.rotation,
+                               entity->transform.scale);
+    }
 }
 
 void EditorScene::DrawMenuBar() {
     if (ImGui::BeginMainMenuBar()) {
         if (ImGui::BeginMenu("File")) {
+            // Play中の編集・保存はStopで破棄されるため、ファイル操作を無効化する。
+            ImGui::BeginDisabled(m_playing);
             if (ImGui::MenuItem("New Scene")) {
                 NewScene();
             }
@@ -480,6 +724,7 @@ void EditorScene::DrawMenuBar() {
             if (ImGui::MenuItem("Build Game...")) {
                 BuildGame();
             }
+            ImGui::EndDisabled();
             ImGui::Separator();
             if (ImGui::MenuItem("Exit")) {
                 m_engine->RequestExit();
@@ -487,6 +732,7 @@ void EditorScene::DrawMenuBar() {
             ImGui::EndMenu();
         }
         if (ImGui::BeginMenu("GameObject")) {
+            ImGui::BeginDisabled(m_playing);
             if (ImGui::MenuItem("Create Empty")) {
                 m_selectedId = m_scene.CreateEntity("Entity").id;
             }
@@ -523,6 +769,7 @@ void EditorScene::DrawMenuBar() {
                 entity.light = Engine::LightComponent{};
                 m_selectedId = entity.id;
             }
+            ImGui::EndDisabled();
             ImGui::EndMenu();
         }
 
@@ -536,6 +783,23 @@ void EditorScene::DrawMenuBar() {
             if (ImGui::Button("Play")) {
                 StartPlay();
             }
+            ImGui::Separator();
+            const auto toolButton = [this](const char* label, int operation) {
+                const bool active = m_gizmoOperation == operation;
+                if (active) {
+                    ImGui::PushStyleColor(ImGuiCol_Button, {0.25f, 0.45f, 0.85f, 1.0f});
+                }
+                if (ImGui::Button(label)) {
+                    m_gizmoOperation = operation;
+                }
+                if (active) {
+                    ImGui::PopStyleColor();
+                }
+            };
+            toolButton("Move (W)", 0);
+            toolButton("Rotate (E)", 1);
+            toolButton("Scale (R)", 2);
+            ImGui::Checkbox("Local", &m_gizmoLocal);
         }
         ImGui::EndMainMenuBar();
     }
@@ -578,10 +842,7 @@ void EditorScene::DrawHierarchyPanel() {
     ImGui::Begin("Hierarchy");
 
     char sceneNameBuffer[128];
-    const std::size_t sceneNameLength =
-        std::min(m_scene.name.size(), sizeof(sceneNameBuffer) - 1);
-    std::memcpy(sceneNameBuffer, m_scene.name.data(), sceneNameLength);
-    sceneNameBuffer[sceneNameLength] = '\0';
+    CopyUtf8Truncated(sceneNameBuffer, sizeof(sceneNameBuffer), m_scene.name);
     if (ImGui::InputText("Scene Name", sceneNameBuffer, sizeof(sceneNameBuffer))) {
         m_scene.name = sceneNameBuffer;
     }
@@ -603,6 +864,67 @@ void EditorScene::DrawHierarchyPanel() {
             DrawHierarchyNode(entity);
         }
     }
+
+    // アセットのドロップでエンティティを作成する（パネルの空き領域が受け付け範囲）。
+    ImVec2 dropArea = ImGui::GetContentRegionAvail();
+    dropArea.y = dropArea.y < 24.0f ? 24.0f : dropArea.y;
+    ImGui::Dummy(dropArea);
+    if (ImGui::BeginDragDropTarget()) {
+        if (const ImGuiPayload* payload = ImGui::AcceptDragDropPayload("MUDX_ASSET")) {
+            const std::string dropped(static_cast<const char*>(payload->Data),
+                                      static_cast<std::size_t>(payload->DataSize - 1));
+            ApplyAssetDrop(dropped, true);
+        }
+        ImGui::EndDragDropTarget();
+    }
+    ImGui::End();
+}
+
+void EditorScene::DrawProjectPanel() {
+    namespace fs = std::filesystem;
+    ImGui::Begin("Project");
+
+    const fs::path sceneDir(GetSceneDirectory());
+    const fs::path assetsDir = sceneDir / L"assets";
+
+    if (ImGui::Button("Import Asset...")) {
+        const std::wstring path =
+            ShowFileDialog(m_engine->GetWindow().GetHandle(), false, DialogKind::Asset, L"");
+        if (!path.empty()) {
+            ImportAssetFile(path);
+        }
+    }
+    ImGui::SameLine();
+    ImGui::TextDisabled("assets/ under the scene folder");
+    ImGui::Separator();
+
+    if (!fs::exists(assetsDir)) {
+        ImGui::TextDisabled("No assets folder yet. Import a texture or OBJ model.");
+        ImGui::End();
+        return;
+    }
+
+    for (const fs::directory_entry& entry : fs::recursive_directory_iterator(assetsDir)) {
+        if (!entry.is_regular_file()) {
+            continue;
+        }
+        const std::string relative =
+            WideToUtf8(fs::relative(entry.path(), sceneDir).generic_wstring());
+        if (!IsTexturePath(relative) && !IsModelPath(relative)) {
+            continue;
+        }
+        ImGui::PushID(relative.c_str());
+        ImGui::Selectable(relative.c_str());
+        if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+            ApplyAssetDrop(relative, false);
+        }
+        if (ImGui::BeginDragDropSource()) {
+            ImGui::SetDragDropPayload("MUDX_ASSET", relative.c_str(), relative.size() + 1);
+            ImGui::TextUnformatted(relative.c_str());
+            ImGui::EndDragDropSource();
+        }
+        ImGui::PopID();
+    }
     ImGui::End();
 }
 
@@ -618,9 +940,7 @@ void EditorScene::DrawInspectorPanel() {
 
     // 名前。
     char nameBuffer[128];
-    const std::size_t nameLength = std::min(entity->name.size(), sizeof(nameBuffer) - 1);
-    std::memcpy(nameBuffer, entity->name.data(), nameLength);
-    nameBuffer[nameLength] = '\0';
+    CopyUtf8Truncated(nameBuffer, sizeof(nameBuffer), entity->name);
     if (ImGui::InputText("Name", nameBuffer, sizeof(nameBuffer))) {
         entity->name = nameBuffer;
     }
@@ -663,7 +983,8 @@ void EditorScene::DrawInspectorPanel() {
         if (ImGui::CollapsingHeader("Mesh Renderer", ImGuiTreeNodeFlags_DefaultOpen)) {
             if (ImGui::BeginCombo("Mesh", MeshTypeName(entity->meshRenderer->mesh))) {
                 const Engine::MeshType types[] = {Engine::MeshType::Cube, Engine::MeshType::Plane,
-                                                  Engine::MeshType::Cylinder, Engine::MeshType::Sphere};
+                                                  Engine::MeshType::Cylinder, Engine::MeshType::Sphere,
+                                                  Engine::MeshType::Custom};
                 for (Engine::MeshType type : types) {
                     if (ImGui::Selectable(MeshTypeName(type), entity->meshRenderer->mesh == type)) {
                         entity->meshRenderer->mesh = type;
@@ -671,8 +992,70 @@ void EditorScene::DrawInspectorPanel() {
                 }
                 ImGui::EndCombo();
             }
+            if (entity->meshRenderer->mesh == Engine::MeshType::Custom) {
+                const std::string modelLabel = entity->meshRenderer->modelPath.empty()
+                                                   ? "(Drop .obj / Click to select)"
+                                                   : entity->meshRenderer->modelPath;
+                if (ImGui::Button(modelLabel.c_str())) {
+                    const std::wstring path = ShowFileDialog(
+                        m_engine->GetWindow().GetHandle(), false, DialogKind::Model, L"");
+                    if (!path.empty()) {
+                        const std::string relative = ImportAssetFile(path);
+                        if (!relative.empty()) {
+                            entity->meshRenderer->modelPath = relative;
+                        }
+                    }
+                }
+                if (ImGui::BeginDragDropTarget()) {
+                    if (const ImGuiPayload* payload = ImGui::AcceptDragDropPayload("MUDX_ASSET")) {
+                        const std::string dropped(static_cast<const char*>(payload->Data),
+                                                  static_cast<std::size_t>(payload->DataSize - 1));
+                        if (IsModelPath(dropped)) {
+                            entity->meshRenderer->modelPath = dropped;
+                        }
+                    }
+                    ImGui::EndDragDropTarget();
+                }
+                ImGui::SameLine();
+                ImGui::TextUnformatted("Model");
+            }
             ImGui::ColorEdit3("Color", &entity->meshRenderer->color.r);
             ImGui::Checkbox("Checker Texture", &entity->meshRenderer->checkerTexture);
+            {
+                const std::string textureLabel = entity->meshRenderer->texturePath.empty()
+                                                     ? "(Drop texture / Click to select)"
+                                                     : entity->meshRenderer->texturePath;
+                if (ImGui::Button(textureLabel.c_str())) {
+                    const std::wstring path = ShowFileDialog(
+                        m_engine->GetWindow().GetHandle(), false, DialogKind::Texture, L"");
+                    if (!path.empty()) {
+                        const std::string relative = ImportAssetFile(path);
+                        if (!relative.empty()) {
+                            entity->meshRenderer->texturePath = relative;
+                            entity->meshRenderer->checkerTexture = false;
+                        }
+                    }
+                }
+                if (ImGui::BeginDragDropTarget()) {
+                    if (const ImGuiPayload* payload = ImGui::AcceptDragDropPayload("MUDX_ASSET")) {
+                        const std::string dropped(static_cast<const char*>(payload->Data),
+                                                  static_cast<std::size_t>(payload->DataSize - 1));
+                        if (IsTexturePath(dropped)) {
+                            entity->meshRenderer->texturePath = dropped;
+                            entity->meshRenderer->checkerTexture = false;
+                        }
+                    }
+                    ImGui::EndDragDropTarget();
+                }
+                ImGui::SameLine();
+                ImGui::TextUnformatted("Texture");
+                if (!entity->meshRenderer->texturePath.empty()) {
+                    ImGui::SameLine();
+                    if (ImGui::Button("Clear Texture")) {
+                        entity->meshRenderer->texturePath.clear();
+                    }
+                }
+            }
             ImGui::DragFloat("UV Repeat", &entity->meshRenderer->uvRepeat, 0.1f, 0.1f, 50.0f);
             if (ImGui::Button("Remove Mesh Renderer")) {
                 entity->meshRenderer.reset();
@@ -768,7 +1151,8 @@ void EditorScene::DrawResultPopup() {
 }
 
 void EditorScene::UpdateWindowTitle() {
-    const bool dirty = m_scene.Serialize() != m_savedJson;
+    // Play中は回転などで常に変化するため、未保存判定はしない。
+    const bool dirty = !m_playing && m_scene.Serialize() != m_savedJson;
     std::string title = "MuDX Editor - " + m_scene.name;
     if (dirty) {
         title += " *";
@@ -796,6 +1180,7 @@ void EditorScene::Render() {
     ImGui_ImplDX11_NewFrame();
     ImGui_ImplWin32_NewFrame();
     ImGui::NewFrame();
+    ImGuizmo::BeginFrame();
 
     const ImGuiID dockspaceId = ImGui::GetID("MuDXEditorDockSpace");
     ImGui::DockSpaceOverViewport(dockspaceId, ImGui::GetMainViewport(),
@@ -809,9 +1194,14 @@ void EditorScene::Render() {
     }
 
     DrawMenuBar();
+    // Play中の編集はStopで破棄されるため、編集パネルを無効化する（Consoleは閲覧用に有効）。
+    ImGui::BeginDisabled(m_playing);
     DrawHierarchyPanel();
     DrawInspectorPanel();
+    DrawProjectPanel();
+    ImGui::EndDisabled();
     DrawConsolePanel();
+    DrawGizmo();
     DrawResultPopup();
 
     // Viewport操作の案内（中央下部）。
@@ -820,7 +1210,7 @@ void EditorScene::Render() {
         {viewport->Pos.x + 12.0f, viewport->Pos.y + viewport->Size.y - 24.0f},
         IM_COL32(200, 210, 225, 200),
         m_playing ? "Playing: main camera view. Press Stop to return to editing."
-                  : "Viewport: Left-click = Select, Right-drag = Look, WASD/QE = Move, Wheel = Dolly");
+                  : "Viewport: Left-click = Select, W/E/R = Gizmo, Right-hold + WASD = Fly, Wheel = Dolly");
 
     UpdateWindowTitle();
 

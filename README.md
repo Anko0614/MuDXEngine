@@ -23,7 +23,8 @@ UnityやUnrealのように、エディタでシーンを作り、ゲームとし
 
 - **Hierarchy**: エンティティの階層ツリー。クリックで選択、Deleteキーで削除。シーン名もここで変更
 - **Inspector**: 選択中エンティティの名前・親・位置/回転/拡大・メッシュ・色・ライト・カメラ・Rotatorを編集。コンポーネントの追加・削除もここ
-- **Viewport**: 中央の3Dビュー。左クリックで選択、右マウスドラッグで視点回転、WASD/QEで移動、ホイールで前後移動
+- **Viewport**: 中央の3Dビュー。左クリックで選択、W/E/Rキーでギズモ（移動・回転・拡大）を切り替えてドラッグ編集、右マウスを押しながらWASD/QEで飛行、ホイールで前後移動
+- **Project**: シーンフォルダ配下の `assets/` にあるテクスチャとOBJモデルを一覧表示。ドラッグ＆ドロップで配置・適用、ダブルクリックでも適用
 - **Console**: エンジンのログとFPS
 - **Play / Stop**: メニューバーのボタンでゲーム再生。メインカメラ視点で動き、Stopで編集状態に戻る
 - **File > Save Scene**: シーンをJSONファイルに保存（Ctrl+Sは未対応）
@@ -49,7 +50,7 @@ Escキーでゲームを終了します。
 
 | コンポーネント | 内容 |
 |---|---|
-| MeshRenderer | プリミティブ（Cube / Plane / Cylinder / Sphere）、色、市松テクスチャ、UV繰り返し |
+| MeshRenderer | プリミティブ（Cube / Plane / Cylinder / Sphere）またはOBJモデル、色、テクスチャ画像、市松テクスチャ、UV繰り返し |
 | Light | 平行光源（色、強さ。向きはエンティティの回転） |
 | Camera | 視野角、メインカメラ指定 |
 | Rotator | ゲーム実行中に回転し続ける（度/秒） |
@@ -80,10 +81,15 @@ third_party/
 - E0a: エディタ基盤（Dear ImGui、シーンモデル、Hierarchy/Inspector/Console）
 - E1: エディタ専用化。サンプルゲームと音楽を削除し、保存・再生・ビルド機能と
   Editor / Player の実行ファイル分割を実施
+- E2: ギズモ（ImGuizmo）、テクスチャ / OBJモデル読み込み、Projectパネルと
+  ドラッグ＆ドロップ、ビルド出力へのアセット同梱
+
+サンプルアセット（`samples/`）: cube.obj、pyramid.obj。
+テクスチャは `python samples/make_sample_textures.py` で checker_red.png / gradient.png を生成できます。
+Projectパネルの「Import Asset...」から取り込んで試せます。
 
 ## 今後の候補
 
-- ギズモ（移動・回転・拡大ハンドル）
-- アセットブラウザと外部テクスチャ / モデル（OBJ）読み込み
 - 2Dスプライトコンポーネントと2D編集モード
 - 当たり判定・簡易物理、スクリプト
+- Undo / Redo
