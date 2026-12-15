@@ -2,6 +2,7 @@
 
 #include <filesystem>
 #include <fstream>
+#include <cctype>
 #include <cstring>
 #include <map>
 #include <unordered_map>
@@ -322,7 +323,29 @@ bool LoadFbxModel(const std::wstring& path, std::vector<ModelVertex>& outVertice
         if (color.a <= 0.0f) {
             color.a = 1.0f;
         }
+        // テクスチャがあるのに拡散色が黒のFBX（Blender書き出し等）は白として扱う。
+        const bool hasTexture = material->pbr.base_color.texture != nullptr ||
+                                material->fbx.diffuse_color.texture != nullptr;
+        if (hasTexture && color.r <= 0.0f && color.g <= 0.0f && color.b <= 0.0f) {
+            color.r = color.g = color.b = 1.0f;
+        }
         return color;
+    };
+
+    // アルファ切り抜きマテリアルかどうか（名前・透明度テクスチャで判定）。
+    const auto materialAlphaCutout = [](const ufbx_material* material) {
+        if (material == nullptr) {
+            return false;
+        }
+        if (material->pbr.opacity.texture != nullptr ||
+            material->fbx.transparency_color.texture != nullptr) {
+            return true;
+        }
+        std::string name(material->element.name.data, material->element.name.length);
+        for (char& c : name) {
+            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        }
+        return name.find("alpha") != std::string::npos;
     };
 
     outVertices.clear();
@@ -370,6 +393,72 @@ bool LoadFbxModel(const std::wstring& path, std::vector<ModelVertex>& outVertice
         }
         const ufbx_matrix normalMatrix = ufbx_matrix_for_normals(&node->geometry_to_world);
         const bool hasUv = mesh->vertex_uv.exists;
+        const bool hasVertexColor = mesh->vertex_color.exists;
+        const ufbx_skin_deformer* skin =
+            mesh->skin_deformers.count > 0 ? mesh->skin_deformers.data[0] : nullptr;
+
+        // ブレンドシェイプの静的ウェイトを頂点（位置インデックス）ごとに集める。
+        std::unordered_map<std::uint32_t, ufbx_vec3> blendOffsets;
+        for (std::size_t d = 0; d < mesh->blend_deformers.count; ++d) {
+            const ufbx_blend_deformer* deformer = mesh->blend_deformers.data[d];
+            for (std::size_t c = 0; c < deformer->channels.count; ++c) {
+                const ufbx_blend_channel* channel = deformer->channels.data[c];
+                if (channel->weight <= 0.0 || channel->target_shape == nullptr) {
+                    continue;
+                }
+                const ufbx_blend_shape* shape = channel->target_shape;
+                const double weight = channel->weight > 1.0 ? 1.0 : channel->weight;
+                for (std::size_t o = 0; o < shape->num_offsets; ++o) {
+                    const std::uint32_t vertexIndex = shape->offset_vertices.data[o];
+                    if (vertexIndex >= mesh->num_vertices) {
+                        continue;
+                    }
+                    ufbx_vec3& offset = blendOffsets[vertexIndex];
+                    offset.x += shape->position_offsets.data[o].x * weight;
+                    offset.y += shape->position_offsets.data[o].y * weight;
+                    offset.z += shape->position_offsets.data[o].z * weight;
+                }
+            }
+        }
+
+        // スキニング行列を位置インデックスごとに計算する（バインドポーズ評価）。
+        std::unordered_map<std::uint32_t, ufbx_matrix> skinMatrices;
+        const auto skinMatrixFor = [&](std::uint32_t positionIndex) -> const ufbx_matrix& {
+            const auto it = skinMatrices.find(positionIndex);
+            if (it != skinMatrices.end()) {
+                return it->second;
+            }
+            ufbx_matrix blended = {};
+            double totalWeight = 0.0;
+            if (skin != nullptr && positionIndex < skin->vertices.count) {
+                const ufbx_skin_vertex& skinVertex = skin->vertices.data[positionIndex];
+                for (std::uint32_t w = 0; w < skinVertex.num_weights; ++w) {
+                    const ufbx_skin_weight& weight =
+                        skin->weights.data[skinVertex.weight_begin + w];
+                    if (weight.cluster_index >= skin->clusters.count || weight.weight <= 0.0) {
+                        continue;
+                    }
+                    const ufbx_matrix& m =
+                        skin->clusters.data[weight.cluster_index]->geometry_to_world;
+                    for (int r = 0; r < 3; ++r) {
+                        for (int c = 0; c < 4; ++c) {
+                            blended.cols[c].v[r] += m.cols[c].v[r] * weight.weight;
+                        }
+                    }
+                    totalWeight += weight.weight;
+                }
+            }
+            if (totalWeight > 0.0) {
+                for (int r = 0; r < 3; ++r) {
+                    for (int c = 0; c < 4; ++c) {
+                        blended.cols[c].v[r] /= totalWeight;
+                    }
+                }
+            } else {
+                blended = node->geometry_to_world;
+            }
+            return skinMatrices.emplace(positionIndex, blended).first->second;
+        };
 
         // マテリアルパートごとに面を処理する（パートが無い場合は全体を1つとして扱う）。
         const std::size_t partCount = mesh->material_parts.count > 0 ? mesh->material_parts.count : 1;
@@ -390,11 +479,25 @@ bool LoadFbxModel(const std::wstring& path, std::vector<ModelVertex>& outVertice
                     const std::uint32_t triBase = (i / 3) * 3;
                     const std::uint32_t vertexIndex =
                         triIndices[triBase + (i % 3 == 0 ? 0 : (i % 3 == 1 ? 2 : 1))];
-                    const ufbx_vec3 position = ufbx_transform_position(
-                        &node->geometry_to_world,
-                        ufbx_get_vertex_vec3(&mesh->vertex_position, vertexIndex));
+                    const std::uint32_t positionIndex =
+                        static_cast<std::uint32_t>(mesh->vertex_position.indices.data[vertexIndex]);
+                    ufbx_vec3 localPosition =
+                        ufbx_get_vertex_vec3(&mesh->vertex_position, vertexIndex);
+                    const auto blendIt = blendOffsets.find(positionIndex);
+                    if (blendIt != blendOffsets.end()) {
+                        localPosition.x += blendIt->second.x;
+                        localPosition.y += blendIt->second.y;
+                        localPosition.z += blendIt->second.z;
+                    }
+                    const ufbx_matrix& vertexMatrix =
+                        skin != nullptr ? skinMatrixFor(positionIndex) : node->geometry_to_world;
+                    const ufbx_matrix vertexNormalMatrix =
+                        skin != nullptr ? ufbx_matrix_for_normals(&vertexMatrix) : normalMatrix;
+                    const ufbx_vec3 position =
+                        ufbx_transform_position(&vertexMatrix, localPosition);
                     const ufbx_vec3 normal = ufbx_transform_direction(
-                        &normalMatrix, ufbx_get_vertex_vec3(&mesh->vertex_normal, vertexIndex));
+                        &vertexNormalMatrix,
+                        ufbx_get_vertex_vec3(&mesh->vertex_normal, vertexIndex));
                     ModelVertex vertex;
                     vertex.position = {static_cast<float>(position.x),
                                        static_cast<float>(position.y),
@@ -409,6 +512,13 @@ bool LoadFbxModel(const std::wstring& path, std::vector<ModelVertex>& outVertice
                         vertex.uv = {static_cast<float>(uv.x), 1.0f - static_cast<float>(uv.y)};
                     }
                     vertex.color = color;
+                    if (hasVertexColor) {
+                        const ufbx_vec4 vc = ufbx_get_vertex_vec4(&mesh->vertex_color, vertexIndex);
+                        vertex.color.r *= static_cast<float>(vc.x);
+                        vertex.color.g *= static_cast<float>(vc.y);
+                        vertex.color.b *= static_cast<float>(vc.z);
+                        vertex.color.a *= static_cast<float>(vc.w);
+                    }
                     group.indices.push_back(getVertexIndex(vertex));
                 }
             };
@@ -435,6 +545,7 @@ bool LoadFbxModel(const std::wstring& path, std::vector<ModelVertex>& outVertice
         subMesh.indexOffset = static_cast<std::uint32_t>(outIndices.size());
         subMesh.indexCount = static_cast<std::uint32_t>(group.indices.size());
         subMesh.texture = materialTexture(group.material);
+        subMesh.alphaCutout = materialAlphaCutout(group.material);
         outSubMeshes.push_back(std::move(subMesh));
         outIndices.insert(outIndices.end(), group.indices.begin(), group.indices.end());
     }

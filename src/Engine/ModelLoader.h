@@ -33,6 +33,7 @@ struct ModelSubMesh {
     std::uint32_t indexOffset = 0;
     std::uint32_t indexCount = 0;
     ModelTextureInfo texture;
+    bool alphaCutout = false; // テクスチャのアルファで切り抜く（髪など）
 };
 
 // FBX ファイルを読み込む（ufbx使用）。全メッシュをワールド変換込みで統合し、
