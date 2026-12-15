@@ -39,6 +39,8 @@ internal unsafe struct NativeApiTable
     public delegate* unmanaged[Cdecl]<int, int> IsKeyDown;
     public delegate* unmanaged[Cdecl]<int, int> IsKeyPressed;
     public delegate* unmanaged[Cdecl]<int, int> IsMouseDown;
+    // シーン遷移要求（空文字列は現在のシーンの再読み込み）。
+    public delegate* unmanaged[Cdecl]<byte*, void> LoadScene;
 }
 
 /// <summary>ネイティブAPIへのアクセス口。Host.Initialize でテーブルを受け取る。</summary>
@@ -128,6 +130,16 @@ internal static unsafe class Native
     public static bool IsKeyDown(int code) => _api != null && _api->IsKeyDown(code) != 0;
     public static bool IsKeyPressed(int code) => _api != null && _api->IsKeyPressed(code) != 0;
     public static bool IsMouseDown(int code) => _api != null && _api->IsMouseDown(code) != 0;
+
+    public static void LoadScene(string path)
+    {
+        if (_api == null) return;
+        byte[] buffer = Encoding.UTF8.GetBytes(path + "\0");
+        fixed (byte* p = buffer)
+        {
+            _api->LoadScene(p);
+        }
+    }
 
     public static string FromUtf8(byte* text)
     {

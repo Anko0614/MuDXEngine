@@ -5,6 +5,7 @@
 
 #include "../Engine/Camera.h"
 #include "../Engine/Engine.h"
+#include "../Engine/Project.h"
 #include "../Engine/Scene.h"
 #include "../Engine/SceneRenderer.h"
 #include "../Engine/ScriptSystem.h"
@@ -60,6 +61,8 @@ private:
 
     // アセット関連。
     std::wstring GetSceneDirectory() const;
+    // アセット解決の基準フォルダ（プロジェクトが開いていればそのルート、なければシーンフォルダ）。
+    std::wstring GetProjectDirectory() const;
     void RefreshAssetBaseDirectory();
     // 選択ファイルを取り込み、シーン基準の相対パス（UTF-8）を返す。失敗時は空。
     std::string ImportAssetFile(const std::wstring& sourcePath);
@@ -70,10 +73,15 @@ private:
     // スクリプトファイルを既定のテキストエディタで開く。
     void OpenScriptFile(const std::string& relativePath);
 
+    void NewProject();
+    void OpenProject();
     void NewScene();
     void OpenScene();
+    void OpenSceneFile(const std::wstring& path);
     void SaveScene(bool saveAs);
     void BuildGame();
+    // Play中にスクリプト要求でシーンを差し替える（空パスは現在のシーンの再読み込み）。
+    void LoadSceneForPlay(const std::string& relativePath);
     void StartPlay();
     void StopPlay();
     void ShowResult(const std::string& title, const std::string& message);
@@ -108,6 +116,9 @@ private:
     std::wstring m_scenePath;   // 空なら未保存
     std::string m_savedJson;    // 保存時点のシリアライズ（未保存変更の検出用）
     std::string m_playSnapshot; // Play開始時点のスナップショット
+    std::wstring m_projectPath; // project.json のパス（空ならプロジェクト未オープン）
+    Engine::ProjectSettings m_projectSettings;
+    std::string m_playScenePath; // Play中の現在シーン（プロジェクト基準の相対パス）
     std::string m_lastTitle;
 
     bool m_popupRequested = false;

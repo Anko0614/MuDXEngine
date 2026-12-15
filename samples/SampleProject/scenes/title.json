@@ -1,0 +1,71 @@
+{
+  "entities": [
+    {
+      "camera": {
+        "fovY": 1.0471974611282349,
+        "isMain": true,
+        "orthoHalfHeight": 5.0,
+        "orthographic": true
+      },
+      "id": 1,
+      "name": "Main Camera",
+      "parent": 0,
+      "position": [
+        0.0,
+        3.0,
+        -8.0
+      ],
+      "rotation": [
+        0.25999999046325684,
+        0.0,
+        0.0
+      ],
+      "scale": [
+        1.0,
+        1.0,
+        1.0
+      ]
+    },
+    {
+      "id": 2,
+      "name": "Title Panel",
+      "parent": 0,
+      "position": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "scale": [
+        1.0,
+        1.0,
+        1.0
+      ],
+      "script": {
+        "path": "assets/Title.cs"
+      },
+      "sprite": {
+        "color": [
+          0.25,
+          0.5,
+          0.949999988079071,
+          1.0
+        ],
+        "flipX": false,
+        "flipY": false,
+        "size": [
+          6.0,
+          3.0
+        ],
+        "sortingOrder": 0,
+        "texture": ""
+      }
+    }
+  ],
+  "name": "Title",
+  "version": 4
+}

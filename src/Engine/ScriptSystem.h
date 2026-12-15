@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "../Platform/Input.h"
 #include "Scene.h"
@@ -41,8 +42,14 @@ public:
 
     // シーンが参照する .cs をコンパイルする（Build Game 用。成功で true）。
     bool CompileScripts(Scene& scene);
+    // 指定された .cs 群（アセット基準の相対パス）をまとめてコンパイルする（複数シーン用）。
+    bool CompileScriptPaths(const std::vector<std::string>& relativePaths);
     // スクリプトを読み込み OnStart を呼ぶ（Play開始 / Player起動時）。
-    void Start(Scene& scene);
+    // input を渡すと OnStart の中でも入力が読める。
+    void Start(Scene& scene, const Platform::Input* input = nullptr);
+    // スクリプトからのシーン遷移要求を取り出す。要求があれば true を返し、
+    // outPath に遷移先（アセット基準の相対パス。空なら現在のシーンの再読み込み）を入れる。
+    bool ConsumeSceneLoadRequest(std::string& outPath);
     // OnUpdate を呼ぶ（固定タイムステップから呼ぶ。物理の前に実行する）。
     void Update(Scene& scene, float deltaTime, const Platform::Input& input);
     // 物理で発生した衝突イベントを OnCollision / OnTrigger へ通知する（物理の後に呼ぶ）。

@@ -1,0 +1,220 @@
+{
+  "entities": [
+    {
+      "camera": {
+        "fovY": 1.0471974611282349,
+        "isMain": true,
+        "orthoHalfHeight": 5.0,
+        "orthographic": false
+      },
+      "id": 1,
+      "name": "Main Camera",
+      "parent": 0,
+      "position": [
+        0.0,
+        3.0,
+        -8.0
+      ],
+      "rotation": [
+        0.25999999046325684,
+        0.0,
+        0.0
+      ],
+      "scale": [
+        1.0,
+        1.0,
+        1.0
+      ]
+    },
+    {
+      "id": 2,
+      "light": {
+        "color": [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "intensity": 1.0
+      },
+      "name": "Directional Light",
+      "parent": 0,
+      "position": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "rotation": [
+        0.8999999761581421,
+        -0.5,
+        0.0
+      ],
+      "scale": [
+        1.0,
+        1.0,
+        1.0
+      ]
+    },
+    {
+      "collider": {
+        "offset": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "radius": 0.5,
+        "shape": "Box",
+        "size": [
+          1.0,
+          0.10000000149011612,
+          1.0
+        ],
+        "trigger": false
+      },
+      "id": 3,
+      "mesh": {
+        "checker": true,
+        "color": [
+          0.8999999761581421,
+          0.949999988079071,
+          1.0,
+          1.0
+        ],
+        "model": "",
+        "texture": "",
+        "type": "Plane",
+        "uvRepeat": 10.0
+      },
+      "name": "Ground",
+      "parent": 0,
+      "position": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "scale": [
+        20.0,
+        1.0,
+        20.0
+      ]
+    },
+    {
+      "collider": {
+        "offset": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "radius": 0.5,
+        "shape": "Box",
+        "size": [
+          0.5,
+          0.5,
+          0.5
+        ],
+        "trigger": false
+      },
+      "id": 4,
+      "mesh": {
+        "checker": false,
+        "color": [
+          0.30000001192092896,
+          0.6000000238418579,
+          1.0,
+          1.0
+        ],
+        "model": "",
+        "texture": "",
+        "type": "Cube",
+        "uvRepeat": 0.0
+      },
+      "name": "Player",
+      "parent": 0,
+      "position": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "rigidbody": {
+        "bounciness": 0.0,
+        "gravity": true,
+        "velocity": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "rotation": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "scale": [
+        1.0,
+        1.0,
+        1.0
+      ],
+      "script": {
+        "path": "assets/GamePlayer.cs"
+      }
+    },
+    {
+      "collider": {
+        "offset": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "radius": 0.6000000238418579,
+        "shape": "Sphere",
+        "size": [
+          1.0,
+          1.0,
+          1.0
+        ],
+        "trigger": true
+      },
+      "id": 5,
+      "mesh": {
+        "checker": false,
+        "color": [
+          1.0,
+          0.8500000238418579,
+          0.20000000298023224,
+          1.0
+        ],
+        "model": "",
+        "texture": "",
+        "type": "Cylinder",
+        "uvRepeat": 0.0
+      },
+      "name": "Coin",
+      "parent": 0,
+      "position": [
+        2.0,
+        1.0,
+        0.0
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "scale": [
+        1.0,
+        1.0,
+        1.0
+      ],
+      "script": {
+        "path": "assets/Coin.cs"
+      }
+    }
+  ],
+  "name": "Game",
+  "version": 4
+}

@@ -34,36 +34,51 @@ std::wstring Utf8ToWide(const std::string& text) {
 
 } // namespace
 
-bool PlayerApp::Initialize(Engine::Engine& engine, const std::wstring& scenePath) {
+bool PlayerApp::Initialize(Engine::Engine& engine, const std::wstring& baseDirectory,
+                           const std::string& startScene, const std::string& titleOverride) {
     m_engine = &engine;
+    m_baseDirectory = baseDirectory;
 
     if (!m_sceneRenderer.Initialize(engine.GetGraphics())) {
         return false;
     }
-    // アセットの相対パスはシーンファイルのあるフォルダを基準に解決する。
-    m_sceneRenderer.SetAssetBaseDirectory(
-        std::filesystem::path(scenePath).parent_path().wstring());
-    m_scriptSystem.SetAssetBaseDirectory(
-        std::filesystem::path(scenePath).parent_path().wstring());
+    // アセットの相対パスはプロジェクトフォルダを基準に解決する。
+    m_sceneRenderer.SetAssetBaseDirectory(baseDirectory);
+    m_scriptSystem.SetAssetBaseDirectory(baseDirectory);
     // Playerはコンパイル済み GameScripts.dll を読む（.csのコンパイルはエディタ側で行う）。
     m_scriptSystem.SetMode(Engine::ScriptSystem::Mode::LoadPrebuilt);
 
-    std::ifstream stream(std::filesystem::path(scenePath), std::ios::binary);
-    if (stream) {
-        const std::string text((std::istreambuf_iterator<char>(stream)),
-                               std::istreambuf_iterator<char>());
-        if (!m_scene.Deserialize(text)) {
-            Core::LogError("Failed to load scene; using default scene");
-            m_scene.CreateDefaultScene();
-        }
-    } else {
-        Core::LogInfo("scene.json not found; using default scene");
+    if (!LoadScene(startScene)) {
+        Core::LogInfo("start scene not loaded; using default scene");
         m_scene.CreateDefaultScene();
+        m_currentScenePath.clear();
+        m_scriptSystem.Start(m_scene, &engine.GetInput());
     }
 
-    engine.GetWindow().SetTitle(Utf8ToWide(m_scene.name));
-    m_scriptSystem.Start(m_scene);
+    engine.GetWindow().SetTitle(
+        Utf8ToWide(titleOverride.empty() ? m_scene.name : titleOverride));
     Core::LogInfo("MuDX Player initialized");
+    return true;
+}
+
+bool PlayerApp::LoadScene(const std::string& relativePath) {
+    const std::filesystem::path sceneFile =
+        std::filesystem::path(m_baseDirectory) /
+        std::filesystem::path(std::u8string(relativePath.begin(), relativePath.end()));
+    std::ifstream stream(sceneFile, std::ios::binary);
+    if (!stream) {
+        Core::LogError("Scene file not found: " + relativePath);
+        return false;
+    }
+    const std::string text((std::istreambuf_iterator<char>(stream)),
+                           std::istreambuf_iterator<char>());
+    m_scriptSystem.Stop();
+    if (!m_scene.Deserialize(text)) {
+        Core::LogError("Failed to load scene: " + relativePath);
+        return false;
+    }
+    m_currentScenePath = relativePath;
+    m_scriptSystem.Start(m_scene, &m_engine->GetInput());
     return true;
 }
 
@@ -72,6 +87,15 @@ void PlayerApp::Update(float deltaTime) {
     m_scriptSystem.Update(m_scene, deltaTime, m_engine->GetInput());
     m_scene.Update(deltaTime);
     m_scriptSystem.DispatchCollisions(m_scene);
+    // スクリプトからのシーン遷移要求があれば、ステップの終わりに差し替える。
+    std::string loadPath;
+    if (m_scriptSystem.ConsumeSceneLoadRequest(loadPath)) {
+        const std::string target = loadPath.empty() ? m_currentScenePath : loadPath;
+        if (!target.empty() && !LoadScene(target)) {
+            // 読み込み失敗時は現在のシーンのスクリプトを再開する。
+            m_scriptSystem.Start(m_scene, &m_engine->GetInput());
+        }
+    }
 }
 
 void PlayerApp::Render() {

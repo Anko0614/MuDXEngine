@@ -36,6 +36,9 @@
     <ClCompile Include="src\Engine\ScriptSystem.cpp">
       <Filter>src\Engine</Filter>
     </ClCompile>
+    <ClCompile Include="src\Engine\Project.cpp">
+      <Filter>Engine</Filter>
+    </ClCompile>
     <ClCompile Include="src\Graphics\Buffer.cpp">
       <Filter>src\Graphics</Filter>
     </ClCompile>
@@ -85,6 +88,9 @@
     </ClInclude>
     <ClInclude Include="src\Engine\ScriptSystem.h">
       <Filter>src\Engine</Filter>
+    </ClInclude>
+    <ClInclude Include="src\Engine\Project.h">
+      <Filter>Engine</Filter>
     </ClInclude>
     <ClInclude Include="src\Graphics\Buffer.h">
       <Filter>src\Graphics</Filter>
