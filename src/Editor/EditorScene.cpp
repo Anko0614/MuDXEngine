@@ -2335,6 +2335,14 @@ void EditorScene::DrawInspectorPanel() {
         if (!entity->script && ImGui::MenuItem("Script")) {
             entity->script = Engine::ScriptComponent{};
         }
+        const bool allAdded = entity->meshRenderer && entity->spriteRenderer &&
+                              entity->textRenderer && entity->audioSource &&
+                              entity->particleEmitter && entity->light && entity->camera &&
+                              entity->rotator && entity->collider && entity->rigidbody &&
+                              entity->script;
+        if (allAdded) {
+            ImGui::MenuItem("(All components added)", nullptr, false, false);
+        }
         ImGui::EndPopup();
     }
 
