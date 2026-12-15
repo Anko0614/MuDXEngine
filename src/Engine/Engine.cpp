@@ -22,6 +22,8 @@ bool Engine::Initialize(const EngineConfig& config) {
         return false;
     }
 
+    m_input.Initialize(m_window.GetHandle());
+
     // ウィンドウのリサイズに合わせて描画ターゲットを作り直す。
     m_window.SetResizeCallback([this](std::uint32_t width, std::uint32_t height) {
         m_graphics.Resize(width, height);
@@ -38,7 +40,10 @@ int Engine::Run(const UpdateCallback& update, const RenderCallback& render) {
     float accumulator = 0.0f;
 
     while (m_window.ProcessMessages()) {
-        if (GetAsyncKeyState(VK_ESCAPE) & 0x8000) {
+        // 入力状態をフレームの最初に取り込む。「押された瞬間」の判定はこのフレーム内で有効。
+        m_input.Update();
+
+        if (m_input.IsKeyDown(Platform::Key::Escape)) {
             break;
         }
         if (m_window.IsMinimized()) {
