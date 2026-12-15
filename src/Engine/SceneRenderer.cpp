@@ -210,7 +210,9 @@ bool CreateCubeMesh(Graphics::GraphicsDevice& graphics,
 
 // XZ平面の1x1四角形（上向き）。
 bool CreatePlaneMesh(Graphics::GraphicsDevice& graphics,
-                     Graphics::VertexBuffer& vb, Graphics::IndexBuffer& ib) {
+                     Graphics::VertexBuffer& vb, Graphics::IndexBuffer& ib,
+                     std::vector<Core::Vec3>* outPositions = nullptr,
+                     std::vector<std::uint32_t>* outIndices = nullptr) {
     const float h = 0.5f;
     const std::vector<Vertex> vertices = {
         {{-h, 0.0f, h}, {0.0f, 1.0f, 0.0f}, {0.0f, 1.0f}, kWhite},
@@ -224,7 +226,9 @@ bool CreatePlaneMesh(Graphics::GraphicsDevice& graphics,
 
 // 円柱（半径0.5、高さ1、Y軸方向）。
 bool CreateCylinderMesh(Graphics::GraphicsDevice& graphics,
-                        Graphics::VertexBuffer& vb, Graphics::IndexBuffer& ib) {
+                        Graphics::VertexBuffer& vb, Graphics::IndexBuffer& ib,
+                        std::vector<Core::Vec3>* outPositions = nullptr,
+                        std::vector<std::uint32_t>* outIndices = nullptr) {
     constexpr int kSegments = 20;
     constexpr float kRadius = 0.5f;
     constexpr float kHalfHeight = 0.5f;
@@ -267,7 +271,9 @@ bool CreateCylinderMesh(Graphics::GraphicsDevice& graphics,
 // 球（半径0.5）。三角形は外側から見て時計回りになるよう並べる
 // （逆向きだと裏面カリングで表側が消え、裏返って見える）。
 bool CreateSphereMesh(Graphics::GraphicsDevice& graphics,
-                      Graphics::VertexBuffer& vb, Graphics::IndexBuffer& ib) {
+                      Graphics::VertexBuffer& vb, Graphics::IndexBuffer& ib,
+                      std::vector<Core::Vec3>* outPositions = nullptr,
+                      std::vector<std::uint32_t>* outIndices = nullptr) {
     constexpr int kLatSegments = 12;
     constexpr int kLonSegments = 16;
     constexpr float kRadius = 0.5f;
@@ -750,10 +756,13 @@ void SceneRenderer::DrawSelectionOutline(Mesh& mesh, const Core::Mat4& world,
         lineVertices.push_back({adjusted, {0.0f, 1.0f, 0.0f}, {0.0f, 0.0f}, color});
     };
     for (const Mesh::Edge& edge : mesh.edges) {
+        // 開いた境界（平面の縁など）は裏側から見ても輪郭として描く。
         const bool silhouette =
-            edge.tri1 < 0 ? frontFacing[edge.tri0] != 0
+            edge.tri1 < 0 ? true
                           : frontFacing[edge.tri0] != frontFacing[edge.tri1];
-        const bool creaseVisible = edge.crease && frontFacing[edge.tri0] != 0;
+        const bool creaseVisible =
+            edge.crease && (frontFacing[edge.tri0] != 0 ||
+                            (edge.tri1 >= 0 && frontFacing[edge.tri1] != 0));
         if (!silhouette && !creaseVisible) {
             continue;
         }
@@ -789,7 +798,8 @@ void SceneRenderer::DrawSelectionOutline(Mesh& mesh, const Core::Mat4& world,
     m_constantBuffer.BindPixelShader(context, 0);
     m_vertexShader.Bind(context);
     m_pixelShader.Bind(context);
-    m_whiteTexture.Bind(context, 0);
+    ID3D11ShaderResourceView* view = m_whiteTexture.GetView();
+    context->PSSetShaderResources(0, 1, &view);
     m_lineBuffer.Bind(context);
     context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_LINELIST);
     context->Draw(needed, 0);
