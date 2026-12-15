@@ -110,4 +110,18 @@ inline Mat4 Mat4OrthographicLH(float width, float height, float nearZ, float far
     return result;
 }
 
+// 任意範囲の平行投影行列（左手座標系）。
+// 画面ピクセル座標（左上原点、y下向き）には left=0, right=幅, top=0, bottom=高さ を渡す。
+inline Mat4 Mat4OrthographicOffCenterLH(float left, float right, float top, float bottom,
+                                        float nearZ, float farZ) {
+    Mat4 result{};
+    result.m[0][0] = 2.0f / (right - left);
+    result.m[1][1] = 2.0f / (top - bottom);
+    result.m[2][2] = 1.0f / (farZ - nearZ);
+    result.m[3][0] = -(right + left) / (right - left);
+    result.m[3][1] = -(top + bottom) / (top - bottom);
+    result.m[3][2] = -nearZ / (farZ - nearZ);
+    return result;
+}
+
 } // namespace MuDX::Core
