@@ -154,10 +154,12 @@
     <ClCompile Include="src\App\TriangleScene.cpp" />
     <ClCompile Include="src\Graphics\Buffer.cpp" />
     <ClCompile Include="src\Graphics\GraphicsDevice.cpp" />
+    <ClCompile Include="src\App\BreakoutScene.cpp" />
     <ClCompile Include="src\App\CubeScene.cpp" />
     <ClCompile Include="src\App\SpriteScene.cpp" />
     <ClCompile Include="src\Graphics\Shader.cpp" />
     <ClCompile Include="src\Graphics\SpriteBatch.cpp" />
+    <ClCompile Include="src\Graphics\TextRenderer.cpp" />
     <ClCompile Include="src\Graphics\Texture.cpp" />
     <ClCompile Include="src\Platform\Input.cpp" />
     <ClCompile Include="src\Platform\Window.cpp" />
@@ -170,10 +172,12 @@
     <ClInclude Include="src\App\TriangleScene.h" />
     <ClInclude Include="src\Graphics\Buffer.h" />
     <ClInclude Include="src\Graphics\GraphicsDevice.h" />
+    <ClInclude Include="src\App\BreakoutScene.h" />
     <ClInclude Include="src\App\CubeScene.h" />
     <ClInclude Include="src\App\SpriteScene.h" />
     <ClInclude Include="src\Graphics\Shader.h" />
     <ClInclude Include="src\Graphics\SpriteBatch.h" />
+    <ClInclude Include="src\Graphics\TextRenderer.h" />
     <ClInclude Include="src\Graphics\Texture.h" />
     <ClInclude Include="src\Platform\Input.h" />
     <ClInclude Include="src\Platform\Window.h" />
