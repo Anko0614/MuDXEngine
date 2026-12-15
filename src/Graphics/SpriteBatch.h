@@ -25,6 +25,10 @@ public:
     // position は左上座標、size はピクセル単位の大きさ、rotation は中心まわりの回転（ラジアン）。
     void Draw(Texture& texture, Core::Vec2 position, Core::Vec2 size,
               const Core::Color& color = {1.0f, 1.0f, 1.0f, 1.0f}, float rotation = 0.0f);
+    // テクスチャの一部（UV範囲）だけを描く。フォントアトラスなどで使う。
+    void DrawRegion(Texture& texture, Core::Vec2 position, Core::Vec2 size,
+                    Core::Vec2 uvMin, Core::Vec2 uvMax,
+                    const Core::Color& color = {1.0f, 1.0f, 1.0f, 1.0f}, float rotation = 0.0f);
     void End();
 
 private:
