@@ -43,6 +43,9 @@ internal unsafe struct NativeApiTable
     public delegate* unmanaged[Cdecl]<byte*, void> LoadScene;
     public delegate* unmanaged[Cdecl]<uint, byte*, void> SetText;
     public delegate* unmanaged[Cdecl]<uint, byte*> GetText;
+    public delegate* unmanaged[Cdecl]<byte*, float, int, float, void> PlaySound;
+    public delegate* unmanaged[Cdecl]<void> StopAllSounds;
+    public delegate* unmanaged[Cdecl]<float, void> SetMasterVolume;
 }
 
 /// <summary>ネイティブAPIへのアクセス口。Host.Initialize でテーブルを受け取る。</summary>
@@ -158,6 +161,28 @@ internal static unsafe class Native
         if (_api == null) return string.Empty;
         byte* p = _api->GetText(id);
         return p == null ? string.Empty : Marshal.PtrToStringUTF8((IntPtr)p) ?? string.Empty;
+    }
+
+    public static void PlaySound(string path, float volume, bool loop, float pitch)
+    {
+        if (_api == null) return;
+        byte[] buffer = Encoding.UTF8.GetBytes(path + "\0");
+        fixed (byte* p = buffer)
+        {
+            _api->PlaySound(p, volume, loop ? 1 : 0, pitch);
+        }
+    }
+
+    public static void StopAllSounds()
+    {
+        if (_api == null) return;
+        _api->StopAllSounds();
+    }
+
+    public static void SetMasterVolume(float volume)
+    {
+        if (_api == null) return;
+        _api->SetMasterVolume(volume);
     }
 
     public static string FromUtf8(byte* text)

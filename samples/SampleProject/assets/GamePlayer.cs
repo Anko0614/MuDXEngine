@@ -24,6 +24,7 @@ public class GamePlayer : ScriptBehaviour
         }
         if (_grounded && Input.GetKeyDown(KeyCode.Space))
         {
+            Audio.Play("assets/jump.wav");
             velocity.Y = 6.0f;
             _grounded = false;
         }

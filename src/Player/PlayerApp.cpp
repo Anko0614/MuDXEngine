@@ -45,6 +45,8 @@ bool PlayerApp::Initialize(Engine::Engine& engine, const std::wstring& baseDirec
     // アセットの相対パスはプロジェクトフォルダを基準に解決する。
     m_sceneRenderer.SetAssetBaseDirectory(baseDirectory);
     m_scriptSystem.SetAssetBaseDirectory(baseDirectory);
+    engine.GetAudio().SetAssetBaseDirectory(baseDirectory);
+    m_scriptSystem.SetAudioSystem(&engine.GetAudio());
     // Playerはコンパイル済み GameScripts.dll を読む（.csのコンパイルはエディタ側で行う）。
     m_scriptSystem.SetMode(Engine::ScriptSystem::Mode::LoadPrebuilt);
 
@@ -53,6 +55,7 @@ bool PlayerApp::Initialize(Engine::Engine& engine, const std::wstring& baseDirec
         m_scene.CreateDefaultScene();
         m_currentScenePath.clear();
         m_scriptSystem.Start(m_scene, &engine.GetInput());
+        engine.GetAudio().PlaySceneSources(m_scene);
     }
 
     engine.GetWindow().SetTitle(
@@ -73,12 +76,14 @@ bool PlayerApp::LoadScene(const std::string& relativePath) {
     const std::string text((std::istreambuf_iterator<char>(stream)),
                            std::istreambuf_iterator<char>());
     m_scriptSystem.Stop();
+    m_engine->GetAudio().StopAll();
     if (!m_scene.Deserialize(text)) {
         Core::LogError("Failed to load scene: " + relativePath);
         return false;
     }
     m_currentScenePath = relativePath;
     m_scriptSystem.Start(m_scene, &m_engine->GetInput());
+    m_engine->GetAudio().PlaySceneSources(m_scene);
     return true;
 }
 
@@ -94,6 +99,7 @@ void PlayerApp::Update(float deltaTime) {
         if (!target.empty() && !LoadScene(target)) {
             // 読み込み失敗時は現在のシーンのスクリプトを再開する。
             m_scriptSystem.Start(m_scene, &m_engine->GetInput());
+            m_engine->GetAudio().PlaySceneSources(m_scene);
         }
     }
 }

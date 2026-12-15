@@ -690,7 +690,7 @@ void Scene::StepPhysicsSubstep(
 
 std::string Scene::Serialize() const {
     Json root;
-    root["version"] = 5;
+    root["version"] = 6;
     root["name"] = name;
     root["entities"] = Json::array();
 
@@ -730,6 +730,15 @@ std::string Scene::Serialize() const {
                 {"color", ColorToJson(entity.textRenderer->color)},
                 {"alignment", static_cast<int>(entity.textRenderer->alignment)},
                 {"sortingOrder", entity.textRenderer->sortingOrder},
+            };
+        }
+        if (entity.audioSource) {
+            item["audio"] = {
+                {"clip", entity.audioSource->clipPath},
+                {"volume", entity.audioSource->volume},
+                {"pitch", entity.audioSource->pitch},
+                {"loop", entity.audioSource->loop},
+                {"playOnStart", entity.audioSource->playOnStart},
             };
         }
         if (entity.light) {
@@ -831,6 +840,15 @@ bool Scene::Deserialize(const std::string& jsonText) {
                                                       : TextAlignment::Left;
                     text.sortingOrder = item["text"].value("sortingOrder", 0);
                     entity.textRenderer = text;
+                }
+                if (item.contains("audio")) {
+                    AudioSourceComponent audio;
+                    audio.clipPath = item["audio"].value("clip", std::string{});
+                    audio.volume = std::clamp(item["audio"].value("volume", 1.0f), 0.0f, 4.0f);
+                    audio.pitch = std::clamp(item["audio"].value("pitch", 1.0f), 0.25f, 4.0f);
+                    audio.loop = item["audio"].value("loop", false);
+                    audio.playOnStart = item["audio"].value("playOnStart", true);
+                    entity.audioSource = audio;
                 }
                 if (item.contains("light")) {
                     LightComponent light;

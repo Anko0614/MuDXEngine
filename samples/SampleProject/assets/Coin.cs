@@ -23,6 +23,7 @@ public class Coin : ScriptBehaviour
         {
             score.Text = "Coins: " + _score + " / 2";
         }
+        Audio.Play("assets/coin.wav");
         Debug.Log("Coin collected! Score: " + _score);
         Entity.Destroy();
         if (_score >= 2)

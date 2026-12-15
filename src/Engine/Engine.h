@@ -7,6 +7,7 @@
 #include "../Graphics/GraphicsDevice.h"
 #include "../Platform/Input.h"
 #include "../Platform/Window.h"
+#include "AudioSystem.h"
 
 namespace MuDX::Engine {
 
@@ -44,6 +45,7 @@ public:
     void RequestExit() { m_exitRequested = true; }
 
     Graphics::GraphicsDevice& GetGraphics() { return m_graphics; }
+    AudioSystem& GetAudio() { return m_audio; }
     Platform::Window& GetWindow() { return m_window; }
     Platform::Input& GetInput() { return m_input; }
 
@@ -59,6 +61,7 @@ private:
     Platform::Window m_window;
     Platform::Input m_input;
     Graphics::GraphicsDevice m_graphics;
+    AudioSystem m_audio;
     float m_fps = 0.0f;
     float m_frameTimeMs = 0.0f;
     float m_frameDeltaTime = 0.0f;
