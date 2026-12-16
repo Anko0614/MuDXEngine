@@ -18,6 +18,7 @@
 #include "ModelLoader.h"
 #include "ParticleSystem.h"
 #include "Scene.h"
+#include "ShadowMapMath.h"
 
 namespace MuDX::Engine {
 
@@ -82,9 +83,12 @@ private:
         Core::Mat4 world;
         Core::Mat4 view;
         Core::Mat4 projection;
+        Core::Mat4 shadowViewProjection; // ワールド→シャドウマップ変換
         Core::Color tint;
         Core::Color lightDirection; // xyz: 光源への方向、w: 強さ
         Core::Color lightColor;
+        // x: 影の強さ、y: 1テクセル分のUV、z: 深度バイアス、w: 法線バイアス（ワールド単位）
+        Core::Color shadowParams;
         float uvRepeat;
         float alphaCutout;      // 1でテクスチャのアルファ切り抜き有効
         float solidColor;       // 1でライティングなしの単色描画（輪郭用）
@@ -103,23 +107,36 @@ private:
     // useSubMeshTextures が true の場合、サブメッシュごとのテクスチャで描く
     // （texture はテクスチャ未設定サブメッシュの代替として使う）。
     // transparentPass が true の場合は半透明サブメッシュだけを描く（false はそれ以外）。
+    // receiveShadow が false の場合は影を受けない（グリッド・ワイヤーフレーム用）。
     void DrawMesh(Mesh& mesh, const Core::Mat4& world, const Core::Mat4& viewProjection,
                   Graphics::Texture& texture, const Core::Color& tint, float uvRepeat,
                   D3D11_PRIMITIVE_TOPOLOGY topology, bool useSubMeshTextures = false,
-                  bool transparentPass = false, const SkinningData* skinning = nullptr);
-    // 選択輪郭の描画対象1件（選択エンティティとその子孫のメッシュ）。
-    struct OutlineItem {
+                  bool transparentPass = false, const SkinningData* skinning = nullptr,
+                  bool receiveShadow = true);
+    // メッシュエンティティ1件分の描画情報（影・本体・半透明・輪郭で共通）。
+    // スキニング入力は1回だけ作り、全パスで同じポーズを使う。
+    struct RenderItem {
+        const Entity* entity = nullptr;
         Mesh* mesh = nullptr;
-        Core::Mat4 world;
         Graphics::Texture* texture = nullptr;
         bool useSubMeshTextures = false;
+        bool hasTransparentSubMesh = false; // 半透明パスでも描く必要があるか
+        Core::Mat4 world;
+        Core::Color tint{1.0f, 1.0f, 1.0f, 1.0f};
+        float uvRepeat = 1.0f;
         SkinningData skinning;
         bool hasSkinning = false;
     };
+    // シャドウマップ（深度テクスチャ）を指定解像度で用意する。失敗時は false。
+    bool EnsureShadowMap(std::uint32_t mapSize);
+    // 全メッシュの深度をシャドウマップへ描く（半透明サブメッシュは影を落とさない）。
+    void DrawShadowMap(std::vector<RenderItem>& items, const ShadowCamera& shadowCamera);
+    // 深度パスでメッシュ1件を描く（スキニング＋モーフ適用後の形で影を落とす）。
+    void DrawShadowMesh(RenderItem& item, const ShadowCamera& shadowCamera);
     // ステンシル方式で選択輪郭を描く（本体の内側には描かれない）。
     // 全対象のシルエットをステンシルに書き、画面上で少しずらして描くことで
     // シルエットに沿った一定の太さの輪郭を作る。
-    void DrawSelectionOutline(const std::vector<OutlineItem>& items,
+    void DrawSelectionOutline(const std::vector<RenderItem*>& items,
                               const Core::Mat4& viewProjection, const Core::Color& color);
     // サブメッシュのアルファ描画方式をテクスチャのアルファ統計から決める。
     // 0: 不透明、1: 切り抜き、2: 半透明ブレンド。
@@ -188,6 +205,19 @@ private:
     // Render() がシーンのライトから設定する現在のライト定数。
     Core::Color m_lightDirection{0.4f, 0.8f, -0.3f, 1.0f};
     Core::Color m_lightColor{1.0f, 1.0f, 1.0f, 1.0f};
+
+    // シャドウマップ（深度テクスチャ＋比較サンプラー＋深度専用ピクセルシェーダ）。
+    Graphics::PixelShader m_shadowPixelShader;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> m_shadowTexture;
+    Microsoft::WRL::ComPtr<ID3D11DepthStencilView> m_shadowDepthView;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> m_shadowView;
+    Microsoft::WRL::ComPtr<ID3D11SamplerState> m_shadowSampler;
+    Microsoft::WRL::ComPtr<ID3D11RasterizerState> m_shadowRasterizerState;
+    std::uint32_t m_shadowMapSize = 0;       // 現在確保済みの解像度
+    std::uint32_t m_shadowFailedSize = 0;    // 作成に失敗した解像度（再試行とログ連発を防ぐ）
+    bool m_shadowEnabled = false;            // 今フレーム影を描いたか
+    Core::Mat4 m_shadowViewProjection = Core::Mat4Identity();
+    Core::Color m_shadowParams{0.0f, 0.0f, 0.0f, 0.0f};
 
     std::wstring m_assetBaseDirectory;
     std::map<std::string, FontEntry> m_fontCache;

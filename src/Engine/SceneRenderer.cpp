@@ -46,9 +46,11 @@ cbuffer Scene : register(b0)
     row_major float4x4 world;
     row_major float4x4 view;
     row_major float4x4 projection;
+    row_major float4x4 shadowViewProjection;
     float4 tint;
     float4 lightDirection;
     float4 lightColor;
+    float4 shadowParams; // x: 強さ、y: 1テクセル分のUV、z: 深度バイアス、w: 法線バイアス
     float uvRepeat;
     float alphaCutout;
     float solidColor;
@@ -63,6 +65,8 @@ cbuffer Scene : register(b0)
 
 Texture2D meshTexture : register(t0);
 SamplerState meshSampler : register(s0);
+Texture2D<float> shadowMap : register(t5);
+SamplerComparisonState shadowSampler : register(s1);
 
 // ボーン行列は float4 の行として渡す（1ボーン=4行）。
 StructuredBuffer<float4> bonePalette : register(t1);
@@ -94,6 +98,7 @@ struct VSOutput
     float3 normal : NORMAL;
     float2 uv : TEXCOORD;
     float4 color : COLOR;
+    float3 worldPosition : TEXCOORD1;
 };
 
 // ボーンパレットで位置を変形する（行ベクトル方式）。
@@ -150,6 +155,7 @@ VSOutput VSMain(VSInput input)
         }
     }
     output.position = mul(float4(pos, 1.0f), mvp);
+    output.worldPosition = mul(float4(pos, 1.0f), world).xyz;
     output.normal = mul(normal, (float3x3)world);
     if (outlineThickness > 0.0f) {
         // 選択輪郭: 画面上で一定ピクセルだけずらして描く（複数方向に描いて
@@ -160,6 +166,42 @@ VSOutput VSMain(VSInput input)
     output.uv = input.uv * uvRepeat;
     output.color = input.color;
     return output;
+}
+
+// シャドウマップから影係数を求める（1: 影なし、0: 完全に影）。
+// PCF 3x3で境界を柔らかくし、法線バイアスと傾きに応じた深度バイアスで
+// シャドウアクネを抑える。影の範囲外は影なしとして扱う。
+float ComputeShadowFactor(float3 worldPosition, float3 normal)
+{
+    if (shadowParams.x <= 0.0f) {
+        return 1.0f;
+    }
+    float3 biasedPosition = worldPosition + normal * shadowParams.w;
+    float4 shadowClip = mul(float4(biasedPosition, 1.0f), shadowViewProjection);
+    if (shadowClip.w <= 0.0f) {
+        return 1.0f;
+    }
+    float3 shadowNdc = shadowClip.xyz / shadowClip.w;
+    float2 shadowUv = float2(shadowNdc.x * 0.5f + 0.5f, 0.5f - shadowNdc.y * 0.5f);
+    if (shadowUv.x < 0.0f || shadowUv.x > 1.0f || shadowUv.y < 0.0f || shadowUv.y > 1.0f ||
+        shadowNdc.z < 0.0f || shadowNdc.z > 1.0f) {
+        return 1.0f;
+    }
+    float dotNL = saturate(dot(normal, normalize(lightDirection.xyz)));
+    float bias = shadowParams.z * (1.0f + 3.0f * (1.0f - dotNL));
+    float receiverDepth = shadowNdc.z - bias;
+    float lit = 0.0f;
+    [unroll]
+    for (int offsetY = -1; offsetY <= 1; ++offsetY) {
+        [unroll]
+        for (int offsetX = -1; offsetX <= 1; ++offsetX) {
+            lit += shadowMap.SampleCmpLevelZero(
+                shadowSampler, shadowUv + float2(offsetX, offsetY) * shadowParams.y,
+                receiverDepth);
+        }
+    }
+    lit /= 9.0f;
+    return lerp(1.0f, lit, shadowParams.x);
 }
 
 float4 PSMain(VSOutput input, bool isFrontFace : SV_IsFrontFace) : SV_TARGET
@@ -176,9 +218,20 @@ float4 PSMain(VSOutput input, bool isFrontFace : SV_IsFrontFace) : SV_TARGET
         normal = -normal; // 両面描画時に裏面の法線を反転する
     }
     float diffuse = max(dot(normal, normalize(lightDirection.xyz)), 0.0f);
-    float3 lighting = 0.35f + lightColor.rgb * diffuse * lightDirection.w * 0.65f;
+    float shadowFactor = ComputeShadowFactor(input.worldPosition, normal);
+    float3 lighting = 0.35f + lightColor.rgb * diffuse * shadowFactor * lightDirection.w * 0.65f;
     return float4(texColor.rgb * input.color.rgb * tint.rgb * lighting,
                   texColor.a * input.color.a * tint.a);
+}
+
+// シャドウマップ用ピクセルシェーダ。色は書かず、アルファ切り抜きだけ効かせる
+// （髪カード等の影が四角くならないようにする）。
+void PSDepthMain(VSOutput input)
+{
+    float4 texColor = meshTexture.Sample(meshSampler, input.uv);
+    if (alphaCutout > 0.5f && texColor.a < 0.5f) {
+        discard;
+    }
 }
 )";
 
@@ -549,6 +602,9 @@ bool SceneRenderer::Initialize(Graphics::GraphicsDevice& graphics) {
     if (!m_pixelShader.Create(device, kShaderSource, "PSMain")) {
         return false;
     }
+    if (!m_shadowPixelShader.Create(device, kShaderSource, "PSDepthMain")) {
+        return false;
+    }
     if (!m_constantBuffer.Create(device, sizeof(SceneConstants))) {
         return false;
     }
@@ -730,6 +786,36 @@ bool SceneRenderer::Initialize(Graphics::GraphicsDevice& graphics) {
         return false;
     }
 
+    {
+        // シャドウマップ用の比較サンプラー（PCF）。範囲外は境界色1.0（影なし）になる。
+        D3D11_SAMPLER_DESC shadowSamplerDesc{};
+        shadowSamplerDesc.Filter = D3D11_FILTER_COMPARISON_MIN_MAG_LINEAR_MIP_POINT;
+        shadowSamplerDesc.AddressU = D3D11_TEXTURE_ADDRESS_BORDER;
+        shadowSamplerDesc.AddressV = D3D11_TEXTURE_ADDRESS_BORDER;
+        shadowSamplerDesc.AddressW = D3D11_TEXTURE_ADDRESS_BORDER;
+        shadowSamplerDesc.ComparisonFunc = D3D11_COMPARISON_LESS_EQUAL;
+        shadowSamplerDesc.BorderColor[0] = 1.0f;
+        shadowSamplerDesc.BorderColor[1] = 1.0f;
+        shadowSamplerDesc.BorderColor[2] = 1.0f;
+        shadowSamplerDesc.BorderColor[3] = 1.0f;
+        shadowSamplerDesc.MaxLOD = D3D11_FLOAT32_MAX;
+        if (FAILED(device->CreateSamplerState(&shadowSamplerDesc, &m_shadowSampler))) {
+            Core::LogError("CreateSamplerState (shadow) failed");
+            return false;
+        }
+        // 深度パス用ラスタライザ。平面や髪カードも影を落とせるよう両面描画する。
+        // バイアスはシェーダ側（法線バイアス＋傾き比例の深度バイアス）で付ける。
+        D3D11_RASTERIZER_DESC shadowRasterizerDesc{};
+        shadowRasterizerDesc.FillMode = D3D11_FILL_SOLID;
+        shadowRasterizerDesc.CullMode = D3D11_CULL_NONE;
+        shadowRasterizerDesc.DepthClipEnable = TRUE;
+        if (FAILED(device->CreateRasterizerState(&shadowRasterizerDesc,
+                                                 &m_shadowRasterizerState))) {
+            Core::LogError("CreateRasterizerState (shadow) failed");
+            return false;
+        }
+    }
+
     Core::LogInfo("SceneRenderer initialized");
     return true;
 }
@@ -834,7 +920,173 @@ void SceneRenderer::BindSkinning(const Mesh& mesh, const SkinningData* skinning,
     }
 }
 
-void SceneRenderer::DrawSelectionOutline(const std::vector<OutlineItem>& items,
+bool SceneRenderer::EnsureShadowMap(std::uint32_t mapSize) {
+    mapSize = NormalizeShadowMapSize(static_cast<int>(mapSize));
+    if (m_shadowTexture && m_shadowMapSize == mapSize) {
+        return true;
+    }
+    if (m_shadowFailedSize == mapSize) {
+        return false; // 同じ解像度での再試行とログ連発を防ぐ
+    }
+    ID3D11Device* device = m_graphics->GetDevice();
+
+    // 深度テクスチャ: DSV（書き込み）とSRV（影サンプリング）の両方に使うため
+    // 型なし形式で作り、ビューごとに形式を指定する。
+    D3D11_TEXTURE2D_DESC shadowDesc{};
+    shadowDesc.Width = mapSize;
+    shadowDesc.Height = mapSize;
+    shadowDesc.MipLevels = 1;
+    shadowDesc.ArraySize = 1;
+    shadowDesc.Format = DXGI_FORMAT_R32_TYPELESS;
+    shadowDesc.SampleDesc.Count = 1;
+    shadowDesc.SampleDesc.Quality = 0;
+    shadowDesc.Usage = D3D11_USAGE_DEFAULT;
+    shadowDesc.BindFlags = D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE;
+
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
+    if (FAILED(device->CreateTexture2D(&shadowDesc, nullptr, &texture))) {
+        Core::LogError("CreateTexture2D (shadow map) failed");
+        m_shadowFailedSize = mapSize;
+        return false;
+    }
+    D3D11_DEPTH_STENCIL_VIEW_DESC depthViewDesc{};
+    depthViewDesc.Format = DXGI_FORMAT_D32_FLOAT;
+    depthViewDesc.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2D;
+    Microsoft::WRL::ComPtr<ID3D11DepthStencilView> depthView;
+    if (FAILED(device->CreateDepthStencilView(texture.Get(), &depthViewDesc, &depthView))) {
+        Core::LogError("CreateDepthStencilView (shadow map) failed");
+        m_shadowFailedSize = mapSize;
+        return false;
+    }
+    D3D11_SHADER_RESOURCE_VIEW_DESC resourceViewDesc{};
+    resourceViewDesc.Format = DXGI_FORMAT_R32_FLOAT;
+    resourceViewDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    resourceViewDesc.Texture2D.MipLevels = 1;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> resourceView;
+    if (FAILED(device->CreateShaderResourceView(texture.Get(), &resourceViewDesc,
+                                                &resourceView))) {
+        Core::LogError("CreateShaderResourceView (shadow map) failed");
+        m_shadowFailedSize = mapSize;
+        return false;
+    }
+
+    m_shadowTexture = texture;
+    m_shadowDepthView = depthView;
+    m_shadowView = resourceView;
+    m_shadowMapSize = mapSize;
+    m_shadowFailedSize = 0;
+    Core::LogInfo("Shadow map created: " + std::to_string(mapSize) + "x" +
+                  std::to_string(mapSize));
+    return true;
+}
+
+void SceneRenderer::DrawShadowMesh(RenderItem& item, const ShadowCamera& shadowCamera) {
+    ID3D11DeviceContext* context = m_graphics->GetContext();
+    Mesh& mesh = *item.mesh;
+
+    SceneConstants constants;
+    constants.world = item.world;
+    constants.view = shadowCamera.view;
+    constants.projection = shadowCamera.projection;
+    constants.shadowViewProjection = shadowCamera.viewProjection;
+    constants.mvp = Core::Mat4Multiply(item.world, shadowCamera.viewProjection);
+    constants.tint = {1.0f, 1.0f, 1.0f, 1.0f};
+    constants.lightDirection = {0.0f, 0.0f, 0.0f, 0.0f};
+    constants.lightColor = {0.0f, 0.0f, 0.0f, 0.0f};
+    constants.shadowParams = {0.0f, 0.0f, 0.0f, 0.0f};
+    constants.uvRepeat = item.uvRepeat;
+    constants.alphaCutout = 0.0f;
+    constants.solidColor = 0.0f;
+    constants.outlineThickness = 0.0f;
+    constants.viewportSize = {1.0f, 1.0f};
+    constants.outlineOffset = {0.0f, 0.0f};
+    // スキニング＋モーフは本体描画と同じ頂点シェーダで適用され、
+    // 変形後の形で影を落とす。
+    BindSkinning(mesh, item.hasSkinning ? &item.skinning : nullptr, constants);
+
+    mesh.vertexBuffer.Bind(context);
+    mesh.indexBuffer.Bind(context);
+    if (item.useSubMeshTextures && !mesh.subMeshes.empty()) {
+        for (Mesh::SubMesh& subMesh : mesh.subMeshes) {
+            const int alphaMode = SubMeshAlphaMode(subMesh, *item.texture);
+            if (alphaMode == 2) {
+                continue; // 半透明サブメッシュは影を落とさない
+            }
+            Graphics::Texture* subTexture = item.texture;
+            if (subMesh.hasEmbeddedTexture) {
+                subTexture = &subMesh.embeddedTexture;
+            } else if (!subMesh.texturePath.empty()) {
+                subTexture = &GetTexture(subMesh.texturePath);
+            }
+            ID3D11ShaderResourceView* view = subTexture->GetView();
+            context->PSSetShaderResources(0, 1, &view);
+            constants.alphaCutout = alphaMode == 1 ? 1.0f : 0.0f;
+            m_constantBuffer.Update(context, &constants, sizeof(constants));
+            context->DrawIndexed(subMesh.indexCount, subMesh.indexOffset, 0);
+        }
+        return;
+    }
+    ID3D11ShaderResourceView* view = item.texture->GetView();
+    context->PSSetShaderResources(0, 1, &view);
+    constants.alphaCutout = 0.0f;
+    m_constantBuffer.Update(context, &constants, sizeof(constants));
+    context->DrawIndexed(mesh.indexBuffer.GetCount(), 0, 0);
+}
+
+void SceneRenderer::DrawShadowMap(std::vector<RenderItem>& items,
+                                  const ShadowCamera& shadowCamera) {
+    ID3D11DeviceContext* context = m_graphics->GetContext();
+
+    // 現在の出力先（バックバッファ／エディタのViewportターゲット）を退避する。
+    Microsoft::WRL::ComPtr<ID3D11RenderTargetView> savedRenderTarget;
+    Microsoft::WRL::ComPtr<ID3D11DepthStencilView> savedDepthStencil;
+    context->OMGetRenderTargets(1, savedRenderTarget.GetAddressOf(),
+                                savedDepthStencil.GetAddressOf());
+    D3D11_VIEWPORT savedViewport{};
+    UINT savedViewportCount = 1;
+    context->RSGetViewports(&savedViewportCount, &savedViewport);
+
+    // シャドウマップをSRVとして使っている間はDSVにできないため、先に外す。
+    ID3D11ShaderResourceView* nullView = nullptr;
+    context->PSSetShaderResources(5, 1, &nullView);
+
+    context->OMSetRenderTargets(0, nullptr, m_shadowDepthView.Get());
+    D3D11_VIEWPORT viewport{};
+    viewport.Width = static_cast<float>(shadowCamera.mapSize);
+    viewport.Height = static_cast<float>(shadowCamera.mapSize);
+    viewport.MinDepth = 0.0f;
+    viewport.MaxDepth = 1.0f;
+    context->RSSetViewports(1, &viewport);
+    context->ClearDepthStencilView(m_shadowDepthView.Get(), D3D11_CLEAR_DEPTH, 1.0f, 0);
+    context->OMSetDepthStencilState(nullptr, 0);
+    context->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
+    context->RSSetState(m_shadowRasterizerState.Get());
+    context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+
+    m_vertexShader.Bind(context);
+    m_shadowPixelShader.Bind(context);
+    m_constantBuffer.BindVertexShader(context, 0);
+    m_constantBuffer.BindPixelShader(context, 0);
+    context->PSSetSamplers(0, 1, m_samplerState.GetAddressOf());
+
+    for (RenderItem& item : items) {
+        DrawShadowMesh(item, shadowCamera);
+    }
+
+    // 出力先とビューポートを元へ戻す（後続の本体描画で状態は設定し直される）。
+    if (savedRenderTarget) {
+        context->OMSetRenderTargets(1, savedRenderTarget.GetAddressOf(),
+                                    savedDepthStencil.Get());
+    } else {
+        context->OMSetRenderTargets(0, nullptr, savedDepthStencil.Get());
+    }
+    if (savedViewportCount > 0) {
+        context->RSSetViewports(1, &savedViewport);
+    }
+    context->RSSetState(nullptr);
+}
+
+void SceneRenderer::DrawSelectionOutline(const std::vector<RenderItem*>& items,
                                          const Core::Mat4& viewProjection,
                                          const Core::Color& color) {
     if (items.empty()) {
@@ -851,9 +1103,11 @@ void SceneRenderer::DrawSelectionOutline(const std::vector<OutlineItem>& items,
     SceneConstants constants;
     constants.view = m_currentView;
     constants.projection = m_currentProjection;
+    constants.shadowViewProjection = m_shadowViewProjection;
     constants.tint = color;
     constants.lightDirection = {0.0f, 0.0f, 0.0f, 0.0f};
     constants.lightColor = {0.0f, 0.0f, 0.0f, 0.0f};
+    constants.shadowParams = {0.0f, 0.0f, 0.0f, 0.0f}; // 輪郭は影を受けない
     constants.uvRepeat = 1.0f;
     constants.alphaCutout = 0.0f;
     constants.solidColor = 1.0f;
@@ -867,16 +1121,16 @@ void SceneRenderer::DrawSelectionOutline(const std::vector<OutlineItem>& items,
 
     // 対象1件を描く。アルファ切り抜き・半透明のサブメッシュはdiscardで
     // 実際の見た目のシルエットに合わせる（マスクと輪郭の両方で使う）。
-    const auto drawItem = [&](const OutlineItem& item) {
-        Mesh& mesh = *item.mesh;
-        constants.world = item.world;
-        constants.mvp = Core::Mat4Multiply(item.world, viewProjection);
-        BindSkinning(mesh, item.hasSkinning ? &item.skinning : nullptr, constants);
+    const auto drawItem = [&](RenderItem* item) {
+        Mesh& mesh = *item->mesh;
+        constants.world = item->world;
+        constants.mvp = Core::Mat4Multiply(item->world, viewProjection);
+        BindSkinning(mesh, item->hasSkinning ? &item->skinning : nullptr, constants);
         mesh.vertexBuffer.Bind(context);
         mesh.indexBuffer.Bind(context);
-        if (item.useSubMeshTextures && !mesh.subMeshes.empty()) {
+        if (item->useSubMeshTextures && !mesh.subMeshes.empty()) {
             for (Mesh::SubMesh& subMesh : mesh.subMeshes) {
-                Graphics::Texture* subTexture = item.texture;
+                Graphics::Texture* subTexture = item->texture;
                 if (subMesh.hasEmbeddedTexture) {
                     subTexture = &subMesh.embeddedTexture;
                 } else if (!subMesh.texturePath.empty()) {
@@ -885,12 +1139,12 @@ void SceneRenderer::DrawSelectionOutline(const std::vector<OutlineItem>& items,
                 ID3D11ShaderResourceView* view = subTexture->GetView();
                 context->PSSetShaderResources(0, 1, &view);
                 constants.alphaCutout =
-                    SubMeshAlphaMode(subMesh, *item.texture) != 0 ? 1.0f : 0.0f;
+                    SubMeshAlphaMode(subMesh, *item->texture) != 0 ? 1.0f : 0.0f;
                 m_constantBuffer.Update(context, &constants, sizeof(constants));
                 context->DrawIndexed(subMesh.indexCount, subMesh.indexOffset, 0);
             }
         } else {
-            ID3D11ShaderResourceView* view = item.texture->GetView();
+            ID3D11ShaderResourceView* view = item->texture->GetView();
             context->PSSetShaderResources(0, 1, &view);
             constants.alphaCutout = 0.0f;
             m_constantBuffer.Update(context, &constants, sizeof(constants));
@@ -903,7 +1157,7 @@ void SceneRenderer::DrawSelectionOutline(const std::vector<OutlineItem>& items,
     m_graphics->ClearStencil();
     context->OMSetBlendState(m_noColorBlendState.Get(), nullptr, 0xFFFFFFFF);
     context->OMSetDepthStencilState(m_stencilMaskState.Get(), 1);
-    for (const OutlineItem& item : items) {
+    for (RenderItem* item : items) {
         drawItem(item);
     }
 
@@ -922,7 +1176,7 @@ void SceneRenderer::DrawSelectionOutline(const std::vector<OutlineItem>& items,
             constants.outlineOffset = {
                 static_cast<float>(dirX) * kOutlineThicknessPixels * 2.0f / viewport.Width,
                 static_cast<float>(dirY) * kOutlineThicknessPixels * 2.0f / viewport.Height};
-            for (const OutlineItem& item : items) {
+            for (RenderItem* item : items) {
                 drawItem(item);
             }
         }
@@ -935,13 +1189,15 @@ void SceneRenderer::DrawSelectionOutline(const std::vector<OutlineItem>& items,
 void SceneRenderer::DrawMesh(Mesh& mesh, const Core::Mat4& world, const Core::Mat4& viewProjection,
                              Graphics::Texture& texture, const Core::Color& tint, float uvRepeat,
                              D3D11_PRIMITIVE_TOPOLOGY topology, bool useSubMeshTextures,
-                             bool transparentPass, const SkinningData* skinning) {
+                             bool transparentPass, const SkinningData* skinning,
+                             bool receiveShadow) {
     ID3D11DeviceContext* context = m_graphics->GetContext();
 
     SceneConstants constants;
     constants.world = world;
     constants.view = m_currentView;
     constants.projection = m_currentProjection;
+    constants.shadowViewProjection = m_shadowViewProjection;
     constants.mvp = Core::Mat4Multiply(world, viewProjection);
     constants.tint = tint;
     constants.uvRepeat = uvRepeat;
@@ -953,6 +1209,7 @@ void SceneRenderer::DrawMesh(Mesh& mesh, const Core::Mat4& world, const Core::Ma
     // ライト定数は Render() がシーンから設定した現在値を使う。
     constants.lightDirection = m_lightDirection;
     constants.lightColor = m_lightColor;
+    constants.shadowParams = receiveShadow ? m_shadowParams : Core::Color{0.0f, 0.0f, 0.0f, 0.0f};
     BindSkinning(mesh, skinning, constants);
     m_constantBuffer.Update(context, &constants, sizeof(constants));
 
@@ -1234,16 +1491,81 @@ void SceneRenderer::Render(const Scene& scene, const Core::Mat4& view,
     m_currentView = view;
     m_currentProjection = projection;
 
-    // ライト: ライトエンティティの前方を光の進行方向とし、逆向きを「光源への方向」にする。
-    if (const Entity* light = scene.FindLight()) {
+    // ライト: 影を有効にした最初のライトを優先し、その前方を光の進行方向とする。
+    // ライティング自体もそのライトで行い、影の向きと光の向きを一致させる。
+    const Entity* shadowLight = scene.FindShadowLight();
+    const Entity* light = shadowLight ? shadowLight : scene.FindLight();
+    if (light) {
         const Core::Mat4 world = scene.GetWorldMatrix(*light);
-        const Core::Vec3 forward =
+        Core::Vec3 forward =
             Core::Mat4TransformDirection(world, {0.0f, 0.0f, 1.0f}).Normalized();
+        if (forward.Length() <= 0.0f) {
+            forward = {0.0f, 0.0f, 1.0f};
+        }
         m_lightDirection = {-forward.x, -forward.y, -forward.z, light->light->intensity};
         m_lightColor = light->light->color;
     } else {
         m_lightDirection = {0.4f, 0.8f, -0.3f, 1.0f};
         m_lightColor = kWhite;
+    }
+
+    // メッシュエンティティの描画情報を先に作る。スキニング入力はここで1回だけ
+    // 計算し、影・本体・半透明・選択輪郭の全パスで同じポーズを使う。
+    std::vector<RenderItem> renderItems;
+    for (const Entity& entity : scene.GetEntities()) {
+        if (!entity.meshRenderer) {
+            continue;
+        }
+        RenderItem item;
+        item.entity = &entity;
+        switch (entity.meshRenderer->mesh) {
+        case MeshType::Cube: item.mesh = &m_cubeMesh; break;
+        case MeshType::Plane: item.mesh = &m_planeMesh; break;
+        case MeshType::Cylinder: item.mesh = &m_cylinderMesh; break;
+        case MeshType::Sphere: item.mesh = &m_sphereMesh; break;
+        case MeshType::Custom: item.mesh = &GetModelMesh(entity.meshRenderer->modelPath); break;
+        }
+        item.texture = &m_whiteTexture;
+        if (entity.meshRenderer->checkerTexture) {
+            item.texture = &m_checkerTexture;
+        } else if (!entity.meshRenderer->texturePath.empty()) {
+            item.texture = &GetTexture(entity.meshRenderer->texturePath);
+        } else {
+            // テクスチャ未指定時はモデル側のサブメッシュ毎テクスチャを使う。
+            item.useSubMeshTextures = true;
+        }
+        item.hasTransparentSubMesh = item.useSubMeshTextures && !item.mesh->subMeshes.empty();
+        item.world = scene.GetWorldMatrix(entity);
+        item.tint = entity.meshRenderer->color;
+        item.uvRepeat = entity.meshRenderer->uvRepeat;
+        item.hasSkinning = PrepareSkinning(entity, *item.mesh, item.world, animation,
+                                           item.skinning, &scene);
+        renderItems.push_back(std::move(item));
+    }
+
+    // シャドウマップ: カメラ位置を中心とする球を囲む平行投影で深度を描く。
+    m_shadowEnabled = false;
+    m_shadowViewProjection = Core::Mat4Identity();
+    m_shadowParams = {0.0f, 0.0f, 0.0f, 0.0f};
+    if (shadowLight && shadowLight->light->shadowStrength > 0.0f &&
+        EnsureShadowMap(NormalizeShadowMapSize(shadowLight->light->shadowMapSize))) {
+        const Core::Mat4 inverseView = Core::Mat4Inverse(view);
+        const Core::Vec3 cameraPosition{inverseView.m[3][0], inverseView.m[3][1],
+                                        inverseView.m[3][2]};
+        Core::Vec3 directionToLight{m_lightDirection.r, m_lightDirection.g, m_lightDirection.b};
+        directionToLight = directionToLight.Normalized();
+        if (directionToLight.Length() <= 0.0f) {
+            directionToLight = Core::Vec3{0.4f, 0.8f, -0.3f}.Normalized();
+        }
+        const ShadowCamera shadowCamera = ComputeShadowCamera(
+            cameraPosition, directionToLight, shadowLight->light->shadowDistance, m_shadowMapSize);
+        DrawShadowMap(renderItems, shadowCamera);
+        m_shadowEnabled = true;
+        m_shadowViewProjection = shadowCamera.viewProjection;
+        // 深度バイアスは深度範囲に対する割合、法線バイアスはテクセル長に比例させる。
+        m_shadowParams = {shadowLight->light->shadowStrength,
+                          1.0f / static_cast<float>(shadowCamera.mapSize), 0.0005f,
+                          shadowCamera.texelWorldSize * 1.0f};
     }
 
     context->OMSetDepthStencilState(nullptr, 0);
@@ -1255,75 +1577,51 @@ void SceneRenderer::Render(const Scene& scene, const Core::Mat4& view,
     m_constantBuffer.BindVertexShader(context, 0);
     m_constantBuffer.BindPixelShader(context, 0);
     context->PSSetSamplers(0, 1, m_samplerState.GetAddressOf());
+    {
+        // シャドウマップと比較サンプラーをバインドする（無効時はSRVを外し、
+        // シェーダ側の強さ0分岐で影係数1になる）。
+        ID3D11ShaderResourceView* shadowView = m_shadowEnabled ? m_shadowView.Get() : nullptr;
+        context->PSSetShaderResources(5, 1, &shadowView);
+        context->PSSetSamplers(1, 1, m_shadowSampler.GetAddressOf());
+    }
 
     if (drawGrid) {
         DrawMesh(gridOnXY ? m_gridXYMesh : m_gridMesh, Core::Mat4Identity(), viewProjection,
                  m_whiteTexture, {0.35f, 0.40f, 0.50f, 1.0f}, 1.0f,
-                 D3D11_PRIMITIVE_TOPOLOGY_LINELIST);
+                 D3D11_PRIMITIVE_TOPOLOGY_LINELIST, false, false, nullptr, false);
     }
 
-    // メッシュエンティティの描画（本体・半透明・選択輪郭の再描画で共通）。
-    const auto drawEntityMesh = [&](const Entity& entity, bool transparentPass) {
-        Mesh* mesh = &m_cubeMesh;
-        switch (entity.meshRenderer->mesh) {
-        case MeshType::Cube: mesh = &m_cubeMesh; break;
-        case MeshType::Plane: mesh = &m_planeMesh; break;
-        case MeshType::Cylinder: mesh = &m_cylinderMesh; break;
-        case MeshType::Sphere: mesh = &m_sphereMesh; break;
-        case MeshType::Custom: mesh = &GetModelMesh(entity.meshRenderer->modelPath); break;
-        }
-        Graphics::Texture* texture = &m_whiteTexture;
-        bool useSubMeshTextures = false;
-        if (entity.meshRenderer->checkerTexture) {
-            texture = &m_checkerTexture;
-        } else if (!entity.meshRenderer->texturePath.empty()) {
-            texture = &GetTexture(entity.meshRenderer->texturePath);
-        } else {
-            // テクスチャ未指定時はモデル側のサブメッシュ毎テクスチャを使う。
-            useSubMeshTextures = true;
-        }
-        SkinningData skinning;
-        const Core::Mat4 entityWorld = scene.GetWorldMatrix(entity);
-        const bool hasSkinning =
-            PrepareSkinning(entity, *mesh, entityWorld, animation, skinning, &scene);
-        DrawMesh(*mesh, entityWorld, viewProjection, *texture,
-                 entity.meshRenderer->color, entity.meshRenderer->uvRepeat,
-                 D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST, useSubMeshTextures, transparentPass,
-                 hasSkinning ? &skinning : nullptr);
-        return useSubMeshTextures && !mesh->subMeshes.empty();
-    };
-
-    std::vector<const Entity*> transparentEntities;
-    for (const Entity& entity : scene.GetEntities()) {
-        if (!entity.meshRenderer) {
-            continue;
-        }
-        if (drawEntityMesh(entity, false)) {
-            transparentEntities.push_back(&entity);
+    std::vector<RenderItem*> transparentItems;
+    for (RenderItem& item : renderItems) {
+        DrawMesh(*item.mesh, item.world, viewProjection, *item.texture, item.tint,
+                 item.uvRepeat, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+                 item.useSubMeshTextures, false,
+                 item.hasSkinning ? &item.skinning : nullptr);
+        if (item.hasTransparentSubMesh) {
+            transparentItems.push_back(&item);
         }
     }
 
     // 半透明サブメッシュ（透ける布・髪など）を奥から順に描く。
-    if (!transparentEntities.empty()) {
-        const Core::Vec3 cameraPosition{
-            -(view.m[3][0] * view.m[0][0] + view.m[3][1] * view.m[1][0] +
-              view.m[3][2] * view.m[2][0]),
-            -(view.m[3][0] * view.m[0][1] + view.m[3][1] * view.m[1][1] +
-              view.m[3][2] * view.m[2][1]),
-            -(view.m[3][0] * view.m[0][2] + view.m[3][1] * view.m[1][2] +
-              view.m[3][2] * view.m[2][2])};
-        std::sort(transparentEntities.begin(), transparentEntities.end(),
-                  [&](const Entity* a, const Entity* b) {
-                      const Core::Vec3 pa = scene.GetWorldPosition(*a);
-                      const Core::Vec3 pb = scene.GetWorldPosition(*b);
+    if (!transparentItems.empty()) {
+        const Core::Mat4 inverseView = Core::Mat4Inverse(view);
+        const Core::Vec3 cameraPosition{inverseView.m[3][0], inverseView.m[3][1],
+                                        inverseView.m[3][2]};
+        std::sort(transparentItems.begin(), transparentItems.end(),
+                  [&](const RenderItem* a, const RenderItem* b) {
+                      const Core::Vec3 pa = scene.GetWorldPosition(*a->entity);
+                      const Core::Vec3 pb = scene.GetWorldPosition(*b->entity);
                       const float da = Core::Vec3Dot(pa - cameraPosition, pa - cameraPosition);
                       const float db = Core::Vec3Dot(pb - cameraPosition, pb - cameraPosition);
                       return da > db;
                   });
         context->OMSetBlendState(m_spriteBlendState.Get(), nullptr, 0xFFFFFFFF);
         context->OMSetDepthStencilState(m_spriteDepthState.Get(), 0);
-        for (const Entity* entity : transparentEntities) {
-            drawEntityMesh(*entity, true);
+        for (RenderItem* item : transparentItems) {
+            DrawMesh(*item->mesh, item->world, viewProjection, *item->texture, item->tint,
+                     item->uvRepeat, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+                     item->useSubMeshTextures, true,
+                     item->hasSkinning ? &item->skinning : nullptr);
         }
         context->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
         context->OMSetDepthStencilState(nullptr, 0);
@@ -1341,14 +1639,11 @@ void SceneRenderer::Render(const Scene& scene, const Core::Mat4& view,
             Core::Mat4 world = scene.GetWorldMatrix(*selected);
             // Unity風の選択輪郭: 選択エンティティと子孫のメッシュを対象に、
             // ステンシルで本体の場所を避けてシルエットに沿った輪郭を描く。
-            std::vector<OutlineItem> outlineItems;
-            for (const Entity& entity : scene.GetEntities()) {
-                if (!entity.meshRenderer) {
-                    continue;
-                }
+            std::vector<RenderItem*> outlineItems;
+            for (RenderItem& item : renderItems) {
                 // 選択エンティティ自身か、その子孫か（親をたどって判定する）。
                 bool inSelection = false;
-                const Entity* cursor = &entity;
+                const Entity* cursor = item.entity;
                 for (std::size_t depth = 0; cursor && depth <= scene.GetEntities().size();
                      ++depth) {
                     if (cursor->id == selectedId) {
@@ -1358,33 +1653,9 @@ void SceneRenderer::Render(const Scene& scene, const Core::Mat4& view,
                     cursor = cursor->parentId != 0 ? scene.FindEntity(cursor->parentId)
                                                    : nullptr;
                 }
-                if (!inSelection) {
-                    continue;
+                if (inSelection) {
+                    outlineItems.push_back(&item);
                 }
-                Mesh* mesh = &m_cubeMesh;
-                switch (entity.meshRenderer->mesh) {
-                case MeshType::Cube: mesh = &m_cubeMesh; break;
-                case MeshType::Plane: mesh = &m_planeMesh; break;
-                case MeshType::Cylinder: mesh = &m_cylinderMesh; break;
-                case MeshType::Sphere: mesh = &m_sphereMesh; break;
-                case MeshType::Custom:
-                    mesh = &GetModelMesh(entity.meshRenderer->modelPath);
-                    break;
-                }
-                OutlineItem item;
-                item.mesh = mesh;
-                item.world = scene.GetWorldMatrix(entity);
-                item.hasSkinning = PrepareSkinning(entity, *mesh, item.world, animation,
-                                                   item.skinning, &scene);
-                item.texture = &m_whiteTexture;
-                if (entity.meshRenderer->checkerTexture) {
-                    item.texture = &m_checkerTexture;
-                } else if (!entity.meshRenderer->texturePath.empty()) {
-                    item.texture = &GetTexture(entity.meshRenderer->texturePath);
-                } else {
-                    item.useSubMeshTextures = true;
-                }
-                outlineItems.push_back(item);
             }
             if (!outlineItems.empty()) {
                 DrawSelectionOutline(outlineItems, viewProjection, {1.0f, 0.55f, 0.1f, 1.0f});
@@ -1399,7 +1670,8 @@ void SceneRenderer::Render(const Scene& scene, const Core::Mat4& view,
             }
             if (outlineItems.empty()) {
                 DrawMesh(m_wireCubeMesh, world, viewProjection, m_whiteTexture,
-                         {1.0f, 0.85f, 0.25f, 1.0f}, 1.0f, D3D11_PRIMITIVE_TOPOLOGY_LINELIST);
+                         {1.0f, 0.85f, 0.25f, 1.0f}, 1.0f, D3D11_PRIMITIVE_TOPOLOGY_LINELIST,
+                         false, false, nullptr, false);
             }
 
             // 選択中エンティティのコライダ形状（緑、トリガーは水色）。
@@ -1456,7 +1728,7 @@ void SceneRenderer::Render(const Scene& scene, const Core::Mat4& view,
                 DrawMesh(collider.shape == ColliderShape::Sphere ? m_wireSphereMesh
                                                                  : m_wireCubeMesh,
                          colliderWorld, viewProjection, m_whiteTexture, colliderColor, 1.0f,
-                         D3D11_PRIMITIVE_TOPOLOGY_LINELIST);
+                         D3D11_PRIMITIVE_TOPOLOGY_LINELIST, false, false, nullptr, false);
             }
         }
     }

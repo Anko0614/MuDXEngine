@@ -1,6 +1,6 @@
 {
   "name": "Field",
-  "version": 14,
+  "version": 15,
   "entities": [
     {
       "id": 1,
@@ -156,7 +156,11 @@
           1,
           1
         ],
-        "intensity": 1.0
+        "intensity": 1.0,
+        "castShadow": true,
+        "shadowStrength": 1.0,
+        "shadowDistance": 40.0,
+        "shadowMapSize": 2048
       }
     },
     {
