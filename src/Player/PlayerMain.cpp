@@ -57,6 +57,7 @@ int main(int argc, char* argv[]) {
     if (projectMode) {
         config.width = project.windowWidth;
         config.height = project.windowHeight;
+        config.msaaSamples = project.msaaSamples;
     }
 
     MuDX::Engine::Engine engine;
