@@ -1040,7 +1040,7 @@ void Scene::StepPhysicsSubstep(
 
 std::string Scene::Serialize() const {
     Json root;
-    root["version"] = 15;
+    root["version"] = 16;
     root["name"] = name;
     root["entities"] = Json::array();
 
@@ -1060,6 +1060,8 @@ std::string Scene::Serialize() const {
                 {"uvRepeat", entity.meshRenderer->uvRepeat},
                 {"texture", entity.meshRenderer->texturePath},
                 {"model", entity.meshRenderer->modelPath},
+                {"materialRoughness", entity.meshRenderer->materialRoughness},
+                {"materialMetallic", entity.meshRenderer->materialMetallic},
             };
         }
         if (entity.spriteRenderer) {
@@ -1125,6 +1127,7 @@ std::string Scene::Serialize() const {
                 {"shadowStrength", entity.light->shadowStrength},
                 {"shadowDistance", entity.light->shadowDistance},
                 {"shadowMapSize", entity.light->shadowMapSize},
+                {"ambientStrength", entity.light->ambientStrength},
             };
         }
         if (entity.camera) {
@@ -1313,6 +1316,11 @@ bool Scene::Deserialize(const std::string& jsonText) {
                     mesh.uvRepeat = item["mesh"].value("uvRepeat", 1.0f);
                     mesh.texturePath = item["mesh"].value("texture", std::string{});
                     mesh.modelPath = item["mesh"].value("model", std::string{});
+                    // v15以前にはマテリアル上書きが無いため、既定値（-1）で読む。
+                    mesh.materialRoughness = std::clamp(
+                        FloatFromJson(item["mesh"], "materialRoughness", -1.0f), -1.0f, 1.0f);
+                    mesh.materialMetallic = std::clamp(
+                        FloatFromJson(item["mesh"], "materialMetallic", -1.0f), -1.0f, 1.0f);
                     entity.meshRenderer = mesh;
                 }
                 if (item.contains("sprite")) {
@@ -1391,6 +1399,8 @@ bool Scene::Deserialize(const std::string& jsonText) {
                     light.shadowMapSize = requestedMapSize <= 1024 ? 1024
                                           : requestedMapSize <= 2048 ? 2048
                                                                      : 4096;
+                    light.ambientStrength =
+                        std::clamp(FloatFromJson(lightJson, "ambientStrength", 1.0f), 0.0f, 3.0f);
                     entity.light = light;
                 }
                 if (item.contains("camera")) {

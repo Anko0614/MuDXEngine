@@ -198,8 +198,62 @@ bool LoadObjModel(const std::wstring& path, std::vector<ModelVertex>& outVertice
         }
     }
 
+    ComputeModelTangents(outVertices, outIndices);
+
     Core::LogInfo("LoadObjModel: loaded " + std::to_string(outVertices.size()) + " vertices");
     return true;
+}
+
+void ComputeModelTangents(std::vector<ModelVertex>& vertices,
+                          const std::vector<std::uint32_t>& indices) {
+    std::vector<Core::Vec3> tangentSum(vertices.size());
+    std::vector<Core::Vec3> bitangentSum(vertices.size());
+    for (std::size_t t = 0; t + 2 < indices.size(); t += 3) {
+        const std::uint32_t i0 = indices[t];
+        const std::uint32_t i1 = indices[t + 1];
+        const std::uint32_t i2 = indices[t + 2];
+        if (i0 >= vertices.size() || i1 >= vertices.size() || i2 >= vertices.size()) {
+            continue;
+        }
+        const ModelVertex& v0 = vertices[i0];
+        const ModelVertex& v1 = vertices[i1];
+        const ModelVertex& v2 = vertices[i2];
+        const Core::Vec3 edge1 = v1.position - v0.position;
+        const Core::Vec3 edge2 = v2.position - v0.position;
+        const float du1 = v1.uv.x - v0.uv.x;
+        const float dv1 = v1.uv.y - v0.uv.y;
+        const float du2 = v2.uv.x - v0.uv.x;
+        const float dv2 = v2.uv.y - v0.uv.y;
+        const float det = du1 * dv2 - du2 * dv1;
+        if (std::abs(det) < 1e-12f) {
+            continue; // UVが退化した三角形は接線に寄与しない
+        }
+        const float invDet = 1.0f / det;
+        const Core::Vec3 tangent = (edge1 * dv2 - edge2 * dv1) * invDet;
+        const Core::Vec3 bitangent = (edge2 * du1 - edge1 * du2) * invDet;
+        tangentSum[i0] = tangentSum[i0] + tangent;
+        tangentSum[i1] = tangentSum[i1] + tangent;
+        tangentSum[i2] = tangentSum[i2] + tangent;
+        bitangentSum[i0] = bitangentSum[i0] + bitangent;
+        bitangentSum[i1] = bitangentSum[i1] + bitangent;
+        bitangentSum[i2] = bitangentSum[i2] + bitangent;
+    }
+    for (std::size_t i = 0; i < vertices.size(); ++i) {
+        ModelVertex& vertex = vertices[i];
+        const Core::Vec3 normal = vertex.normal.Normalized();
+        Core::Vec3 tangent = tangentSum[i] - normal * Core::Vec3Dot(normal, tangentSum[i]);
+        if (tangent.Length() < 1e-8f) {
+            // 法線に直交する任意の接線（UV退化時の代替）。
+            const Core::Vec3 axis =
+                std::abs(normal.y) < 0.9f ? Core::Vec3{0.0f, 1.0f, 0.0f} : Core::Vec3{1.0f, 0.0f, 0.0f};
+            tangent = Core::Vec3Cross(axis, normal);
+        }
+        vertex.tangent = tangent.Normalized();
+        // 従法線の向き: 法線×接線と蓄積した従法線が逆向きなら符号を反転する。
+        const float handedness =
+            Core::Vec3Dot(Core::Vec3Cross(normal, vertex.tangent), bitangentSum[i]);
+        vertex.tangentSign = handedness < 0.0f ? -1.0f : 1.0f;
+    }
 }
 
 
@@ -327,16 +381,9 @@ bool LoadFbxModel(const std::wstring& path, std::vector<ModelVertex>& outVertice
         return result;
     };
 
-    // マテリアルのテクスチャ情報を取り出す。
-    const auto materialTexture = [](const ufbx_material* material) {
+    // テクスチャ1枚分の情報を取り出す（埋め込み優先、次に相対パス）。
+    const auto textureInfoOf = [](const ufbx_texture* texture) {
         ModelTextureInfo info;
-        if (material == nullptr) {
-            return info;
-        }
-        const ufbx_texture* texture = material->pbr.base_color.texture;
-        if (texture == nullptr) {
-            texture = material->fbx.diffuse_color.texture;
-        }
         if (texture == nullptr) {
             return info;
         }
@@ -350,6 +397,61 @@ bool LoadFbxModel(const std::wstring& path, std::vector<ModelVertex>& outVertice
             info.fileName.assign(texture->filename.data, texture->filename.length);
         }
         return info;
+    };
+
+    // マテリアルの拡散テクスチャ情報を取り出す。
+    const auto materialTexture = [&textureInfoOf](const ufbx_material* material) {
+        if (material == nullptr) {
+            return ModelTextureInfo{};
+        }
+        const ufbx_texture* texture = material->pbr.base_color.texture;
+        if (texture == nullptr) {
+            texture = material->fbx.diffuse_color.texture;
+        }
+        return textureInfoOf(texture);
+    };
+
+    // マテリアルのPBR情報（法線・粗さ・金属感）をサブメッシュへ取り出す。
+    const auto materialPbr = [&textureInfoOf](const ufbx_material* material,
+                                              ModelSubMesh& subMesh) {
+        if (material == nullptr) {
+            return;
+        }
+        const ufbx_texture* normalTexture = material->pbr.normal_map.texture;
+        if (normalTexture == nullptr) {
+            normalTexture = material->fbx.normal_map.texture;
+        }
+        subMesh.normalTexture = textureInfoOf(normalTexture);
+        const float normalFactor = static_cast<float>(material->pbr.normal_map.value_real);
+        subMesh.normalScale = normalTexture != nullptr && normalFactor > 0.0f ? normalFactor : 1.0f;
+        subMesh.roughnessTexture = textureInfoOf(material->pbr.roughness.texture);
+        subMesh.metallicTexture = textureInfoOf(material->pbr.metalness.texture);
+        subMesh.roughness =
+            std::clamp(static_cast<float>(material->pbr.roughness.value_real), 0.0f, 1.0f);
+        subMesh.metallic =
+            std::clamp(static_cast<float>(material->pbr.metalness.value_real), 0.0f, 1.0f);
+        // 値が既定（粗さ0.5・金属感0）でテクスチャも無いマテリアルは、
+        // 名前から質感を推定する（VRChat系モデルの命名を想定した控えめな補正）。
+        const bool hasPbrTextures = material->pbr.roughness.texture != nullptr ||
+                                    material->pbr.metalness.texture != nullptr;
+        if (!hasPbrTextures && subMesh.roughness == 0.5f && subMesh.metallic == 0.0f) {
+            std::string name(material->element.name.data, material->element.name.length);
+            for (char& c : name) {
+                c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            }
+            if (name.find("eye") != std::string::npos) {
+                subMesh.roughness = 0.15f; // 瞳は光沢を強くする
+            } else if (name.find("silver") != std::string::npos ||
+                       name.find("metal") != std::string::npos ||
+                       name.find("gold") != std::string::npos) {
+                subMesh.roughness = 0.3f;
+                subMesh.metallic = 0.9f;
+            } else if (name.find("hair") != std::string::npos) {
+                subMesh.roughness = 0.35f;
+            } else if (name.find("skin") != std::string::npos) {
+                subMesh.roughness = 0.55f;
+            }
+        }
     };
 
     // マテリアルの拡散色を取り出す（頂点色として焼き込む）。
@@ -746,6 +848,7 @@ bool LoadFbxModel(const std::wstring& path, std::vector<ModelVertex>& outVertice
         subMesh.indexCount = static_cast<std::uint32_t>(group.indices.size());
         subMesh.texture = materialTexture(group.material);
         subMesh.alphaCutout = materialAlphaCutout(group.material);
+        materialPbr(group.material, subMesh);
         outSubMeshes.push_back(std::move(subMesh));
         outIndices.insert(outIndices.end(), group.indices.begin(), group.indices.end());
     }
@@ -781,6 +884,8 @@ bool LoadFbxModel(const std::wstring& path, std::vector<ModelVertex>& outVertice
     }
 
     ufbx_free_scene(scene);
+
+    ComputeModelTangents(outVertices, outIndices);
 
     if (outVertices.empty() || outIndices.empty()) {
         Core::LogError("LoadFbxModel: no geometry");
