@@ -133,6 +133,7 @@
     <ClCompile Include="src\Engine\AudioDecoder.cpp" />
     <ClCompile Include="src\Engine\AudioSystem.cpp" />
     <ClCompile Include="src\Engine\ParticleSystem.cpp" />
+    <ClCompile Include="src\Engine\AnimationClip.cpp" />
     <ClCompile Include="src\Engine\AnimationSystem.cpp" />
   </ItemGroup>
   <ItemGroup>
@@ -157,6 +158,7 @@
     <ClInclude Include="src\Engine\AudioDecoder.h" />
     <ClInclude Include="src\Engine\AudioSystem.h" />
     <ClInclude Include="src\Engine\ParticleSystem.h" />
+    <ClInclude Include="src\Engine\AnimationClip.h" />
     <ClInclude Include="src\Engine\AnimationSystem.h" />
     <ClInclude Include="third_party\nlohmann\json.hpp" />
   </ItemGroup>

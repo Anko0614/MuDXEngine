@@ -151,6 +151,11 @@ struct AnimatorComponent {
     bool idleEnabled = true;  // 呼吸・頭の揺れを再生するか
     float speed = 1.0f;       // 再生速度
     bool blinkEnabled = true; // eye_close による瞬きを行うか
+    std::string motionPath;   // モーションFBXの相対パス（空ならクリップ無し）
+    std::string clipName;     // 再生するクリップ名（空なら先頭クリップ）
+    bool loop = true;         // クリップをループ再生するか
+    bool playing = true;      // シーン開始時にクリップを再生するか
+    bool idleWithClip = false; // クリップ再生中も呼吸・揺れを加算するか（瞬きは常時）
 };
 
 // C#スクリプト（Play時にコンパイルされ、Playerではコンパイル済みDLLが読み込まれる）。

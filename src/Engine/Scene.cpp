@@ -690,7 +690,7 @@ void Scene::StepPhysicsSubstep(
 
 std::string Scene::Serialize() const {
     Json root;
-    root["version"] = 8;
+    root["version"] = 9;
     root["name"] = name;
     root["entities"] = Json::array();
 
@@ -812,6 +812,11 @@ std::string Scene::Serialize() const {
                 {"idle", entity.animator->idleEnabled},
                 {"speed", entity.animator->speed},
                 {"blink", entity.animator->blinkEnabled},
+                {"motion", entity.animator->motionPath},
+                {"clip", entity.animator->clipName},
+                {"loop", entity.animator->loop},
+                {"playing", entity.animator->playing},
+                {"idleWithClip", entity.animator->idleWithClip},
             };
         }
         root["entities"].push_back(std::move(item));
@@ -967,6 +972,11 @@ bool Scene::Deserialize(const std::string& jsonText) {
                     animator.idleEnabled = item["animator"].value("idle", true);
                     animator.speed = std::clamp(item["animator"].value("speed", 1.0f), 0.0f, 10.0f);
                     animator.blinkEnabled = item["animator"].value("blink", true);
+                    animator.motionPath = item["animator"].value("motion", std::string{});
+                    animator.clipName = item["animator"].value("clip", std::string{});
+                    animator.loop = item["animator"].value("loop", true);
+                    animator.playing = item["animator"].value("playing", true);
+                    animator.idleWithClip = item["animator"].value("idleWithClip", false);
                     entity.animator = animator;
                 }
                 maxId = std::max(maxId, entity.id);

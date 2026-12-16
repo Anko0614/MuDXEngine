@@ -76,6 +76,9 @@ struct NativeApiTable {
     void (MUDX_CDECL* SetParticleEmission)(std::uint32_t, int);
     void (MUDX_CDECL* SetBlendShape)(std::uint32_t, const char*, float);
     float (MUDX_CDECL* GetBlendShape)(std::uint32_t, const char*);
+    void (MUDX_CDECL* PlayAnimation)(std::uint32_t, const char*);
+    void (MUDX_CDECL* StopAnimation)(std::uint32_t);
+    int (MUDX_CDECL* IsAnimationPlaying)(std::uint32_t);
 };
 
 // ネイティブAPIが参照する実行中コンテキスト（単一スレッドのゲームループ前提）。
@@ -328,6 +331,30 @@ float MUDX_CDECL NativeGetBlendShape(std::uint32_t id, const char* name) {
     return g_context.animation->GetBlendShape(id, name);
 }
 
+void MUDX_CDECL NativePlayAnimation(std::uint32_t id, const char* clipName) {
+    Entity* entity = ResolveEntity(id);
+    if (!entity || !g_context.animation) {
+        return;
+    }
+    if (!entity->animator) {
+        entity->animator = AnimatorComponent{};
+    }
+    g_context.animation->PlayAnimation(id, clipName ? clipName : "");
+}
+
+void MUDX_CDECL NativeStopAnimation(std::uint32_t id) {
+    if (g_context.animation && ResolveEntity(id)) {
+        g_context.animation->StopAnimation(id);
+    }
+}
+
+int MUDX_CDECL NativeIsAnimationPlaying(std::uint32_t id) {
+    if (!g_context.animation || !ResolveEntity(id)) {
+        return 0;
+    }
+    return g_context.animation->IsAnimationPlaying(id) ? 1 : 0;
+}
+
 void MUDX_CDECL NativeLoadScene(const char* path) {
     if (g_context.pendingSceneLoad && g_context.hasPendingSceneLoad) {
         *g_context.pendingSceneLoad = path ? path : "";
@@ -377,6 +404,9 @@ NativeApiTable MakeNativeApiTable() {
     table.SetParticleEmission = &NativeSetParticleEmission;
     table.SetBlendShape = &NativeSetBlendShape;
     table.GetBlendShape = &NativeGetBlendShape;
+    table.PlayAnimation = &NativePlayAnimation;
+    table.StopAnimation = &NativeStopAnimation;
+    table.IsAnimationPlaying = &NativeIsAnimationPlaying;
     return table;
 }
 

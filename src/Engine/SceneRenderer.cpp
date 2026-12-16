@@ -769,8 +769,11 @@ bool SceneRenderer::PrepareSkinning(const Entity& entity, const Mesh& mesh,
         time = animation->GetTime(entity.id);
         blinkWeight = animation->GetBlinkWeight(entity.id);
         scriptWeights = animation->GetBlendWeights(entity.id);
+        // クリップ再生・クロスフェード込みのパレット計算。
+        animation->ComputePalettes(entity, mesh.skeleton, out.palettes, out.normalPalettes);
+    } else {
+        ComputeBonePalettes(mesh.skeleton, animator, time, out.palettes, out.normalPalettes);
     }
-    ComputeBonePalettes(mesh.skeleton, animator, time, out.palettes, out.normalPalettes);
     ComputeMorphWeights(mesh.skeleton, animator, blinkWeight, scriptWeights, out.morphWeights);
     return true;
 }

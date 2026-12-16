@@ -313,6 +313,105 @@ inline Mat4 Mat4NormalMatrix(const Mat4& m) {
     return result;
 }
 
+// クォータニオン（回転の表現）。行ベクトル方式の行列と整合するよう、
+// QuatMultiply(a, b) は「a の回転のあとに b の回転」を表す
+// （Mat4FromQuat(QuatMultiply(a, b)) == Mat4Multiply(Mat4FromQuat(a), Mat4FromQuat(b))）。
+struct Quat {
+    float x = 0.0f;
+    float y = 0.0f;
+    float z = 0.0f;
+    float w = 1.0f;
+};
+
+inline Quat QuatNormalize(Quat q) {
+    const float length = std::sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w);
+    if (length <= 0.0f) {
+        return Quat{};
+    }
+    const float inv = 1.0f / length;
+    return {q.x * inv, q.y * inv, q.z * inv, q.w * inv};
+}
+
+// 回転の合成。a のあとに b を適用する回転を返す。
+inline Quat QuatMultiply(Quat a, Quat b) {
+    // Hamilton積 b⊗a（列ベクトル方式で a のあと b を適用する合成と等価）。
+    return QuatNormalize({
+        b.w * a.x + b.x * a.w + b.y * a.z - b.z * a.y,
+        b.w * a.y - b.x * a.z + b.y * a.w + b.z * a.x,
+        b.w * a.z + b.x * a.y - b.y * a.x + b.z * a.w,
+        b.w * a.w - b.x * a.x - b.y * a.y - b.z * a.z,
+    });
+}
+
+// 逆回転（単位クォータニオン前提の共役）。
+inline Quat QuatInverse(Quat q) {
+    return QuatNormalize({-q.x, -q.y, -q.z, q.w});
+}
+
+// 球面線形補間。t は 0〜1。
+inline Quat QuatSlerp(Quat a, Quat b, float t) {
+    a = QuatNormalize(a);
+    b = QuatNormalize(b);
+    float dot = a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+    if (dot < 0.0f) {
+        // 短い方の弧で補間する。
+        b = {-b.x, -b.y, -b.z, -b.w};
+        dot = -dot;
+    }
+    if (dot > 0.9995f) {
+        return QuatNormalize({a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t,
+                              a.z + (b.z - a.z) * t, a.w + (b.w - a.w) * t});
+    }
+    const float theta = std::acos(dot > 1.0f ? 1.0f : dot);
+    const float sinTheta = std::sin(theta);
+    const float wa = std::sin((1.0f - t) * theta) / sinTheta;
+    const float wb = std::sin(t * theta) / sinTheta;
+    return {a.x * wa + b.x * wb, a.y * wa + b.y * wb, a.z * wa + b.z * wb,
+            a.w * wa + b.w * wb};
+}
+
+// クォータニオンから回転行列（行ベクトル方式）を作る。
+inline Mat4 Mat4FromQuat(Quat q) {
+    q = QuatNormalize(q);
+    const float x = q.x, y = q.y, z = q.z, w = q.w;
+    Mat4 result{};
+    // 列ベクトル方式の回転行列を転置したもの（行ベクトル方式）。
+    result.m[0][0] = 1.0f - 2.0f * (y * y + z * z);
+    result.m[0][1] = 2.0f * (x * y + z * w);
+    result.m[0][2] = 2.0f * (x * z - y * w);
+    result.m[1][0] = 2.0f * (x * y - z * w);
+    result.m[1][1] = 1.0f - 2.0f * (x * x + z * z);
+    result.m[1][2] = 2.0f * (y * z + x * w);
+    result.m[2][0] = 2.0f * (x * z + y * w);
+    result.m[2][1] = 2.0f * (y * z - x * w);
+    result.m[2][2] = 1.0f - 2.0f * (x * x + y * y);
+    return result;
+}
+
+// 回転行列（左上3x3、拡大を含まない前提）からクォータニオンを取り出す。
+inline Quat QuatFromMat4(const Mat4& m) {
+    // 行ベクトル方式の行列は列ベクトル方式の転置なので、転置してから変換する。
+    const float m00 = m.m[0][0], m01 = m.m[1][0], m02 = m.m[2][0];
+    const float m10 = m.m[0][1], m11 = m.m[1][1], m12 = m.m[2][1];
+    const float m20 = m.m[0][2], m21 = m.m[1][2], m22 = m.m[2][2];
+    const float trace = m00 + m11 + m22;
+    Quat q{};
+    if (trace > 0.0f) {
+        const float s = std::sqrt(trace + 1.0f) * 2.0f;
+        q = {(m21 - m12) / s, (m02 - m20) / s, (m10 - m01) / s, 0.25f * s};
+    } else if (m00 > m11 && m00 > m22) {
+        const float s = std::sqrt(1.0f + m00 - m11 - m22) * 2.0f;
+        q = {0.25f * s, (m01 + m10) / s, (m02 + m20) / s, (m21 - m12) / s};
+    } else if (m11 > m22) {
+        const float s = std::sqrt(1.0f + m11 - m00 - m22) * 2.0f;
+        q = {(m01 + m10) / s, 0.25f * s, (m12 + m21) / s, (m02 - m20) / s};
+    } else {
+        const float s = std::sqrt(1.0f + m22 - m00 - m11) * 2.0f;
+        q = {(m02 + m20) / s, (m12 + m21) / s, 0.25f * s, (m10 - m01) / s};
+    }
+    return QuatNormalize(q);
+}
+
 // 任意範囲の平行投影行列（左手座標系）。
 // 画面ピクセル座標（左上原点、y下向き）には left=0, right=幅, top=0, bottom=高さ を渡す。
 inline Mat4 Mat4OrthographicOffCenterLH(float left, float right, float top, float bottom,
