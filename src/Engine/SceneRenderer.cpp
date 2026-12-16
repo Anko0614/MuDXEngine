@@ -34,9 +34,9 @@ struct SceneConstants {
     float uvRepeat;
     float alphaCutout; // 1でテクスチャのアルファ切り抜き有効
     float solidColor;  // 1でライティングなしの単色描画（輪郭用）
-    float outlineThickness; // >0で画面上で膨らませる（ピクセル数）
+    float outlineThickness; // >0で選択輪郭用に画面上でずらして描く
     Core::Vec2 viewportSize;
-    float padding[2];
+    Core::Vec2 outlineOffset; // 輪郭描画時の画面上オフセット（NDC単位）
 };
 
 constexpr const char* kShaderSource = R"(
@@ -54,7 +54,7 @@ cbuffer Scene : register(b0)
     float solidColor;
     float outlineThickness;
     float2 viewportSize;
-    float2 padding;
+    float2 outlineOffset;
 };
 
 Texture2D meshTexture : register(t0);
@@ -82,15 +82,10 @@ VSOutput VSMain(VSInput input)
     output.position = mul(float4(input.position, 1.0f), mvp);
     output.normal = mul(input.normal, (float3x3)world);
     if (outlineThickness > 0.0f) {
-        // 選択輪郭: 法線方向へ画面上で一定ピクセルだけ膨らませる。
-        float3 viewNormal = mul(output.normal, (float3x3)view);
-        float3 clipNormal = mul(viewNormal, (float3x3)projection);
-        float len = length(clipNormal.xy);
-        if (len > 0.0001f) {
-            output.position.xy += (clipNormal.xy / len) *
-                                  (outlineThickness * 2.0f / viewportSize) *
-                                  output.position.w;
-        }
+        // 選択輪郭: 画面上で一定ピクセルだけずらして描く（複数方向に描いて
+        // シルエットを膨らませる）。法線方向への膨らませと違い、平面や
+        // カメラ正面を向いた面でも輪郭が欠けない。
+        output.position.xy += outlineOffset * output.position.w;
     }
     output.uv = input.uv * uvRepeat;
     output.color = input.color;
@@ -99,12 +94,12 @@ VSOutput VSMain(VSInput input)
 
 float4 PSMain(VSOutput input, bool isFrontFace : SV_IsFrontFace) : SV_TARGET
 {
-    if (solidColor > 0.5f) {
-        return float4(tint.rgb, 1.0f); // 輪郭線は単色
-    }
     float4 texColor = meshTexture.Sample(meshSampler, input.uv);
     if (alphaCutout > 0.5f && texColor.a < 0.5f) {
-        discard;
+        discard; // 輪郭描画でも切り抜きを効かせ、髪カード等の形に合わせる
+    }
+    if (solidColor > 0.5f) {
+        return float4(tint.rgb, 1.0f); // 輪郭線は単色
     }
     float3 normal = normalize(input.normal);
     if (!isFrontFace) {
@@ -661,20 +656,23 @@ int SceneRenderer::SubMeshAlphaMode(Mesh::SubMesh& subMesh, Graphics::Texture& f
 }
 
 
-void SceneRenderer::DrawSelectionOutline(Mesh& mesh, const Core::Mat4& world,
+void SceneRenderer::DrawSelectionOutline(const std::vector<OutlineItem>& items,
                                          const Core::Mat4& viewProjection,
-                                         Graphics::Texture& texture, bool useSubMeshTextures,
                                          const Core::Color& color) {
+    if (items.empty()) {
+        return;
+    }
     ID3D11DeviceContext* context = m_graphics->GetContext();
     D3D11_VIEWPORT viewport{};
     UINT viewportCount = 1;
     context->RSGetViewports(&viewportCount, &viewport);
+    if (viewport.Width <= 0.0f || viewport.Height <= 0.0f) {
+        return;
+    }
 
     SceneConstants constants;
-    constants.world = world;
     constants.view = m_currentView;
     constants.projection = m_currentProjection;
-    constants.mvp = Core::Mat4Multiply(world, viewProjection);
     constants.tint = color;
     constants.lightDirection = {0.0f, 0.0f, 0.0f, 0.0f};
     constants.lightColor = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -683,49 +681,73 @@ void SceneRenderer::DrawSelectionOutline(Mesh& mesh, const Core::Mat4& world,
     constants.solidColor = 1.0f;
     constants.outlineThickness = 0.0f;
     constants.viewportSize = {viewport.Width, viewport.Height};
-    constants.padding[0] = constants.padding[1] = 0.0f;
+    constants.outlineOffset = {0.0f, 0.0f};
 
-    mesh.vertexBuffer.Bind(context);
-    mesh.indexBuffer.Bind(context);
     context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     // 平面のような片面メッシュや、カメラが中に入った場合でも正しく扱えるよう両面描画する。
     context->RSSetState(m_spriteRasterizerState.Get());
 
+    // 対象1件を描く。アルファ切り抜き・半透明のサブメッシュはdiscardで
+    // 実際の見た目のシルエットに合わせる（マスクと輪郭の両方で使う）。
+    const auto drawItem = [&](const OutlineItem& item) {
+        Mesh& mesh = *item.mesh;
+        constants.world = item.world;
+        constants.mvp = Core::Mat4Multiply(item.world, viewProjection);
+        mesh.vertexBuffer.Bind(context);
+        mesh.indexBuffer.Bind(context);
+        if (item.useSubMeshTextures && !mesh.subMeshes.empty()) {
+            for (Mesh::SubMesh& subMesh : mesh.subMeshes) {
+                Graphics::Texture* subTexture = item.texture;
+                if (subMesh.hasEmbeddedTexture) {
+                    subTexture = &subMesh.embeddedTexture;
+                } else if (!subMesh.texturePath.empty()) {
+                    subTexture = &GetTexture(subMesh.texturePath);
+                }
+                ID3D11ShaderResourceView* view = subTexture->GetView();
+                context->PSSetShaderResources(0, 1, &view);
+                constants.alphaCutout =
+                    SubMeshAlphaMode(subMesh, *item.texture) != 0 ? 1.0f : 0.0f;
+                m_constantBuffer.Update(context, &constants, sizeof(constants));
+                context->DrawIndexed(subMesh.indexCount, subMesh.indexOffset, 0);
+            }
+        } else {
+            ID3D11ShaderResourceView* view = item.texture->GetView();
+            context->PSSetShaderResources(0, 1, &view);
+            constants.alphaCutout = 0.0f;
+            m_constantBuffer.Update(context, &constants, sizeof(constants));
+            context->DrawIndexed(mesh.indexBuffer.GetCount(), 0, 0);
+        }
+    };
+
     // 1) マスク: 本体が描かれたピクセルのステンシルに1を書く（色は書かない）。
-    //    アルファ切り抜き・半透明のサブメッシュはdiscardで輪郭に合わせる。
+    //    選択エンティティと子孫のシルエットをまとめて書く。
     m_graphics->ClearStencil();
     context->OMSetBlendState(m_noColorBlendState.Get(), nullptr, 0xFFFFFFFF);
     context->OMSetDepthStencilState(m_stencilMaskState.Get(), 1);
-    if (useSubMeshTextures && !mesh.subMeshes.empty()) {
-        for (Mesh::SubMesh& subMesh : mesh.subMeshes) {
-            Graphics::Texture* subTexture = &texture;
-            if (subMesh.hasEmbeddedTexture) {
-                subTexture = &subMesh.embeddedTexture;
-            } else if (!subMesh.texturePath.empty()) {
-                subTexture = &GetTexture(subMesh.texturePath);
-            }
-            ID3D11ShaderResourceView* view = subTexture->GetView();
-            context->PSSetShaderResources(0, 1, &view);
-            constants.alphaCutout = SubMeshAlphaMode(subMesh, texture) != 0 ? 1.0f : 0.0f;
-            constants.solidColor = constants.alphaCutout > 0.5f ? 0.0f : 1.0f;
-            m_constantBuffer.Update(context, &constants, sizeof(constants));
-            context->DrawIndexed(subMesh.indexCount, subMesh.indexOffset, 0);
-        }
-    } else {
-        ID3D11ShaderResourceView* view = texture.GetView();
-        context->PSSetShaderResources(0, 1, &view);
-        m_constantBuffer.Update(context, &constants, sizeof(constants));
-        context->DrawIndexed(mesh.indexBuffer.GetCount(), 0, 0);
+    for (const OutlineItem& item : items) {
+        drawItem(item);
     }
 
-    // 2) 輪郭: 膨らませたメッシュを、ステンシルが1でない場所にだけ描く。
-    constants.alphaCutout = 0.0f;
-    constants.solidColor = 1.0f;
-    constants.outlineThickness = 2.5f;
-    m_constantBuffer.Update(context, &constants, sizeof(constants));
+    // 2) 輪郭: メッシュを画面上で8方向へ少しずらして描き、ステンシルが
+    //    1でない場所にだけ色を付ける。法線方向への膨らませと違い、平面や
+    //    正面を向いた面でも全方向に一定の太さの輪郭になる。
+    constexpr float kOutlineThicknessPixels = 2.5f;
+    constants.outlineThickness = kOutlineThicknessPixels;
     context->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
     context->OMSetDepthStencilState(m_stencilOutlineState.Get(), 1);
-    context->DrawIndexed(mesh.indexBuffer.GetCount(), 0, 0);
+    for (int dirY = -1; dirY <= 1; ++dirY) {
+        for (int dirX = -1; dirX <= 1; ++dirX) {
+            if (dirX == 0 && dirY == 0) {
+                continue;
+            }
+            constants.outlineOffset = {
+                static_cast<float>(dirX) * kOutlineThicknessPixels * 2.0f / viewport.Width,
+                static_cast<float>(dirY) * kOutlineThicknessPixels * 2.0f / viewport.Height};
+            for (const OutlineItem& item : items) {
+                drawItem(item);
+            }
+        }
+    }
 
     context->OMSetDepthStencilState(nullptr, 0);
     context->RSSetState(nullptr);
@@ -748,7 +770,7 @@ void SceneRenderer::DrawMesh(Mesh& mesh, const Core::Mat4& world, const Core::Ma
     constants.solidColor = 0.0f;
     constants.outlineThickness = 0.0f;
     constants.viewportSize = {1.0f, 1.0f};
-    constants.padding[0] = constants.padding[1] = 0.0f;
+    constants.outlineOffset = {0.0f, 0.0f};
     // ライト定数は Render() がシーンから設定した現在値を使う。
     constants.lightDirection = m_lightDirection;
     constants.lightColor = m_lightColor;
@@ -1131,30 +1153,53 @@ void SceneRenderer::Render(const Scene& scene, const Core::Mat4& view,
     if (selectedId != 0) {
         if (const Entity* selected = scene.FindEntity(selectedId)) {
             Core::Mat4 world = scene.GetWorldMatrix(*selected);
-            if (selected->meshRenderer) {
-                // Unity風の選択輪郭: ステンシルで本体の場所を避けて膨らませた
-                // メッシュを描く。シルエットに沿った輪郭になる。
+            // Unity風の選択輪郭: 選択エンティティと子孫のメッシュを対象に、
+            // ステンシルで本体の場所を避けてシルエットに沿った輪郭を描く。
+            std::vector<OutlineItem> outlineItems;
+            for (const Entity& entity : scene.GetEntities()) {
+                if (!entity.meshRenderer) {
+                    continue;
+                }
+                // 選択エンティティ自身か、その子孫か（親をたどって判定する）。
+                bool inSelection = false;
+                const Entity* cursor = &entity;
+                for (std::size_t depth = 0; cursor && depth <= scene.GetEntities().size();
+                     ++depth) {
+                    if (cursor->id == selectedId) {
+                        inSelection = true;
+                        break;
+                    }
+                    cursor = cursor->parentId != 0 ? scene.FindEntity(cursor->parentId)
+                                                   : nullptr;
+                }
+                if (!inSelection) {
+                    continue;
+                }
                 Mesh* mesh = &m_cubeMesh;
-                switch (selected->meshRenderer->mesh) {
+                switch (entity.meshRenderer->mesh) {
                 case MeshType::Cube: mesh = &m_cubeMesh; break;
                 case MeshType::Plane: mesh = &m_planeMesh; break;
                 case MeshType::Cylinder: mesh = &m_cylinderMesh; break;
                 case MeshType::Sphere: mesh = &m_sphereMesh; break;
                 case MeshType::Custom:
-                    mesh = &GetModelMesh(selected->meshRenderer->modelPath);
+                    mesh = &GetModelMesh(entity.meshRenderer->modelPath);
                     break;
                 }
-                Graphics::Texture* outlineTexture = &m_whiteTexture;
-                bool outlineSubMeshTextures = false;
-                if (selected->meshRenderer->checkerTexture) {
-                    outlineTexture = &m_checkerTexture;
-                } else if (!selected->meshRenderer->texturePath.empty()) {
-                    outlineTexture = &GetTexture(selected->meshRenderer->texturePath);
+                OutlineItem item;
+                item.mesh = mesh;
+                item.world = scene.GetWorldMatrix(entity);
+                item.texture = &m_whiteTexture;
+                if (entity.meshRenderer->checkerTexture) {
+                    item.texture = &m_checkerTexture;
+                } else if (!entity.meshRenderer->texturePath.empty()) {
+                    item.texture = &GetTexture(entity.meshRenderer->texturePath);
                 } else {
-                    outlineSubMeshTextures = true;
+                    item.useSubMeshTextures = true;
                 }
-                DrawSelectionOutline(*mesh, world, viewProjection, *outlineTexture,
-                                     outlineSubMeshTextures, {1.0f, 0.55f, 0.1f, 1.0f});
+                outlineItems.push_back(item);
+            }
+            if (!outlineItems.empty()) {
+                DrawSelectionOutline(outlineItems, viewProjection, {1.0f, 0.55f, 0.1f, 1.0f});
             } else if (selected->spriteRenderer) {
                 // スプライトは四角形の大きさに合わせた薄い枠にする。
                 world = Core::Mat4Multiply(
@@ -1164,7 +1209,7 @@ void SceneRenderer::Render(const Scene& scene, const Core::Mat4& view,
             } else {
                 world = Core::Mat4Multiply(Core::Mat4Scaling(1.08f, 1.08f, 1.08f), world);
             }
-            if (!selected->meshRenderer) {
+            if (outlineItems.empty()) {
                 DrawMesh(m_wireCubeMesh, world, viewProjection, m_whiteTexture,
                          {1.0f, 0.85f, 0.25f, 1.0f}, 1.0f, D3D11_PRIMITIVE_TOPOLOGY_LINELIST);
             }
