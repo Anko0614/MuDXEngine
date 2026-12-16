@@ -39,6 +39,13 @@ public:
     bool SetMsaaSamples(int msaaSamples);
     // 実際に使われているMSAA倍率（フォールバック後）。
     int GetMsaaSamples() const { return m_msaaSamples; }
+    // 現在バインド中の描画先のサンプル数（バックバッファ／オフスクリーンで
+    // フォールバック結果が異なる場合があるため、描画先ごとに保持する）。
+    // アルファ切り抜きの方式選択（discard／AlphaToCoverage）に使う。
+    int GetBoundSampleCount() const { return m_boundSampleCount; }
+    // 現在のフレームが描画可能か（描画ターゲットが無効なフレームでは
+    // BeginFrame がクリアを行わず、EndFrame は表示を行わない）。
+    bool IsFrameValid() const { return m_frameValid; }
 
     // フレーム開始: 画面と深度バッファをクリアする。
     void BeginFrame(const Core::Color& clearColor);
@@ -59,6 +66,12 @@ public:
         std::uint32_t height = 0;
         int sampleCount = 1;
         std::uint32_t sampleQuality = 0;
+        // 作成に失敗した条件の記録（failedSamples が0なら記録なし）。
+        // 同じ (width, height, 要求倍率) では再試行せず、ログ連発と
+        // 毎フレームの作り直しを防ぐ。条件が変われば再試行する。
+        std::uint32_t failedWidth = 0;
+        std::uint32_t failedHeight = 0;
+        int failedSamples = 0;
     };
 
     // 指定サイズの描画ターゲットを作る（既存のものは置き換える）。
@@ -91,6 +104,11 @@ private:
     // フレームごとに呼び直す必要がある。
     bool AcquireCurrentRenderTarget();
     void BindRenderTarget();
+    // 現在バインド中の描画先（色と深度）をクリアする。ビューが無い場合は何もしない。
+    void ClearCurrentTargets(const Core::Color& clearColor);
+    // フレーム途中で描画先を作り直した直後に、BeginFrame のクリア色で
+    // 塗り直す（未クリアの描画先がそのフレームに表示されないようにする）。
+    void ReclearCurrentTargetsIfInFrame();
 
     // バックバッファごとの描画ターゲットビューのキャッシュ。
     struct RenderTargetEntry {
@@ -111,12 +129,20 @@ private:
     Microsoft::WRL::ComPtr<ID3D11Texture2D> m_currentBackBuffer;
     std::vector<RenderTargetEntry> m_renderTargetCache;
     bool m_renderTargetErrorLogged = false;
+    bool m_renderTargetsErrorLogged = false; // 描画ターゲット作成失敗のログ連発防止
 
     std::uint32_t m_width = 0;
     std::uint32_t m_height = 0;
     int m_requestedMsaaSamples = 4;
     int m_msaaSamples = 1; // 実際に使われている倍率（フォールバック後）
     std::uint32_t m_sampleQuality = 0;
+    // 描画ターゲット（深度・MSAA色・バックバッファ）が使える状態か。
+    // 無効な間は BeginFrame が再作成を試み、失敗したフレームでは
+    // クリアも表示も行わない（nullビューへの描画呼び出しを防ぐ）。
+    bool m_renderTargetsValid = false;
+    bool m_frameValid = false; // BeginFrame で確定する、そのフレームの描画可否
+    Core::Color m_frameClearColor{0.0f, 0.0f, 0.0f, 1.0f}; // フレーム途中の再作成時の再クリア用
+    int m_boundSampleCount = 1; // 現在バインド中の描画先のサンプル数
 };
 
 } // namespace MuDX::Graphics

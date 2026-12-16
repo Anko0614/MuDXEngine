@@ -1,6 +1,7 @@
 #include "GraphicsDevice.h"
 
 #include <string>
+#include <utility>
 
 #include "../Core/Log.h"
 
@@ -106,16 +107,28 @@ int GraphicsDevice::DetermineSampleDesc(int requestedSamples,
                                         std::uint32_t& outQuality) const {
     int samples = NormalizeMsaaSamples(requestedSamples);
     outQuality = 0;
+    if (!m_device) {
+        return 1;
+    }
     // 色と深度の両フォーマットで対応する倍率まで下げる。
     // 品質レベル0（標準サンプル位置）を使うため、対応の有無だけを確認する。
     while (samples > 1) {
         UINT colorLevels = 0;
         UINT depthLevels = 0;
+        UINT typelessDepthLevels = 0;
         const HRESULT colorHr = m_device->CheckMultisampleQualityLevels(
             DXGI_FORMAT_R8G8B8A8_UNORM, static_cast<UINT>(samples), &colorLevels);
         const HRESULT depthHr = m_device->CheckMultisampleQualityLevels(
             DXGI_FORMAT_D24_UNORM_S8_UINT, static_cast<UINT>(samples), &depthLevels);
-        if (SUCCEEDED(colorHr) && SUCCEEDED(depthHr) && colorLevels > 0 && depthLevels > 0) {
+        // 深度フォーマットでの照会結果はドライバによって型なし形式でしか
+        // 返らない場合がある。どちらかで対応が確認できれば可とする
+        // （実際の作成に失敗した場合は段下げ再試行で吸収する）。
+        const HRESULT typelessDepthHr = m_device->CheckMultisampleQualityLevels(
+            DXGI_FORMAT_R24G8_TYPELESS, static_cast<UINT>(samples), &typelessDepthLevels);
+        const bool depthSupported =
+            (SUCCEEDED(depthHr) && depthLevels > 0) ||
+            (SUCCEEDED(typelessDepthHr) && typelessDepthLevels > 0);
+        if (SUCCEEDED(colorHr) && colorLevels > 0 && depthSupported) {
             break;
         }
         samples = NextLowerMsaaSamples(samples);
@@ -124,7 +137,14 @@ int GraphicsDevice::DetermineSampleDesc(int requestedSamples,
 }
 
 bool GraphicsDevice::CreateRenderTargets() {
+    if (!m_device || !m_swapChain || m_width == 0 || m_height == 0) {
+        m_msaaSamples = 1;
+        m_renderTargetsValid = false;
+        return false;
+    }
     int samples = DetermineSampleDesc(m_requestedMsaaSamples, m_sampleQuality);
+    // 失敗が続く間は毎フレーム再試行するため、エラーログは初回だけ出す。
+    const bool logErrors = !m_renderTargetsErrorLogged;
 
     // 作成に失敗した場合は倍率を下げて再試行する（倍率1でも失敗したら諦める）。
     while (true) {
@@ -152,8 +172,22 @@ bool GraphicsDevice::CreateRenderTargets() {
                                                   &m_depthStencilView);
         }
         if (FAILED(hr)) {
-            Core::LogError("CreateTexture2D (depth) failed");
+            if (logErrors) {
+                Core::LogError("CreateTexture2D (depth) failed");
+            }
             if (samples <= 1) {
+                // 1倍でも作れない場合は無効状態にする。古い実効倍率を
+                // 残すと描画先の実態と食い違うため、倍率も1へ落とす。
+                // 次の BeginFrame で再作成を試みて回復できる。
+                m_depthTexture.Reset();
+                m_depthStencilView.Reset();
+                m_msaaColorTexture.Reset();
+                m_msaaRenderTargetView.Reset();
+                m_renderTargetView.Reset();
+                m_msaaSamples = 1;
+                m_sampleQuality = 0;
+                m_renderTargetsValid = false;
+                m_renderTargetsErrorLogged = true;
                 return false;
             }
             samples = NextLowerMsaaSamples(samples);
@@ -179,7 +213,9 @@ bool GraphicsDevice::CreateRenderTargets() {
                                                       &m_msaaRenderTargetView);
             }
             if (FAILED(hr)) {
-                Core::LogError("CreateTexture2D (MSAA render target) failed");
+                if (logErrors) {
+                    Core::LogError("CreateTexture2D (MSAA render target) failed");
+                }
                 samples = NextLowerMsaaSamples(samples);
                 continue;
             }
@@ -188,18 +224,21 @@ bool GraphicsDevice::CreateRenderTargets() {
     }
 
     m_msaaSamples = samples;
-    if (m_msaaSamples != m_requestedMsaaSamples) {
+    if (m_msaaSamples != m_requestedMsaaSamples && logErrors) {
         Core::LogInfo("MSAA samples reduced to " + std::to_string(m_msaaSamples) +
                       " (requested " + std::to_string(m_requestedMsaaSamples) + ")");
     }
 
     // 描画ターゲット（バックバッファ）はフレームごとに取得する。
-    return AcquireCurrentRenderTarget();
+    // バックバッファを取得できなければ描画先として使えないため無効とする。
+    m_renderTargetsValid = AcquireCurrentRenderTarget();
+    m_renderTargetsErrorLogged = !m_renderTargetsValid;
+    return m_renderTargetsValid;
 }
 
 bool GraphicsDevice::SetMsaaSamples(int msaaSamples) {
     const int requested = NormalizeMsaaSamples(msaaSamples);
-    if (requested == m_requestedMsaaSamples && m_depthStencilView) {
+    if (requested == m_requestedMsaaSamples && m_renderTargetsValid) {
         return true;
     }
     m_requestedMsaaSamples = requested;
@@ -207,10 +246,21 @@ bool GraphicsDevice::SetMsaaSamples(int msaaSamples) {
         return true; // 初期化前は要求だけ覚えておく
     }
     ReleaseRenderTargets();
-    return CreateRenderTargets();
+    if (!CreateRenderTargets()) {
+        // フレーム途中で作り直しに失敗した場合は、そのフレームを表示しない。
+        m_frameValid = false;
+        return false;
+    }
+    // フレーム途中の作り直しでは新しい描画先が未クリアになるため、
+    // BeginFrame のクリア色で塗り直す。
+    ReclearCurrentTargetsIfInFrame();
+    return true;
 }
 
 bool GraphicsDevice::AcquireCurrentRenderTarget() {
+    if (!m_device || !m_context || !m_swapChain) {
+        return false;
+    }
     Microsoft::WRL::ComPtr<ID3D11Texture2D> backBuffer;
     HRESULT hr = m_swapChain->GetBuffer(0, IID_PPV_ARGS(&backBuffer));
     if (FAILED(hr)) {
@@ -252,7 +302,15 @@ bool GraphicsDevice::AcquireCurrentRenderTarget() {
 }
 
 void GraphicsDevice::BindRenderTarget() {
+    if (!m_context) {
+        return;
+    }
     m_context->OMSetRenderTargets(1, m_renderTargetView.GetAddressOf(), m_depthStencilView.Get());
+    // 描画先のサンプル数を記録する（MSAAテクスチャへ描いている場合のみ倍率が効く）。
+    m_boundSampleCount = (m_msaaSamples > 1 && m_msaaRenderTargetView &&
+                          m_renderTargetView.Get() == m_msaaRenderTargetView.Get())
+                             ? m_msaaSamples
+                             : 1;
 
     D3D11_VIEWPORT viewport{};
     viewport.TopLeftX = 0.0f;
@@ -262,6 +320,28 @@ void GraphicsDevice::BindRenderTarget() {
     viewport.MinDepth = 0.0f;
     viewport.MaxDepth = 1.0f;
     m_context->RSSetViewports(1, &viewport);
+}
+
+void GraphicsDevice::ClearCurrentTargets(const Core::Color& clearColor) {
+    if (!m_context) {
+        return;
+    }
+    // ビューが無い描画先はクリアしない（nullビューへの呼び出しを防ぐ）。
+    if (m_renderTargetView) {
+        const float color[4] = {clearColor.r, clearColor.g, clearColor.b, clearColor.a};
+        m_context->ClearRenderTargetView(m_renderTargetView.Get(), color);
+    }
+    if (m_depthStencilView) {
+        m_context->ClearDepthStencilView(
+            m_depthStencilView.Get(), D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1.0f, 0);
+    }
+}
+
+void GraphicsDevice::ReclearCurrentTargetsIfInFrame() {
+    if (!m_frameValid) {
+        return;
+    }
+    ClearCurrentTargets(m_frameClearColor);
 }
 
 void GraphicsDevice::ReleaseRenderTargets() {
@@ -276,6 +356,8 @@ void GraphicsDevice::ReleaseRenderTargets() {
     m_renderTargetCache.clear();
     m_depthStencilView.Reset();
     m_depthTexture.Reset();
+    m_renderTargetsValid = false;
+    m_boundSampleCount = 1;
 }
 
 void GraphicsDevice::Resize(std::uint32_t width, std::uint32_t height) {
@@ -283,52 +365,126 @@ void GraphicsDevice::Resize(std::uint32_t width, std::uint32_t height) {
         return;
     }
     if (width == m_width && height == m_height) {
+        if (m_renderTargetsValid) {
+            return;
+        }
+        // サイズは同じだが描画ターゲットが無効な場合は作り直しだけ試みる。
+        if (CreateRenderTargets()) {
+            ReclearCurrentTargetsIfInFrame();
+        } else {
+            m_frameValid = false;
+        }
         return;
     }
 
-    m_width = width;
-    m_height = height;
+    const std::uint32_t oldWidth = m_width;
+    const std::uint32_t oldHeight = m_height;
 
     // バックバッファへの参照をすべて手放してからサイズを変更する。
+    // m_width / m_height の更新は ResizeBuffers の成功後に行う
+    // （失敗時に実態と食い違うサイズが残らないようにする）。
     ReleaseRenderTargets();
     HRESULT hr = m_swapChain->ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, 0);
-    if (FAILED(hr)) {
-        Core::LogError("SwapChain ResizeBuffers failed");
+    if (SUCCEEDED(hr)) {
+        m_width = width;
+        m_height = height;
+        if (CreateRenderTargets()) {
+            ReclearCurrentTargetsIfInFrame();
+        } else {
+            m_frameValid = false;
+        }
         return;
     }
-    CreateRenderTargets();
+
+    Core::LogError("SwapChain ResizeBuffers failed");
+    // 旧サイズで復旧を試みる。旧サイズも作れなければ描画ターゲット無効とし、
+    // 次の BeginFrame で再作成を試みて回復できるようにする。
+    if (oldWidth != 0 && oldHeight != 0) {
+        hr = m_swapChain->ResizeBuffers(0, oldWidth, oldHeight, DXGI_FORMAT_UNKNOWN, 0);
+        if (SUCCEEDED(hr) && CreateRenderTargets()) {
+            ReclearCurrentTargetsIfInFrame();
+            return;
+        }
+    }
+    m_renderTargetsValid = false;
+    m_msaaSamples = 1;
+    m_frameValid = false;
 }
 
 void GraphicsDevice::BeginFrame(const Core::Color& clearColor) {
-    // フリップモデルでは Present のたびにバックバッファが入れ替わる。
-    // 初期化時に取得したビューを使い続けると、表示されていないバッファへ
-    // 描き続けて画面が真っ黒になるため、フレームごとに取得し直す。
-    if (!AcquireCurrentRenderTarget()) {
+    m_frameClearColor = clearColor;
+    m_frameValid = false;
+    if (!m_device || !m_context || !m_swapChain) {
         return;
     }
-    const float color[4] = {clearColor.r, clearColor.g, clearColor.b, clearColor.a};
-    m_context->ClearRenderTargetView(m_renderTargetView.Get(), color);
-    m_context->ClearDepthStencilView(
-        m_depthStencilView.Get(), D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1.0f, 0);
+    // 描画ターゲットが無効なら再作成を試みる。失敗したフレームでは
+    // クリア等の描画呼び出しを一切行わない（nullビューへの到達を防ぐ）。
+    if (!m_renderTargetsValid) {
+        if (!CreateRenderTargets()) {
+            return;
+        }
+    } else {
+        // フリップモデルでは Present のたびにバックバッファが入れ替わる。
+        // 初期化時に取得したビューを使い続けると、表示されていないバッファへ
+        // 描き続けて画面が真っ黒になるため、フレームごとに取得し直す。
+        if (!AcquireCurrentRenderTarget()) {
+            m_renderTargetsValid = false;
+            if (!CreateRenderTargets()) {
+                return;
+            }
+        }
+    }
+    if (!m_renderTargetView || !m_depthStencilView) {
+        m_renderTargetsValid = false;
+        return;
+    }
+    m_frameValid = true;
+    ClearCurrentTargets(clearColor);
 }
 
 void GraphicsDevice::EndFrame(bool vsync) {
+    // 無効なフレームでは解決も表示もしない。
+    if (!m_frameValid || !m_context || !m_swapChain) {
+        m_frameValid = false;
+        return;
+    }
+    m_frameValid = false;
     // MSAA描画結果をPresent前にバックバッファへ解決する。
     // 解決先と描画先のバインド競合を避けるため、先に出力先を外す。
     if (m_msaaSamples > 1 && m_msaaColorTexture && m_currentBackBuffer) {
         m_context->OMSetRenderTargets(0, nullptr, nullptr);
         m_context->ResolveSubresource(m_currentBackBuffer.Get(), 0, m_msaaColorTexture.Get(), 0,
                                       DXGI_FORMAT_R8G8B8A8_UNORM);
+        m_boundSampleCount = 1;
     }
     m_swapChain->Present(vsync ? 1 : 0, 0);
 }
 
 bool GraphicsDevice::CreateRenderTarget(RenderTarget& target, std::uint32_t width,
                                         std::uint32_t height) {
-    if (width == 0 || height == 0) {
+    if (!m_device || width == 0 || height == 0) {
         return false;
     }
-    target = RenderTarget{};
+    const int desiredSamples = m_msaaSamples;
+    const bool targetUsable = target.renderTargetView && target.depthStencilView &&
+                              target.shaderResourceView && target.width == width &&
+                              target.height == height;
+
+    // 同じ条件で失敗済みの場合は再試行しない（毎フレームの作り直しと
+    // ログ連発を防ぐ）。旧ターゲットがそのまま使える場合は成功として扱い、
+    // 使えない場合は失敗のまま旧ターゲットを保持する。
+    if (target.failedSamples != 0 && target.failedWidth == width &&
+        target.failedHeight == height && target.failedSamples == desiredSamples) {
+        return targetUsable;
+    }
+    // 既に要求どおりのターゲットがある場合は作り直さない。
+    if (targetUsable && target.sampleCount == desiredSamples) {
+        return true;
+    }
+
+    // ローカルに構築し、成功したときだけ target へ差し替える
+    // （失敗時に旧ターゲットが壊れないようにする）。
+    RenderTarget fresh;
 
     // 表示用テクスチャ（非MSAA）。MSAA有効時は解決先、無効時はそのまま描画先になる。
     D3D11_TEXTURE2D_DESC colorDesc{};
@@ -342,93 +498,126 @@ bool GraphicsDevice::CreateRenderTarget(RenderTarget& target, std::uint32_t widt
     colorDesc.Usage = D3D11_USAGE_DEFAULT;
     colorDesc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
 
-    HRESULT hr = m_device->CreateTexture2D(&colorDesc, nullptr, &target.texture);
+    HRESULT hr = m_device->CreateTexture2D(&colorDesc, nullptr, &fresh.texture);
+    if (SUCCEEDED(hr)) {
+        hr = m_device->CreateShaderResourceView(fresh.texture.Get(), nullptr,
+                                                &fresh.shaderResourceView);
+    }
     if (FAILED(hr)) {
         Core::LogError("CreateTexture2D (render target) failed");
-        return false;
-    }
-    hr = m_device->CreateShaderResourceView(target.texture.Get(), nullptr,
-                                            &target.shaderResourceView);
-    if (FAILED(hr)) {
-        Core::LogError("CreateShaderResourceView (render target) failed");
+        target.failedWidth = width;
+        target.failedHeight = height;
+        target.failedSamples = desiredSamples;
         return false;
     }
 
-    const int samples = m_msaaSamples;
-    if (samples > 1) {
-        // MSAA描画先。表示用テクスチャへ解決してからSRVとして使う
-        // （MSAAテクスチャはSRVとして直接読めない）。
-        D3D11_TEXTURE2D_DESC msaaDesc = colorDesc;
-        msaaDesc.SampleDesc.Count = static_cast<UINT>(samples);
-        msaaDesc.SampleDesc.Quality = m_sampleQuality;
-        msaaDesc.BindFlags = D3D11_BIND_RENDER_TARGET;
-        hr = m_device->CreateTexture2D(&msaaDesc, nullptr, &target.msaaTexture);
-        if (SUCCEEDED(hr)) {
-            hr = m_device->CreateRenderTargetView(target.msaaTexture.Get(), nullptr,
-                                                  &target.renderTargetView);
+    // MSAA色または深度の作成に失敗したら、そのターゲットだけ倍率を
+    // 下げて再試行する（倍率1でも失敗したら失敗条件を記録する）。
+    int samples = desiredSamples;
+    while (true) {
+        fresh.msaaTexture.Reset();
+        fresh.depthTexture.Reset();
+        fresh.renderTargetView.Reset();
+        fresh.depthStencilView.Reset();
+
+        if (samples > 1) {
+            // MSAA描画先。表示用テクスチャへ解決してからSRVとして使う
+            // （MSAAテクスチャはSRVとして直接読めない）。
+            D3D11_TEXTURE2D_DESC msaaDesc = colorDesc;
+            msaaDesc.SampleDesc.Count = static_cast<UINT>(samples);
+            msaaDesc.SampleDesc.Quality = m_sampleQuality;
+            msaaDesc.BindFlags = D3D11_BIND_RENDER_TARGET;
+            hr = m_device->CreateTexture2D(&msaaDesc, nullptr, &fresh.msaaTexture);
+            if (SUCCEEDED(hr)) {
+                hr = m_device->CreateRenderTargetView(fresh.msaaTexture.Get(), nullptr,
+                                                      &fresh.renderTargetView);
+            }
+        } else {
+            hr = m_device->CreateRenderTargetView(fresh.texture.Get(), nullptr,
+                                                  &fresh.renderTargetView);
         }
         if (FAILED(hr)) {
             Core::LogError("CreateTexture2D (MSAA render target) failed");
-            return false;
+            if (samples <= 1) {
+                target.failedWidth = width;
+                target.failedHeight = height;
+                target.failedSamples = desiredSamples;
+                return false;
+            }
+            samples = NextLowerMsaaSamples(samples);
+            continue;
         }
-    } else {
-        hr = m_device->CreateRenderTargetView(target.texture.Get(), nullptr,
-                                              &target.renderTargetView);
+
+        // 専用の深度バッファ（色と同じサンプル設定にする）。
+        D3D11_TEXTURE2D_DESC depthDesc{};
+        depthDesc.Width = width;
+        depthDesc.Height = height;
+        depthDesc.MipLevels = 1;
+        depthDesc.ArraySize = 1;
+        depthDesc.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
+        depthDesc.SampleDesc.Count = static_cast<UINT>(samples);
+        depthDesc.SampleDesc.Quality = m_sampleQuality;
+        depthDesc.Usage = D3D11_USAGE_DEFAULT;
+        depthDesc.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+
+        hr = m_device->CreateTexture2D(&depthDesc, nullptr, &fresh.depthTexture);
+        if (SUCCEEDED(hr)) {
+            hr = m_device->CreateDepthStencilView(fresh.depthTexture.Get(), nullptr,
+                                                  &fresh.depthStencilView);
+        }
         if (FAILED(hr)) {
-            Core::LogError("CreateRenderTargetView (render target) failed");
-            return false;
+            Core::LogError("CreateTexture2D (render target depth) failed");
+            if (samples <= 1) {
+                target.failedWidth = width;
+                target.failedHeight = height;
+                target.failedSamples = desiredSamples;
+                return false;
+            }
+            samples = NextLowerMsaaSamples(samples);
+            continue;
         }
+        break;
     }
 
-    // 専用の深度バッファ（色と同じサンプル設定にする）。
-    D3D11_TEXTURE2D_DESC depthDesc{};
-    depthDesc.Width = width;
-    depthDesc.Height = height;
-    depthDesc.MipLevels = 1;
-    depthDesc.ArraySize = 1;
-    depthDesc.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
-    depthDesc.SampleDesc.Count = static_cast<UINT>(samples);
-    depthDesc.SampleDesc.Quality = m_sampleQuality;
-    depthDesc.Usage = D3D11_USAGE_DEFAULT;
-    depthDesc.BindFlags = D3D11_BIND_DEPTH_STENCIL;
-
-    hr = m_device->CreateTexture2D(&depthDesc, nullptr, &target.depthTexture);
-    if (FAILED(hr)) {
-        Core::LogError("CreateTexture2D (render target depth) failed");
-        return false;
+    fresh.width = width;
+    fresh.height = height;
+    fresh.sampleCount = samples;
+    fresh.sampleQuality = m_sampleQuality;
+    if (samples != desiredSamples) {
+        // 段下げで成功した条件を記録し、次回以降は作り直しを繰り返さない。
+        fresh.failedWidth = width;
+        fresh.failedHeight = height;
+        fresh.failedSamples = desiredSamples;
+        Core::LogInfo("Render target MSAA samples reduced to " + std::to_string(samples) +
+                      " (requested " + std::to_string(desiredSamples) + ")");
     }
-    hr = m_device->CreateDepthStencilView(target.depthTexture.Get(), nullptr,
-                                          &target.depthStencilView);
-    if (FAILED(hr)) {
-        Core::LogError("CreateDepthStencilView (render target) failed");
-        return false;
-    }
-
-    target.width = width;
-    target.height = height;
-    target.sampleCount = samples;
-    target.sampleQuality = m_sampleQuality;
+    target = std::move(fresh);
     return true;
 }
 
 void GraphicsDevice::ResolveRenderTarget(RenderTarget& target) {
-    if (target.sampleCount <= 1 || !target.msaaTexture || !target.texture) {
+    if (!m_context || target.sampleCount <= 1 || !target.msaaTexture || !target.texture) {
         return;
     }
     // 解決先がSRVとしてバインドされていると競合するため、出力先とSRVを外してから解決する。
     ID3D11ShaderResourceView* nullView = nullptr;
     m_context->PSSetShaderResources(0, 1, &nullView);
     m_context->OMSetRenderTargets(0, nullptr, nullptr);
+    m_boundSampleCount = 1;
     m_context->ResolveSubresource(target.texture.Get(), 0, target.msaaTexture.Get(), 0,
                                   DXGI_FORMAT_R8G8B8A8_UNORM);
 }
 
 void GraphicsDevice::BindRenderTarget(RenderTarget& target) {
+    if (!m_context) {
+        return;
+    }
     // 表示用に使っているテクスチャを描画先にするため、SRVのバインドを外しておく。
     ID3D11ShaderResourceView* nullView = nullptr;
     m_context->PSSetShaderResources(0, 1, &nullView);
     m_context->OMSetRenderTargets(1, target.renderTargetView.GetAddressOf(),
                                   target.depthStencilView.Get());
+    m_boundSampleCount = target.renderTargetView ? target.sampleCount : 1;
 
     D3D11_VIEWPORT viewport{};
     viewport.TopLeftX = 0.0f;
@@ -441,17 +630,33 @@ void GraphicsDevice::BindRenderTarget(RenderTarget& target) {
 }
 
 void GraphicsDevice::ClearRenderTarget(RenderTarget& target, const Core::Color& clearColor) {
-    const float color[4] = {clearColor.r, clearColor.g, clearColor.b, clearColor.a};
-    m_context->ClearRenderTargetView(target.renderTargetView.Get(), color);
-    m_context->ClearDepthStencilView(
-        target.depthStencilView.Get(), D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1.0f, 0);
+    if (!m_context) {
+        return;
+    }
+    // ビューが無い描画先はクリアしない（nullビューへの呼び出しを防ぐ）。
+    if (target.renderTargetView) {
+        const float color[4] = {clearColor.r, clearColor.g, clearColor.b, clearColor.a};
+        m_context->ClearRenderTargetView(target.renderTargetView.Get(), color);
+    }
+    if (target.depthStencilView) {
+        m_context->ClearDepthStencilView(
+            target.depthStencilView.Get(), D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1.0f, 0);
+    }
 }
 
 void GraphicsDevice::BindBackBuffer() {
+    if (!m_renderTargetsValid) {
+        // 無効な場合は再作成を試みる（成功すればバックバッファがバインドされる）。
+        CreateRenderTargets();
+        return;
+    }
     AcquireCurrentRenderTarget();
 }
 
 void GraphicsDevice::ClearStencil() {
+    if (!m_context) {
+        return;
+    }
     ID3D11DepthStencilView* depthStencilView = nullptr;
     m_context->OMGetRenderTargets(0, nullptr, &depthStencilView);
     if (depthStencilView) {

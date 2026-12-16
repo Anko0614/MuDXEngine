@@ -247,47 +247,43 @@ std::string WideToUtf8(const std::wstring& text) {
     return result;
 }
 
-std::string ToLowerAscii(std::string text) {
-    for (char& c : text) {
-        if (c >= 'A' && c <= 'Z') {
-            c = static_cast<char>(c - 'A' + 'a');
-        }
-    }
-    return text;
-}
-
-bool HasExtension(const std::string& path, const char* extension) {
-    const std::string lower = ToLowerAscii(path);
-    const std::string ext = extension;
-    return lower.size() >= ext.size() &&
-           lower.compare(lower.size() - ext.size(), ext.size(), ext) == 0;
-}
-
+// 種類判定は AssetTree.h の ClassifyAssetPath に集約する。
 bool IsTexturePath(const std::string& path) {
-    return HasExtension(path, ".png") || HasExtension(path, ".jpg") ||
-           HasExtension(path, ".jpeg") || HasExtension(path, ".bmp");
+    return ClassifyAssetPath(path) == AssetKind::Texture;
 }
 
 bool IsModelPath(const std::string& path) {
-    return HasExtension(path, ".obj") || HasExtension(path, ".fbx");
+    return ClassifyAssetPath(path) == AssetKind::Model;
 }
 
 bool IsScriptPath(const std::string& path) {
-    return HasExtension(path, ".cs");
+    return ClassifyAssetPath(path) == AssetKind::Script;
 }
 
 bool IsAudioPath(const std::string& path) {
-    return HasExtension(path, ".wav") || HasExtension(path, ".mp3") ||
-           HasExtension(path, ".ogg");
+    return ClassifyAssetPath(path) == AssetKind::Audio;
 }
 
 bool IsFontPath(const std::string& path) {
-    return HasExtension(path, ".ttf") || HasExtension(path, ".ttc") ||
-           HasExtension(path, ".otf");
+    return ClassifyAssetPath(path) == AssetKind::Font;
 }
 
 bool IsScenePath(const std::string& path) {
-    return HasExtension(path, ".json");
+    return ClassifyAssetPath(path) == AssetKind::Scene;
+}
+
+// Projectパネルで種類ラベルに使う色。
+ImVec4 AssetKindColor(AssetKind kind) {
+    switch (kind) {
+    case AssetKind::Model: return {0.55f, 0.80f, 1.00f, 1.0f};
+    case AssetKind::Texture: return {0.65f, 1.00f, 0.65f, 1.0f};
+    case AssetKind::Script: return {1.00f, 0.85f, 0.45f, 1.0f};
+    case AssetKind::Audio: return {1.00f, 0.60f, 0.85f, 1.0f};
+    case AssetKind::Font: return {0.80f, 0.70f, 1.00f, 1.0f};
+    case AssetKind::Scene: return {1.00f, 0.70f, 0.40f, 1.0f};
+    case AssetKind::Other: return {0.70f, 0.70f, 0.70f, 1.0f};
+    }
+    return {0.70f, 0.70f, 0.70f, 1.0f};
 }
 
 } // namespace
@@ -1797,32 +1793,76 @@ void EditorScene::DrawProjectPanel() {
     ImGui::SameLine();
     ImGui::TextDisabled(m_projectPath.empty() ? "assets/ under the scene folder"
                                               : "project assets/");
+
+    // 検索ボックス（部分一致、大文字小文字を区別しない）。
+    const bool hasSearchText = m_assetSearchBuffer[0] != '\0';
+    const float clearButtonWidth = 52.0f;
+    ImGui::SetNextItemWidth(std::max(40.0f, ImGui::GetContentRegionAvail().x -
+                                                (hasSearchText
+                                                     ? clearButtonWidth +
+                                                           ImGui::GetStyle().ItemSpacing.x
+                                                     : 0.0f)));
+    ImGui::InputTextWithHint("##AssetSearch", "Search assets...", m_assetSearchBuffer,
+                             sizeof(m_assetSearchBuffer));
+    if (hasSearchText) {
+        ImGui::SameLine();
+        if (ImGui::Button("Clear", ImVec2(clearButtonWidth, 0.0f))) {
+            m_assetSearchBuffer[0] = '\0';
+        }
+    }
+    const std::string searchText = m_assetSearchBuffer;
     ImGui::Separator();
 
     // プロジェクトのシーン一覧（ダブルクリックで開く。開始シーンには印を付ける）。
     if (!m_projectPath.empty()) {
         ImGui::TextDisabled("Scenes");
         const fs::path scenesDir = sceneDir / L"scenes";
+        struct SceneEntry {
+            std::string name;
+            std::string relative;
+            std::wstring fullPath;
+        };
+        std::vector<SceneEntry> scenes;
         std::error_code error;
         for (const fs::directory_entry& entry : fs::directory_iterator(scenesDir, error)) {
             if (!entry.is_regular_file() || entry.path().extension() != L".json") {
                 continue;
             }
-            const std::string relative =
+            SceneEntry sceneEntry;
+            sceneEntry.name = WideToUtf8(entry.path().filename().generic_wstring());
+            sceneEntry.relative =
                 WideToUtf8(fs::relative(entry.path(), sceneDir).generic_wstring());
-            const std::string label = relative == m_projectSettings.startScene
-                                          ? relative + "  (start)"
-                                          : relative;
-            ImGui::PushID(relative.c_str());
+            sceneEntry.fullPath = entry.path().wstring();
+            if (MatchesAssetFilter(sceneEntry.relative, searchText)) {
+                scenes.push_back(std::move(sceneEntry));
+            }
+        }
+        std::sort(scenes.begin(), scenes.end(),
+                  [](const SceneEntry& a, const SceneEntry& b) {
+                      return CompareAssetNames(a.name, b.name) < 0;
+                  });
+        if (scenes.empty()) {
+            ImGui::TextDisabled(searchText.empty() ? "No scenes."
+                                                   : "No scenes match the search.");
+        }
+        for (const SceneEntry& sceneEntry : scenes) {
+            ImGui::PushID(sceneEntry.relative.c_str());
+            ImGui::TextColored(AssetKindColor(AssetKind::Scene), "%s",
+                               AssetKindLabel(AssetKind::Scene));
+            ImGui::SameLine();
+            const std::string label = sceneEntry.relative == m_projectSettings.startScene
+                                          ? sceneEntry.name + "  (start)"
+                                          : sceneEntry.name;
             ImGui::Selectable(label.c_str());
-            if (!m_playing && ImGui::IsItemHovered() &&
-                ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
-                RequestAction(PendingAction::OpenSceneFile, entry.path().wstring());
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("%s", sceneEntry.relative.c_str());
+                if (!m_playing && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+                    RequestAction(PendingAction::OpenSceneFile, sceneEntry.fullPath);
+                }
             }
             ImGui::PopID();
         }
         ImGui::Separator();
-        ImGui::TextDisabled("Assets");
     }
 
     if (!fs::exists(assetsDir)) {
@@ -1831,29 +1871,108 @@ void EditorScene::DrawProjectPanel() {
         return;
     }
 
-    for (const fs::directory_entry& entry : fs::recursive_directory_iterator(assetsDir)) {
-        if (!entry.is_regular_file()) {
+    // アセットパスを収集し、変化があったときだけツリーを作り直す。
+    std::vector<std::string> assetPaths;
+    std::error_code error;
+    for (auto it = fs::recursive_directory_iterator(assetsDir, error);
+         !error && it != fs::recursive_directory_iterator(); it.increment(error)) {
+        if (!it->is_regular_file()) {
             continue;
         }
         const std::string relative =
-            WideToUtf8(fs::relative(entry.path(), sceneDir).generic_wstring());
-        if (!IsTexturePath(relative) && !IsModelPath(relative) && !IsScriptPath(relative) &&
-            !IsFontPath(relative) && !IsAudioPath(relative)) {
+            WideToUtf8(fs::relative(it->path(), sceneDir).generic_wstring());
+        const AssetKind kind = ClassifyAssetPath(relative);
+        if (kind == AssetKind::Other || kind == AssetKind::Scene) {
             continue;
         }
-        ImGui::PushID(relative.c_str());
-        ImGui::Selectable(relative.c_str());
-        if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
-            ApplyAssetDrop(relative, false);
+        assetPaths.push_back(relative);
+    }
+    if (assetPaths != m_cachedAssetPaths) {
+        m_cachedAssetPaths = assetPaths;
+        m_assetTree = BuildAssetTree(assetPaths);
+    }
+
+    const AssetTreeNode filteredTree = FilterAssetTree(m_assetTree, searchText);
+    const int totalCount = static_cast<int>(CountAssetFiles(m_assetTree));
+    const int shownCount = static_cast<int>(CountAssetFiles(filteredTree));
+    if (searchText.empty()) {
+        ImGui::TextDisabled("Assets (%d)", totalCount);
+    } else {
+        ImGui::TextDisabled("Assets (%d / %d)", shownCount, totalCount);
+    }
+    if (totalCount == 0) {
+        ImGui::TextDisabled("No assets yet. Import a texture or OBJ model.");
+    } else if (shownCount == 0) {
+        ImGui::TextDisabled("No assets match the search.");
+    } else {
+        for (const AssetTreeNode& child : filteredTree.children) {
+            DrawAssetTreeNode(child, !searchText.empty());
         }
-        if (ImGui::BeginDragDropSource()) {
-            ImGui::SetDragDropPayload("MUDX_ASSET", relative.c_str(), relative.size() + 1);
-            ImGui::TextUnformatted(relative.c_str());
-            ImGui::EndDragDropSource();
-        }
-        ImGui::PopID();
+    }
+
+    // 描画中に集めた適用要求を、描画後に実行する。
+    if (!m_pendingAssetPath.empty()) {
+        ApplyAssetDrop(m_pendingAssetPath, m_pendingAssetCreate);
+        m_pendingAssetPath.clear();
+        m_pendingAssetCreate = false;
     }
     ImGui::End();
+}
+
+void EditorScene::DrawAssetTreeNode(const AssetTreeNode& node, bool forceOpen) {
+    if (node.isFolder) {
+        if (forceOpen) {
+            ImGui::SetNextItemOpen(true);
+        }
+        const ImGuiTreeNodeFlags flags = ImGuiTreeNodeFlags_OpenOnArrow |
+                                         ImGuiTreeNodeFlags_SpanAvailWidth |
+                                         ImGuiTreeNodeFlags_DefaultOpen;
+        const bool open =
+            ImGui::TreeNodeEx(node.path.c_str(), flags, "%s (%d)", node.name.c_str(),
+                              static_cast<int>(CountAssetFiles(node)));
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("%s", node.path.c_str());
+        }
+        if (open) {
+            for (const AssetTreeNode& child : node.children) {
+                DrawAssetTreeNode(child, forceOpen);
+            }
+            ImGui::TreePop();
+        }
+        return;
+    }
+
+    ImGui::PushID(node.path.c_str());
+    ImGui::TextColored(AssetKindColor(node.kind), "%s", AssetKindLabel(node.kind));
+    ImGui::SameLine();
+    if (ImGui::Selectable(node.name.c_str(), node.path == m_selectedAssetPath)) {
+        m_selectedAssetPath = node.path;
+    }
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("%s\n%s", node.path.c_str(), AssetKindName(node.kind));
+        if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+            m_pendingAssetPath = node.path;
+            m_pendingAssetCreate = false;
+        }
+    }
+    if (ImGui::BeginDragDropSource()) {
+        ImGui::SetDragDropPayload("MUDX_ASSET", node.path.c_str(), node.path.size() + 1);
+        ImGui::TextUnformatted(node.path.c_str());
+        ImGui::EndDragDropSource();
+    }
+    if (ImGui::BeginPopupContextItem("AssetContext")) {
+        m_selectedAssetPath = node.path;
+        if (ImGui::MenuItem("Apply")) {
+            m_pendingAssetPath = node.path;
+            m_pendingAssetCreate = false;
+        }
+        if (ImGui::MenuItem("Create Entity")) {
+            m_pendingAssetPath = node.path;
+            m_pendingAssetCreate = true;
+        }
+        ImGui::EndPopup();
+    }
+    ImGui::PopID();
 }
 
 void EditorScene::DrawInspectorPanel() {
@@ -3252,12 +3371,16 @@ void EditorScene::DrawProjectSettingsPopup() {
         }
         ImGui::Separator();
         if (ImGui::Button("Save", {100.0f, 0.0f})) {
-            m_projectSettings.name = m_settingsName.empty() ? "MyGame" : m_settingsName;
-            m_projectSettings.windowWidth = m_settingsWidth;
-            m_projectSettings.windowHeight = m_settingsHeight;
-            m_projectSettings.msaaSamples = m_settingsMsaaSamples;
-            m_projectSettings.startScene = m_settingsStartScene;
-            if (Engine::SaveProjectSettings(fs::path(m_projectPath), m_projectSettings)) {
+            // 候補設定を別に作り、保存に成功したときだけメモリ上の設定へ
+            // 反映する（失敗時にファイルとメモリ上の設定が食い違わないように）。
+            Engine::ProjectSettings candidate = m_projectSettings;
+            candidate.name = m_settingsName.empty() ? "MyGame" : m_settingsName;
+            candidate.windowWidth = m_settingsWidth;
+            candidate.windowHeight = m_settingsHeight;
+            candidate.msaaSamples = Graphics::NormalizeMsaaSamples(m_settingsMsaaSamples);
+            candidate.startScene = m_settingsStartScene;
+            if (Engine::SaveProjectSettings(fs::path(m_projectPath), candidate)) {
+                m_projectSettings = candidate;
                 Core::LogInfo("Editor: project settings saved");
                 // MSAA倍率を即座に反映する（Viewportは次の描画で作り直される）。
                 m_engine->GetGraphics().SetMsaaSamples(m_projectSettings.msaaSamples);
