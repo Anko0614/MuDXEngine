@@ -2880,6 +2880,27 @@ void EditorScene::DrawInspectorPanel() {
         if (ImGui::CollapsingHeader("Light", ImGuiTreeNodeFlags_DefaultOpen)) {
             ImGui::ColorEdit3("Light Color", &entity->light->color.r);
             ImGui::DragFloat("Intensity", &entity->light->intensity, 0.02f, 0.0f, 5.0f);
+            ImGui::Checkbox("Cast Shadow", &entity->light->castShadow);
+            if (entity->light->castShadow) {
+                ImGui::SliderFloat("Shadow Strength", &entity->light->shadowStrength, 0.0f, 1.0f);
+                ImGui::DragFloat("Shadow Distance", &entity->light->shadowDistance, 0.5f, 1.0f,
+                                 500.0f);
+                static const int kShadowMapSizes[] = {1024, 2048, 4096};
+                static const char* kShadowMapSizeLabels[] = {"1024", "2048", "4096"};
+                int shadowMapSizeIndex = entity->light->shadowMapSize <= 1024 ? 0
+                                         : entity->light->shadowMapSize <= 2048 ? 1
+                                                                                : 2;
+                if (ImGui::BeginCombo("Shadow Map Size",
+                                      kShadowMapSizeLabels[shadowMapSizeIndex])) {
+                    for (int i = 0; i < 3; ++i) {
+                        if (ImGui::Selectable(kShadowMapSizeLabels[i],
+                                              i == shadowMapSizeIndex)) {
+                            entity->light->shadowMapSize = kShadowMapSizes[i];
+                        }
+                    }
+                    ImGui::EndCombo();
+                }
+            }
             if (ImGui::Button("Remove Light")) {
                 entity->light.reset();
             }

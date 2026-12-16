@@ -400,6 +400,15 @@ const Entity* Scene::FindLight() const {
     return nullptr;
 }
 
+const Entity* Scene::FindShadowLight() const {
+    for (const Entity& entity : m_entities) {
+        if (entity.light && entity.light->castShadow) {
+            return &entity;
+        }
+    }
+    return nullptr;
+}
+
 bool Scene::GetMainCameraProjection(float aspect, Core::Mat4& outView,
                                     Core::Mat4& outProjection) const {
     const Entity* mainCamera = FindMainCamera();
@@ -1031,7 +1040,7 @@ void Scene::StepPhysicsSubstep(
 
 std::string Scene::Serialize() const {
     Json root;
-    root["version"] = 14;
+    root["version"] = 15;
     root["name"] = name;
     root["entities"] = Json::array();
 
@@ -1112,6 +1121,10 @@ std::string Scene::Serialize() const {
             item["light"] = {
                 {"color", ColorToJson(entity.light->color)},
                 {"intensity", entity.light->intensity},
+                {"castShadow", entity.light->castShadow},
+                {"shadowStrength", entity.light->shadowStrength},
+                {"shadowDistance", entity.light->shadowDistance},
+                {"shadowMapSize", entity.light->shadowMapSize},
             };
         }
         if (entity.camera) {
@@ -1362,9 +1375,22 @@ bool Scene::Deserialize(const std::string& jsonText) {
                     entity.particleEmitter = particle;
                 }
                 if (item.contains("light")) {
+                    const Json& lightJson = item["light"];
                     LightComponent light;
-                    light.color = ColorFromJson(item["light"].value("color", Json()), {1.0f, 1.0f, 1.0f, 1.0f});
-                    light.intensity = item["light"].value("intensity", 1.0f);
+                    light.color = ColorFromJson(
+                        lightJson.is_object() ? lightJson.value("color", Json()) : Json(),
+                        {1.0f, 1.0f, 1.0f, 1.0f});
+                    light.intensity = std::clamp(FloatFromJson(lightJson, "intensity", 1.0f), 0.0f, 5.0f);
+                    // v14以前のシーンには影設定が無いため、既定値（影あり）で読む。
+                    light.castShadow = BoolFromJson(lightJson, "castShadow", true);
+                    light.shadowStrength =
+                        std::clamp(FloatFromJson(lightJson, "shadowStrength", 1.0f), 0.0f, 1.0f);
+                    light.shadowDistance =
+                        std::clamp(FloatFromJson(lightJson, "shadowDistance", 40.0f), 1.0f, 500.0f);
+                    const int requestedMapSize = IntFromJson(lightJson, "shadowMapSize", 2048);
+                    light.shadowMapSize = requestedMapSize <= 1024 ? 1024
+                                          : requestedMapSize <= 2048 ? 2048
+                                                                     : 4096;
                     entity.light = light;
                 }
                 if (item.contains("camera")) {

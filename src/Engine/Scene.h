@@ -42,6 +42,10 @@ struct MeshRendererComponent {
 struct LightComponent {
     Core::Color color{1.0f, 1.0f, 1.0f, 1.0f};
     float intensity = 1.0f;
+    bool castShadow = true;      // このライトでシャドウマップを描くか
+    float shadowStrength = 1.0f; // 影の濃さ（0: 影なし、1: 完全に暗くする）
+    float shadowDistance = 40.0f; // 影を描く範囲の半径（カメラ中心、ワールド単位）
+    int shadowMapSize = 2048;     // シャドウマップ解像度（1024 / 2048 / 4096）
 };
 
 struct CameraComponent {
@@ -376,6 +380,8 @@ public:
     const Entity* FindMainCamera() const;
     // 最初のライトエンティティ（なければ nullptr）。
     const Entity* FindLight() const;
+    // 影を有効にした最初のライトエンティティ（なければ nullptr）。
+    const Entity* FindShadowLight() const;
     // メインカメラのビュー行列と投影行列を取得する。メインカメラがなければ false。
     // 投影はカメラの透視/平行設定と画面アスペクト比から作る。
     bool GetMainCameraProjection(float aspect, Core::Mat4& outView,
@@ -395,7 +401,7 @@ public:
     // 直近のUpdateで発生した衝突イベント（スクリプトへの通知用）。
     const std::vector<CollisionEvent>& GetCollisionEvents() const { return m_collisionEvents; }
 
-    // JSON形式で保存・読み込みする（形式バージョン14。旧バージョンも読める）。
+    // JSON形式で保存・読み込みする（形式バージョン15。旧バージョンも読める）。
     std::string Serialize() const;
     bool Deserialize(const std::string& jsonText);
 
