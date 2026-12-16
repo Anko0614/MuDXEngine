@@ -1,0 +1,2279 @@
+{
+  "name": "Field",
+  "version": 14,
+  "entities": [
+    {
+      "id": 1,
+      "name": "Main Camera",
+      "parent": 0,
+      "position": [
+        0,
+        1.6,
+        -13.2
+      ],
+      "rotation": [
+        0.314,
+        0,
+        0
+      ],
+      "scale": [
+        1,
+        1,
+        1
+      ],
+      "camera": {
+        "fovY": 1.0471975,
+        "isMain": true,
+        "orthographic": false,
+        "orthoHalfHeight": 5.0
+      },
+      "script": {
+        "path": "assets/CameraController.cs"
+      }
+    },
+    {
+      "id": 2,
+      "name": "Score",
+      "parent": 1,
+      "position": [
+        -0.254,
+        0.175,
+        0.35
+      ],
+      "rotation": [
+        0,
+        0,
+        0
+      ],
+      "scale": [
+        1,
+        1,
+        1
+      ],
+      "text": {
+        "text": "Crystal: 0 / 5",
+        "font": "",
+        "size": 0.01925,
+        "color": [
+          1,
+          1,
+          1,
+          1
+        ],
+        "alignment": 0,
+        "sortingOrder": 10
+      }
+    },
+    {
+      "id": 3,
+      "name": "Message",
+      "parent": 1,
+      "position": [
+        0,
+        0.09625,
+        0.35
+      ],
+      "rotation": [
+        0,
+        0,
+        0
+      ],
+      "scale": [
+        1,
+        1,
+        1
+      ],
+      "text": {
+        "text": "",
+        "font": "",
+        "size": 0.02275,
+        "color": [
+          1.0,
+          0.95,
+          0.5,
+          1.0
+        ],
+        "alignment": 1,
+        "sortingOrder": 10
+      }
+    },
+    {
+      "id": 4,
+      "name": "Help",
+      "parent": 1,
+      "position": [
+        -0.254,
+        -0.14875,
+        0.35
+      ],
+      "rotation": [
+        0,
+        0,
+        0
+      ],
+      "scale": [
+        1,
+        1,
+        1
+      ],
+      "text": {
+        "text": "WASD: Move  Shift: Dash  Space: Jump  Mouse/QE: Camera",
+        "font": "",
+        "size": 0.01225,
+        "color": [
+          0.85,
+          0.9,
+          1.0,
+          1.0
+        ],
+        "alignment": 0,
+        "sortingOrder": 10
+      }
+    },
+    {
+      "id": 5,
+      "name": "Directional Light",
+      "parent": 0,
+      "position": [
+        0,
+        0,
+        0
+      ],
+      "rotation": [
+        0.9,
+        -0.5,
+        0
+      ],
+      "scale": [
+        1,
+        1,
+        1
+      ],
+      "light": {
+        "color": [
+          1,
+          1,
+          1,
+          1
+        ],
+        "intensity": 1.0
+      }
+    },
+    {
+      "id": 6,
+      "name": "Game Manager",
+      "parent": 0,
+      "position": [
+        0,
+        0,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        0
+      ],
+      "scale": [
+        1,
+        1,
+        1
+      ],
+      "script": {
+        "path": "assets/GameManager.cs"
+      }
+    },
+    {
+      "id": 7,
+      "name": "Player",
+      "parent": 0,
+      "position": [
+        0,
+        0.06,
+        -10
+      ],
+      "rotation": [
+        0,
+        3.14159265,
+        0
+      ],
+      "scale": [
+        1,
+        1,
+        1
+      ],
+      "mesh": {
+        "type": "Custom",
+        "color": [
+          1,
+          1,
+          1,
+          1
+        ],
+        "checker": false,
+        "uvRepeat": 0.0,
+        "texture": "",
+        "model": "assets/Kipfel_0_ut0a.fbx"
+      },
+      "collider": {
+        "shape": "Box",
+        "size": [
+          0.3,
+          0.8,
+          0.3
+        ],
+        "radius": 0.5,
+        "offset": [
+          0,
+          0.4,
+          0
+        ],
+        "trigger": false
+      },
+      "rigidbody": {
+        "velocity": [
+          0,
+          0,
+          0
+        ],
+        "gravity": true,
+        "bounciness": 0.0
+      },
+      "animator": {
+        "idle": true,
+        "speed": 1.0,
+        "blink": true,
+        "motion": "assets/Walking.fbx",
+        "clip": "mixamo.com",
+        "loop": true,
+        "playing": true,
+        "idleWithClip": false,
+        "springEnabled": true,
+        "lookAtEnabled": false,
+        "lookAtTarget": "",
+        "lookAtWeight": 1.0,
+        "lookAtChestWeight": 0.3,
+        "lookAtNeckWeight": 0.3,
+        "lookAtHeadWeight": 0.4,
+        "lookAtMaxAngle": 70.0,
+        "lookAtSmoothTime": 0.15,
+        "footIkEnabled": true,
+        "footRayLength": 1.2,
+        "footHeightOffset": 0.0,
+        "footPelvisAdjust": true,
+        "footPlantHeight": 0.15,
+        "footPlantSpeed": 0.5,
+        "rootMotionMode": 1,
+        "rootMotionKeepY": true,
+        "springChains": [
+          {
+            "root": "Hair_Bun.Root",
+            "stiffness": 0.4,
+            "damping": 0.25,
+            "gravityScale": 1.0,
+            "radius": 0.02,
+            "enabled": true
+          },
+          {
+            "root": "Hair_Front",
+            "stiffness": 0.4,
+            "damping": 0.25,
+            "gravityScale": 1.0,
+            "radius": 0.02,
+            "enabled": true
+          },
+          {
+            "root": "Hair_Side.L",
+            "stiffness": 0.4,
+            "damping": 0.25,
+            "gravityScale": 1.0,
+            "radius": 0.02,
+            "enabled": true
+          },
+          {
+            "root": "Hair_Side.R",
+            "stiffness": 0.4,
+            "damping": 0.25,
+            "gravityScale": 1.0,
+            "radius": 0.02,
+            "enabled": true
+          },
+          {
+            "root": "Hair_Ahoge",
+            "stiffness": 0.4,
+            "damping": 0.25,
+            "gravityScale": 1.0,
+            "radius": 0.02,
+            "enabled": true
+          },
+          {
+            "root": "Hair_Back",
+            "stiffness": 0.4,
+            "damping": 0.25,
+            "gravityScale": 1.0,
+            "radius": 0.02,
+            "enabled": true
+          },
+          {
+            "root": "Hair_BackSide",
+            "stiffness": 0.4,
+            "damping": 0.25,
+            "gravityScale": 1.0,
+            "radius": 0.02,
+            "enabled": true
+          },
+          {
+            "root": "Cap_Ribbon",
+            "stiffness": 0.4,
+            "damping": 0.25,
+            "gravityScale": 1.0,
+            "radius": 0.02,
+            "enabled": true
+          },
+          {
+            "root": "FishBone.Root",
+            "stiffness": 0.4,
+            "damping": 0.25,
+            "gravityScale": 1.0,
+            "radius": 0.02,
+            "enabled": true
+          },
+          {
+            "root": "Tail.001",
+            "stiffness": 0.25,
+            "damping": 0.2,
+            "gravityScale": 1.0,
+            "radius": 0.02,
+            "enabled": true
+          },
+          {
+            "root": "KemoEar",
+            "stiffness": 0.7,
+            "damping": 0.35,
+            "gravityScale": 0.3,
+            "radius": 0.02,
+            "enabled": true
+          },
+          {
+            "root": "Cap_Ear.L",
+            "stiffness": 0.7,
+            "damping": 0.35,
+            "gravityScale": 0.3,
+            "radius": 0.02,
+            "enabled": true
+          },
+          {
+            "root": "Cap_Ear.R",
+            "stiffness": 0.7,
+            "damping": 0.35,
+            "gravityScale": 0.3,
+            "radius": 0.02,
+            "enabled": true
+          },
+          {
+            "root": "Sleeve.L",
+            "stiffness": 0.5,
+            "damping": 0.25,
+            "gravityScale": 1.0,
+            "radius": 0.02,
+            "enabled": true
+          },
+          {
+            "root": "Sleeve.R",
+            "stiffness": 0.5,
+            "damping": 0.25,
+            "gravityScale": 1.0,
+            "radius": 0.02,
+            "enabled": true
+          },
+          {
+            "root": "Shoelaces.L",
+            "stiffness": 0.5,
+            "damping": 0.25,
+            "gravityScale": 1.0,
+            "radius": 0.02,
+            "enabled": true
+          },
+          {
+            "root": "Shoelaces.R",
+            "stiffness": 0.5,
+            "damping": 0.25,
+            "gravityScale": 1.0,
+            "radius": 0.02,
+            "enabled": true
+          }
+        ],
+        "springColliders": [
+          {
+            "bone": "Head",
+            "offset": [
+              0,
+              0,
+              0
+            ],
+            "radius": 0.083
+          },
+          {
+            "bone": "Chest",
+            "offset": [
+              0,
+              0,
+              0
+            ],
+            "radius": 0.12
+          }
+        ],
+        "defaultState": "Idle",
+        "parameters": [
+          {
+            "name": "Speed",
+            "type": 0,
+            "float": 0.0,
+            "bool": false
+          }
+        ],
+        "states": [
+          {
+            "name": "Idle",
+            "motion": "",
+            "clip": "",
+            "speed": 1.0,
+            "loop": true
+          },
+          {
+            "name": "Walk",
+            "motion": "assets/Walking.fbx",
+            "clip": "mixamo.com",
+            "speed": 1.0,
+            "loop": true,
+            "rootMotionMode": 1
+          },
+          {
+            "name": "Run",
+            "motion": "assets/Walking.fbx",
+            "clip": "mixamo.com",
+            "speed": 1.8,
+            "loop": true,
+            "rootMotionMode": 1
+          }
+        ],
+        "transitions": [
+          {
+            "from": "Idle",
+            "to": "Walk",
+            "conditions": [
+              {
+                "parameter": "Speed",
+                "kind": 0,
+                "threshold": 0.1
+              }
+            ],
+            "hasExitTime": false,
+            "exitTime": 0.0,
+            "duration": 0.15,
+            "canInterrupt": true
+          },
+          {
+            "from": "Walk",
+            "to": "Idle",
+            "conditions": [
+              {
+                "parameter": "Speed",
+                "kind": 1,
+                "threshold": 0.05
+              }
+            ],
+            "hasExitTime": false,
+            "exitTime": 0.0,
+            "duration": 0.15,
+            "canInterrupt": true
+          },
+          {
+            "from": "Walk",
+            "to": "Run",
+            "conditions": [
+              {
+                "parameter": "Speed",
+                "kind": 0,
+                "threshold": 1.0
+              }
+            ],
+            "hasExitTime": false,
+            "exitTime": 0.0,
+            "duration": 0.15,
+            "canInterrupt": true
+          },
+          {
+            "from": "Run",
+            "to": "Walk",
+            "conditions": [
+              {
+                "parameter": "Speed",
+                "kind": 1,
+                "threshold": 0.9
+              }
+            ],
+            "hasExitTime": false,
+            "exitTime": 0.0,
+            "duration": 0.15,
+            "canInterrupt": true
+          },
+          {
+            "from": "Run",
+            "to": "Idle",
+            "conditions": [
+              {
+                "parameter": "Speed",
+                "kind": 1,
+                "threshold": 0.05
+              }
+            ],
+            "hasExitTime": false,
+            "exitTime": 0.0,
+            "duration": 0.15,
+            "canInterrupt": true
+          }
+        ]
+      },
+      "script": {
+        "path": "assets/PlayerController.cs"
+      }
+    },
+    {
+      "id": 8,
+      "name": "Ground",
+      "parent": 0,
+      "position": [
+        0,
+        0,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        0
+      ],
+      "scale": [
+        30,
+        1,
+        30
+      ],
+      "mesh": {
+        "type": "Plane",
+        "color": [
+          0.55,
+          0.75,
+          0.45,
+          1.0
+        ],
+        "checker": true,
+        "uvRepeat": 15.0,
+        "texture": "",
+        "model": ""
+      },
+      "collider": {
+        "shape": "Box",
+        "size": [
+          1,
+          0.1,
+          1
+        ],
+        "radius": 0.5,
+        "offset": [
+          0,
+          0,
+          0
+        ],
+        "trigger": false
+      }
+    },
+    {
+      "id": 9,
+      "name": "Wall North",
+      "parent": 0,
+      "position": [
+        0,
+        0.75,
+        15
+      ],
+      "rotation": [
+        0,
+        0,
+        0
+      ],
+      "scale": [
+        1,
+        1,
+        1
+      ],
+      "mesh": {
+        "type": "Cube",
+        "color": [
+          0.45,
+          0.5,
+          0.55,
+          1.0
+        ],
+        "checker": false,
+        "uvRepeat": 0.0,
+        "texture": "",
+        "model": ""
+      },
+      "collider": {
+        "shape": "Box",
+        "size": [
+          30.5,
+          1.5,
+          0.5
+        ],
+        "radius": 0.5,
+        "offset": [
+          0,
+          0,
+          0
+        ],
+        "trigger": false
+      }
+    },
+    {
+      "id": 10,
+      "name": "Wall South",
+      "parent": 0,
+      "position": [
+        0,
+        0.75,
+        -15
+      ],
+      "rotation": [
+        0,
+        0,
+        0
+      ],
+      "scale": [
+        1,
+        1,
+        1
+      ],
+      "mesh": {
+        "type": "Cube",
+        "color": [
+          0.45,
+          0.5,
+          0.55,
+          1.0
+        ],
+        "checker": false,
+        "uvRepeat": 0.0,
+        "texture": "",
+        "model": ""
+      },
+      "collider": {
+        "shape": "Box",
+        "size": [
+          30.5,
+          1.5,
+          0.5
+        ],
+        "radius": 0.5,
+        "offset": [
+          0,
+          0,
+          0
+        ],
+        "trigger": false
+      }
+    },
+    {
+      "id": 11,
+      "name": "Wall East",
+      "parent": 0,
+      "position": [
+        15,
+        0.75,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        0
+      ],
+      "scale": [
+        1,
+        1,
+        1
+      ],
+      "mesh": {
+        "type": "Cube",
+        "color": [
+          0.45,
+          0.5,
+          0.55,
+          1.0
+        ],
+        "checker": false,
+        "uvRepeat": 0.0,
+        "texture": "",
+        "model": ""
+      },
+      "collider": {
+        "shape": "Box",
+        "size": [
+          0.5,
+          1.5,
+          30.5
+        ],
+        "radius": 0.5,
+        "offset": [
+          0,
+          0,
+          0
+        ],
+        "trigger": false
+      }
+    },
+    {
+      "id": 12,
+      "name": "Wall West",
+      "parent": 0,
+      "position": [
+        -15,
+        0.75,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        0
+      ],
+      "scale": [
+        1,
+        1,
+        1
+      ],
+      "mesh": {
+        "type": "Cube",
+        "color": [
+          0.45,
+          0.5,
+          0.55,
+          1.0
+        ],
+        "checker": false,
+        "uvRepeat": 0.0,
+        "texture": "",
+        "model": ""
+      },
+      "collider": {
+        "shape": "Box",
+        "size": [
+          0.5,
+          1.5,
+          30.5
+        ],
+        "radius": 0.5,
+        "offset": [
+          0,
+          0,
+          0
+        ],
+        "trigger": false
+      }
+    },
+    {
+      "id": 13,
+      "name": "Step1",
+      "parent": 0,
+      "position": [
+        0,
+        0.125,
+        6
+      ],
+      "rotation": [
+        0,
+        0,
+        0
+      ],
+      "scale": [
+        1,
+        1,
+        1
+      ],
+      "mesh": {
+        "type": "Cube",
+        "color": [
+          0.7,
+          0.65,
+          0.6,
+          1.0
+        ],
+        "checker": false,
+        "uvRepeat": 0.0,
+        "texture": "",
+        "model": ""
+      },
+      "collider": {
+        "shape": "Box",
+        "size": [
+          4,
+          0.25,
+          2
+        ],
+        "radius": 0.5,
+        "offset": [
+          0,
+          0,
+          0
+        ],
+        "trigger": false
+      }
+    },
+    {
+      "id": 14,
+      "name": "Step2",
+      "parent": 0,
+      "position": [
+        0,
+        0.35,
+        8
+      ],
+      "rotation": [
+        0,
+        0,
+        0
+      ],
+      "scale": [
+        1,
+        1,
+        1
+      ],
+      "mesh": {
+        "type": "Cube",
+        "color": [
+          0.7,
+          0.65,
+          0.6,
+          1.0
+        ],
+        "checker": false,
+        "uvRepeat": 0.0,
+        "texture": "",
+        "model": ""
+      },
+      "collider": {
+        "shape": "Box",
+        "size": [
+          4,
+          0.7,
+          2
+        ],
+        "radius": 0.5,
+        "offset": [
+          0,
+          0,
+          0
+        ],
+        "trigger": false
+      }
+    },
+    {
+      "id": 15,
+      "name": "Shrine",
+      "parent": 0,
+      "position": [
+        0,
+        0.575,
+        11.5
+      ],
+      "rotation": [
+        0,
+        0,
+        0
+      ],
+      "scale": [
+        1,
+        1,
+        1
+      ],
+      "mesh": {
+        "type": "Cube",
+        "color": [
+          0.7,
+          0.65,
+          0.6,
+          1.0
+        ],
+        "checker": false,
+        "uvRepeat": 0.0,
+        "texture": "",
+        "model": ""
+      },
+      "collider": {
+        "shape": "Box",
+        "size": [
+          6,
+          1.15,
+          5
+        ],
+        "radius": 0.5,
+        "offset": [
+          0,
+          0,
+          0
+        ],
+        "trigger": false
+      }
+    },
+    {
+      "id": 16,
+      "name": "Obstacle1",
+      "parent": 0,
+      "position": [
+        -6,
+        0.5,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        0
+      ],
+      "scale": [
+        1,
+        1,
+        1
+      ],
+      "mesh": {
+        "type": "Cube",
+        "color": [
+          0.6,
+          0.55,
+          0.5,
+          1.0
+        ],
+        "checker": false,
+        "uvRepeat": 0.0,
+        "texture": "",
+        "model": ""
+      },
+      "collider": {
+        "shape": "Box",
+        "size": [
+          0.5,
+          1.0,
+          6
+        ],
+        "radius": 0.5,
+        "offset": [
+          0,
+          0,
+          0
+        ],
+        "trigger": false
+      }
+    },
+    {
+      "id": 17,
+      "name": "Obstacle2",
+      "parent": 0,
+      "position": [
+        -9,
+        0.5,
+        3
+      ],
+      "rotation": [
+        0,
+        0,
+        0
+      ],
+      "scale": [
+        1,
+        1,
+        1
+      ],
+      "mesh": {
+        "type": "Cube",
+        "color": [
+          0.6,
+          0.55,
+          0.5,
+          1.0
+        ],
+        "checker": false,
+        "uvRepeat": 0.0,
+        "texture": "",
+        "model": ""
+      },
+      "collider": {
+        "shape": "Box",
+        "size": [
+          6,
+          1.0,
+          0.5
+        ],
+        "radius": 0.5,
+        "offset": [
+          0,
+          0,
+          0
+        ],
+        "trigger": false
+      }
+    },
+    {
+      "id": 18,
+      "name": "Obstacle3",
+      "parent": 0,
+      "position": [
+        -6,
+        0.5,
+        5
+      ],
+      "rotation": [
+        0,
+        0,
+        0
+      ],
+      "scale": [
+        1,
+        1,
+        1
+      ],
+      "mesh": {
+        "type": "Cube",
+        "color": [
+          0.6,
+          0.55,
+          0.5,
+          1.0
+        ],
+        "checker": false,
+        "uvRepeat": 0.0,
+        "texture": "",
+        "model": ""
+      },
+      "collider": {
+        "shape": "Box",
+        "size": [
+          0.5,
+          1.0,
+          4
+        ],
+        "radius": 0.5,
+        "offset": [
+          0,
+          0,
+          0
+        ],
+        "trigger": false
+      }
+    },
+    {
+      "id": 19,
+      "name": "Obstacle4",
+      "parent": 0,
+      "position": [
+        -11,
+        0.5,
+        -2
+      ],
+      "rotation": [
+        0,
+        0,
+        0
+      ],
+      "scale": [
+        1,
+        1,
+        1
+      ],
+      "mesh": {
+        "type": "Cube",
+        "color": [
+          0.6,
+          0.55,
+          0.5,
+          1.0
+        ],
+        "checker": false,
+        "uvRepeat": 0.0,
+        "texture": "",
+        "model": ""
+      },
+      "collider": {
+        "shape": "Box",
+        "size": [
+          4,
+          1.0,
+          0.5
+        ],
+        "radius": 0.5,
+        "offset": [
+          0,
+          0,
+          0
+        ],
+        "trigger": false
+      }
+    },
+    {
+      "id": 20,
+      "name": "East Platform",
+      "parent": 0,
+      "position": [
+        9,
+        0.25,
+        3
+      ],
+      "rotation": [
+        0,
+        0,
+        0
+      ],
+      "scale": [
+        1,
+        1,
+        1
+      ],
+      "mesh": {
+        "type": "Cube",
+        "color": [
+          0.7,
+          0.65,
+          0.6,
+          1.0
+        ],
+        "checker": false,
+        "uvRepeat": 0.0,
+        "texture": "",
+        "model": ""
+      },
+      "collider": {
+        "shape": "Box",
+        "size": [
+          2,
+          0.5,
+          2
+        ],
+        "radius": 0.5,
+        "offset": [
+          0,
+          0,
+          0
+        ],
+        "trigger": false
+      }
+    },
+    {
+      "id": 21,
+      "name": "TreeTrunk1",
+      "parent": 0,
+      "position": [
+        -4,
+        0.5,
+        -6
+      ],
+      "rotation": [
+        0,
+        0,
+        0
+      ],
+      "scale": [
+        0.3,
+        1.0,
+        0.3
+      ],
+      "mesh": {
+        "type": "Cylinder",
+        "color": [
+          0.45,
+          0.3,
+          0.18,
+          1.0
+        ],
+        "checker": false,
+        "uvRepeat": 0.0,
+        "texture": "",
+        "model": ""
+      },
+      "collider": {
+        "shape": "Box",
+        "size": [
+          0.3,
+          1.0,
+          0.3
+        ],
+        "radius": 0.5,
+        "offset": [
+          0,
+          0,
+          0
+        ],
+        "trigger": false
+      }
+    },
+    {
+      "id": 22,
+      "name": "TreeTop1",
+      "parent": 0,
+      "position": [
+        -4,
+        1.5,
+        -6
+      ],
+      "rotation": [
+        0,
+        0,
+        0
+      ],
+      "scale": [
+        1.2,
+        1.2,
+        1.2
+      ],
+      "mesh": {
+        "type": "Sphere",
+        "color": [
+          0.25,
+          0.6,
+          0.3,
+          1.0
+        ],
+        "checker": false,
+        "uvRepeat": 0.0,
+        "texture": "",
+        "model": ""
+      }
+    },
+    {
+      "id": 23,
+      "name": "TreeTrunk2",
+      "parent": 0,
+      "position": [
+        6,
+        0.5,
+        -8
+      ],
+      "rotation": [
+        0,
+        0,
+        0
+      ],
+      "scale": [
+        0.3,
+        1.0,
+        0.3
+      ],
+      "mesh": {
+        "type": "Cylinder",
+        "color": [
+          0.45,
+          0.3,
+          0.18,
+          1.0
+        ],
+        "checker": false,
+        "uvRepeat": 0.0,
+        "texture": "",
+        "model": ""
+      },
+      "collider": {
+        "shape": "Box",
+        "size": [
+          0.3,
+          1.0,
+          0.3
+        ],
+        "radius": 0.5,
+        "offset": [
+          0,
+          0,
+          0
+        ],
+        "trigger": false
+      }
+    },
+    {
+      "id": 24,
+      "name": "TreeTop2",
+      "parent": 0,
+      "position": [
+        6,
+        1.5,
+        -8
+      ],
+      "rotation": [
+        0,
+        0,
+        0
+      ],
+      "scale": [
+        1.2,
+        1.2,
+        1.2
+      ],
+      "mesh": {
+        "type": "Sphere",
+        "color": [
+          0.25,
+          0.6,
+          0.3,
+          1.0
+        ],
+        "checker": false,
+        "uvRepeat": 0.0,
+        "texture": "",
+        "model": ""
+      }
+    },
+    {
+      "id": 25,
+      "name": "TreeTrunk3",
+      "parent": 0,
+      "position": [
+        11,
+        0.5,
+        -3
+      ],
+      "rotation": [
+        0,
+        0,
+        0
+      ],
+      "scale": [
+        0.3,
+        1.0,
+        0.3
+      ],
+      "mesh": {
+        "type": "Cylinder",
+        "color": [
+          0.45,
+          0.3,
+          0.18,
+          1.0
+        ],
+        "checker": false,
+        "uvRepeat": 0.0,
+        "texture": "",
+        "model": ""
+      },
+      "collider": {
+        "shape": "Box",
+        "size": [
+          0.3,
+          1.0,
+          0.3
+        ],
+        "radius": 0.5,
+        "offset": [
+          0,
+          0,
+          0
+        ],
+        "trigger": false
+      }
+    },
+    {
+      "id": 26,
+      "name": "TreeTop3",
+      "parent": 0,
+      "position": [
+        11,
+        1.5,
+        -3
+      ],
+      "rotation": [
+        0,
+        0,
+        0
+      ],
+      "scale": [
+        1.2,
+        1.2,
+        1.2
+      ],
+      "mesh": {
+        "type": "Sphere",
+        "color": [
+          0.25,
+          0.6,
+          0.3,
+          1.0
+        ],
+        "checker": false,
+        "uvRepeat": 0.0,
+        "texture": "",
+        "model": ""
+      }
+    },
+    {
+      "id": 27,
+      "name": "TreeTrunk4",
+      "parent": 0,
+      "position": [
+        -12,
+        0.5,
+        8
+      ],
+      "rotation": [
+        0,
+        0,
+        0
+      ],
+      "scale": [
+        0.3,
+        1.0,
+        0.3
+      ],
+      "mesh": {
+        "type": "Cylinder",
+        "color": [
+          0.45,
+          0.3,
+          0.18,
+          1.0
+        ],
+        "checker": false,
+        "uvRepeat": 0.0,
+        "texture": "",
+        "model": ""
+      },
+      "collider": {
+        "shape": "Box",
+        "size": [
+          0.3,
+          1.0,
+          0.3
+        ],
+        "radius": 0.5,
+        "offset": [
+          0,
+          0,
+          0
+        ],
+        "trigger": false
+      }
+    },
+    {
+      "id": 28,
+      "name": "TreeTop4",
+      "parent": 0,
+      "position": [
+        -12,
+        1.5,
+        8
+      ],
+      "rotation": [
+        0,
+        0,
+        0
+      ],
+      "scale": [
+        1.2,
+        1.2,
+        1.2
+      ],
+      "mesh": {
+        "type": "Sphere",
+        "color": [
+          0.25,
+          0.6,
+          0.3,
+          1.0
+        ],
+        "checker": false,
+        "uvRepeat": 0.0,
+        "texture": "",
+        "model": ""
+      }
+    },
+    {
+      "id": 29,
+      "name": "TreeTrunk5",
+      "parent": 0,
+      "position": [
+        4,
+        0.5,
+        2
+      ],
+      "rotation": [
+        0,
+        0,
+        0
+      ],
+      "scale": [
+        0.3,
+        1.0,
+        0.3
+      ],
+      "mesh": {
+        "type": "Cylinder",
+        "color": [
+          0.45,
+          0.3,
+          0.18,
+          1.0
+        ],
+        "checker": false,
+        "uvRepeat": 0.0,
+        "texture": "",
+        "model": ""
+      },
+      "collider": {
+        "shape": "Box",
+        "size": [
+          0.3,
+          1.0,
+          0.3
+        ],
+        "radius": 0.5,
+        "offset": [
+          0,
+          0,
+          0
+        ],
+        "trigger": false
+      }
+    },
+    {
+      "id": 30,
+      "name": "TreeTop5",
+      "parent": 0,
+      "position": [
+        4,
+        1.5,
+        2
+      ],
+      "rotation": [
+        0,
+        0,
+        0
+      ],
+      "scale": [
+        1.2,
+        1.2,
+        1.2
+      ],
+      "mesh": {
+        "type": "Sphere",
+        "color": [
+          0.25,
+          0.6,
+          0.3,
+          1.0
+        ],
+        "checker": false,
+        "uvRepeat": 0.0,
+        "texture": "",
+        "model": ""
+      }
+    },
+    {
+      "id": 31,
+      "name": "TreeTrunk6",
+      "parent": 0,
+      "position": [
+        -3,
+        0.5,
+        -2
+      ],
+      "rotation": [
+        0,
+        0,
+        0
+      ],
+      "scale": [
+        0.3,
+        1.0,
+        0.3
+      ],
+      "mesh": {
+        "type": "Cylinder",
+        "color": [
+          0.45,
+          0.3,
+          0.18,
+          1.0
+        ],
+        "checker": false,
+        "uvRepeat": 0.0,
+        "texture": "",
+        "model": ""
+      },
+      "collider": {
+        "shape": "Box",
+        "size": [
+          0.3,
+          1.0,
+          0.3
+        ],
+        "radius": 0.5,
+        "offset": [
+          0,
+          0,
+          0
+        ],
+        "trigger": false
+      }
+    },
+    {
+      "id": 32,
+      "name": "TreeTop6",
+      "parent": 0,
+      "position": [
+        -3,
+        1.5,
+        -2
+      ],
+      "rotation": [
+        0,
+        0,
+        0
+      ],
+      "scale": [
+        1.2,
+        1.2,
+        1.2
+      ],
+      "mesh": {
+        "type": "Sphere",
+        "color": [
+          0.25,
+          0.6,
+          0.3,
+          1.0
+        ],
+        "checker": false,
+        "uvRepeat": 0.0,
+        "texture": "",
+        "model": ""
+      }
+    },
+    {
+      "id": 33,
+      "name": "Rock1",
+      "parent": 0,
+      "position": [
+        3,
+        0.24,
+        -6
+      ],
+      "rotation": [
+        0,
+        0,
+        0
+      ],
+      "scale": [
+        0.8,
+        0.8,
+        0.8
+      ],
+      "mesh": {
+        "type": "Sphere",
+        "color": [
+          0.5,
+          0.5,
+          0.55,
+          1.0
+        ],
+        "checker": false,
+        "uvRepeat": 0.0,
+        "texture": "",
+        "model": ""
+      },
+      "collider": {
+        "shape": "Sphere",
+        "size": [
+          1,
+          1,
+          1
+        ],
+        "radius": 0.4,
+        "offset": [
+          0,
+          0,
+          0
+        ],
+        "trigger": false
+      }
+    },
+    {
+      "id": 34,
+      "name": "Rock2",
+      "parent": 0,
+      "position": [
+        -8,
+        0.3,
+        -8
+      ],
+      "rotation": [
+        0,
+        0,
+        0
+      ],
+      "scale": [
+        1.0,
+        1.0,
+        1.0
+      ],
+      "mesh": {
+        "type": "Sphere",
+        "color": [
+          0.5,
+          0.5,
+          0.55,
+          1.0
+        ],
+        "checker": false,
+        "uvRepeat": 0.0,
+        "texture": "",
+        "model": ""
+      },
+      "collider": {
+        "shape": "Sphere",
+        "size": [
+          1,
+          1,
+          1
+        ],
+        "radius": 0.5,
+        "offset": [
+          0,
+          0,
+          0
+        ],
+        "trigger": false
+      }
+    },
+    {
+      "id": 35,
+      "name": "Rock3",
+      "parent": 0,
+      "position": [
+        12,
+        0.21,
+        8
+      ],
+      "rotation": [
+        0,
+        0,
+        0
+      ],
+      "scale": [
+        0.7,
+        0.7,
+        0.7
+      ],
+      "mesh": {
+        "type": "Sphere",
+        "color": [
+          0.5,
+          0.5,
+          0.55,
+          1.0
+        ],
+        "checker": false,
+        "uvRepeat": 0.0,
+        "texture": "",
+        "model": ""
+      },
+      "collider": {
+        "shape": "Sphere",
+        "size": [
+          1,
+          1,
+          1
+        ],
+        "radius": 0.35,
+        "offset": [
+          0,
+          0,
+          0
+        ],
+        "trigger": false
+      }
+    },
+    {
+      "id": 36,
+      "name": "Rock4",
+      "parent": 0,
+      "position": [
+        -13,
+        0.27,
+        -6
+      ],
+      "rotation": [
+        0,
+        0,
+        0
+      ],
+      "scale": [
+        0.9,
+        0.9,
+        0.9
+      ],
+      "mesh": {
+        "type": "Sphere",
+        "color": [
+          0.5,
+          0.5,
+          0.55,
+          1.0
+        ],
+        "checker": false,
+        "uvRepeat": 0.0,
+        "texture": "",
+        "model": ""
+      },
+      "collider": {
+        "shape": "Sphere",
+        "size": [
+          1,
+          1,
+          1
+        ],
+        "radius": 0.45,
+        "offset": [
+          0,
+          0,
+          0
+        ],
+        "trigger": false
+      }
+    },
+    {
+      "id": 37,
+      "name": "Crystal1",
+      "parent": 0,
+      "position": [
+        5,
+        0.45,
+        -4
+      ],
+      "rotation": [
+        0,
+        0,
+        0
+      ],
+      "scale": [
+        0.22,
+        0.35,
+        0.22
+      ],
+      "mesh": {
+        "type": "Sphere",
+        "color": [
+          0.4,
+          0.85,
+          1.0,
+          1.0
+        ],
+        "checker": false,
+        "uvRepeat": 0.0,
+        "texture": "",
+        "model": ""
+      },
+      "collider": {
+        "shape": "Sphere",
+        "size": [
+          1,
+          1,
+          1
+        ],
+        "radius": 0.45,
+        "offset": [
+          0,
+          0,
+          0
+        ],
+        "trigger": true
+      },
+      "script": {
+        "path": "assets/Crystal.cs"
+      }
+    },
+    {
+      "id": 38,
+      "name": "Crystal2",
+      "parent": 0,
+      "position": [
+        -11.5,
+        0.45,
+        1.5
+      ],
+      "rotation": [
+        0,
+        0,
+        0
+      ],
+      "scale": [
+        0.22,
+        0.35,
+        0.22
+      ],
+      "mesh": {
+        "type": "Sphere",
+        "color": [
+          0.4,
+          0.85,
+          1.0,
+          1.0
+        ],
+        "checker": false,
+        "uvRepeat": 0.0,
+        "texture": "",
+        "model": ""
+      },
+      "collider": {
+        "shape": "Sphere",
+        "size": [
+          1,
+          1,
+          1
+        ],
+        "radius": 0.45,
+        "offset": [
+          0,
+          0,
+          0
+        ],
+        "trigger": true
+      },
+      "script": {
+        "path": "assets/Crystal.cs"
+      }
+    },
+    {
+      "id": 39,
+      "name": "Crystal3",
+      "parent": 0,
+      "position": [
+        9,
+        0.95,
+        3
+      ],
+      "rotation": [
+        0,
+        0,
+        0
+      ],
+      "scale": [
+        0.22,
+        0.35,
+        0.22
+      ],
+      "mesh": {
+        "type": "Sphere",
+        "color": [
+          0.4,
+          0.85,
+          1.0,
+          1.0
+        ],
+        "checker": false,
+        "uvRepeat": 0.0,
+        "texture": "",
+        "model": ""
+      },
+      "collider": {
+        "shape": "Sphere",
+        "size": [
+          1,
+          1,
+          1
+        ],
+        "radius": 0.45,
+        "offset": [
+          0,
+          0,
+          0
+        ],
+        "trigger": true
+      },
+      "script": {
+        "path": "assets/Crystal.cs"
+      }
+    },
+    {
+      "id": 40,
+      "name": "Crystal4",
+      "parent": 0,
+      "position": [
+        -1.2,
+        1.15,
+        8
+      ],
+      "rotation": [
+        0,
+        0,
+        0
+      ],
+      "scale": [
+        0.22,
+        0.35,
+        0.22
+      ],
+      "mesh": {
+        "type": "Sphere",
+        "color": [
+          0.4,
+          0.85,
+          1.0,
+          1.0
+        ],
+        "checker": false,
+        "uvRepeat": 0.0,
+        "texture": "",
+        "model": ""
+      },
+      "collider": {
+        "shape": "Sphere",
+        "size": [
+          1,
+          1,
+          1
+        ],
+        "radius": 0.45,
+        "offset": [
+          0,
+          0,
+          0
+        ],
+        "trigger": true
+      },
+      "script": {
+        "path": "assets/Crystal.cs"
+      }
+    },
+    {
+      "id": 41,
+      "name": "Crystal5",
+      "parent": 0,
+      "position": [
+        2,
+        1.6,
+        10.5
+      ],
+      "rotation": [
+        0,
+        0,
+        0
+      ],
+      "scale": [
+        0.22,
+        0.35,
+        0.22
+      ],
+      "mesh": {
+        "type": "Sphere",
+        "color": [
+          0.4,
+          0.85,
+          1.0,
+          1.0
+        ],
+        "checker": false,
+        "uvRepeat": 0.0,
+        "texture": "",
+        "model": ""
+      },
+      "collider": {
+        "shape": "Sphere",
+        "size": [
+          1,
+          1,
+          1
+        ],
+        "radius": 0.45,
+        "offset": [
+          0,
+          0,
+          0
+        ],
+        "trigger": true
+      },
+      "script": {
+        "path": "assets/Crystal.cs"
+      }
+    },
+    {
+      "id": 42,
+      "name": "Goal",
+      "parent": 0,
+      "position": [
+        0,
+        1.2,
+        12.8
+      ],
+      "rotation": [
+        0,
+        0,
+        0
+      ],
+      "scale": [
+        1.0,
+        0.1,
+        1.0
+      ],
+      "mesh": {
+        "type": "Cylinder",
+        "color": [
+          0.5,
+          0.5,
+          0.5,
+          1.0
+        ],
+        "checker": false,
+        "uvRepeat": 0.0,
+        "texture": "",
+        "model": ""
+      },
+      "collider": {
+        "shape": "Sphere",
+        "size": [
+          1,
+          1,
+          1
+        ],
+        "radius": 0.7,
+        "offset": [
+          0,
+          0.3,
+          0
+        ],
+        "trigger": true
+      },
+      "particle": {
+        "texture": "",
+        "maxParticles": 500,
+        "emissionRate": 10.0,
+        "burstCount": 30,
+        "lifetimeMin": 0.3,
+        "lifetimeMax": 0.8,
+        "speedMin": 0.3,
+        "speedMax": 0.8,
+        "direction": [
+          0,
+          1,
+          0
+        ],
+        "spreadAngle": 15.0,
+        "gravity": [
+          0,
+          -3,
+          0
+        ],
+        "startSize": 0.08,
+        "endSize": 0.0,
+        "startColor": [
+          1,
+          0.85,
+          0.3,
+          1
+        ],
+        "endColor": [
+          1,
+          0.6,
+          0.1,
+          0
+        ],
+        "rotationSpeed": 0.0,
+        "loop": true,
+        "playOnStart": false,
+        "worldSpace": true,
+        "blendMode": 1,
+        "sortingOrder": 5
+      },
+      "script": {
+        "path": "assets/Goal.cs"
+      }
+    },
+    {
+      "id": 43,
+      "name": "Sparkle",
+      "parent": 0,
+      "position": [
+        0,
+        -5,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        0
+      ],
+      "scale": [
+        1,
+        1,
+        1
+      ],
+      "particle": {
+        "texture": "",
+        "maxParticles": 500,
+        "emissionRate": 20.0,
+        "burstCount": 30,
+        "lifetimeMin": 0.3,
+        "lifetimeMax": 0.8,
+        "speedMin": 0.5,
+        "speedMax": 1.5,
+        "direction": [
+          0,
+          1,
+          0
+        ],
+        "spreadAngle": 30.0,
+        "gravity": [
+          0,
+          -3,
+          0
+        ],
+        "startSize": 0.08,
+        "endSize": 0.0,
+        "startColor": [
+          1,
+          0.9,
+          0.3,
+          1
+        ],
+        "endColor": [
+          1,
+          0.4,
+          0.1,
+          0
+        ],
+        "rotationSpeed": 0.0,
+        "loop": false,
+        "playOnStart": false,
+        "worldSpace": true,
+        "blendMode": 1,
+        "sortingOrder": 5
+      }
+    },
+    {
+      "id": 44,
+      "name": "Field BGM",
+      "parent": 0,
+      "position": [
+        0,
+        0,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        0
+      ],
+      "scale": [
+        1,
+        1,
+        1
+      ],
+      "audio": {
+        "clip": "assets/bgm.wav",
+        "volume": 0.4,
+        "pitch": 1.0,
+        "loop": true,
+        "playOnStart": true
+      }
+    }
+  ]
+}

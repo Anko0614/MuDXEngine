@@ -384,7 +384,9 @@ public:
     // レイとコライダ（Box AABB / Sphere）の交差判定。最も近い交点を返す。
     // triggerコライダと excludeEntityId（その子孫・祖先を含む）は除外する。
     // 始点が内部にあるコライダにはヒットしない。
-    // direction は内部で正規化する。当たらなければ false。
+    // direction は内部で正規化する（大きさは問わない。ゼロベクトルは無効）。
+    // maxDistance の +inf は無制限。NaN・負値の maxDistance と、非有限の
+    // origin / direction はヒットなしになる。当たらなければ false。
     bool Raycast(Core::Vec3 origin, Core::Vec3 direction, float maxDistance,
                  std::uint32_t excludeEntityId, RaycastHit& outHit) const;
 

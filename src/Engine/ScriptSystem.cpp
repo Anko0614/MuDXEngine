@@ -100,6 +100,10 @@ struct NativeApiTable {
     int (MUDX_CDECL* GetRootMotionMode)(std::uint32_t);
     void (MUDX_CDECL* SetLookAtSmoothTime)(std::uint32_t, float);
     float (MUDX_CDECL* GetLookAtSmoothTime)(std::uint32_t);
+    float (MUDX_CDECL* GetMouseDeltaX)();
+    float (MUDX_CDECL* GetMouseDeltaY)();
+    float (MUDX_CDECL* RaycastDistance)(float, float, float, float, float, float, float,
+                                        std::uint32_t);
 };
 
 // ネイティブAPIが参照する実行中コンテキスト（単一スレッドのゲームループ前提）。
@@ -596,6 +600,30 @@ int MUDX_CDECL NativeIsMouseDown(int code) {
     }
 }
 
+float MUDX_CDECL NativeGetMouseDeltaX() {
+    return g_context.input ? g_context.input->GetMouseDeltaStep().x : 0.0f;
+}
+
+float MUDX_CDECL NativeGetMouseDeltaY() {
+    return g_context.input ? g_context.input->GetMouseDeltaStep().y : 0.0f;
+}
+
+// レイキャストし、交点までの距離を返す。当たらなければ -1。
+float MUDX_CDECL NativeRaycastDistance(float originX, float originY, float originZ,
+                                       float directionX, float directionY, float directionZ,
+                                       float maxDistance, std::uint32_t excludeEntityId) {
+    if (!g_context.scene) {
+        return -1.0f;
+    }
+    RaycastHit hit;
+    if (!g_context.scene->Raycast({originX, originY, originZ},
+                                  {directionX, directionY, directionZ}, maxDistance,
+                                  excludeEntityId, hit)) {
+        return -1.0f;
+    }
+    return hit.distance;
+}
+
 NativeApiTable MakeNativeApiTable() {
     NativeApiTable table{};
     table.Log = &NativeLog;
@@ -650,6 +678,9 @@ NativeApiTable MakeNativeApiTable() {
     table.GetRootMotionMode = &NativeGetRootMotionMode;
     table.SetLookAtSmoothTime = &NativeSetLookAtSmoothTime;
     table.GetLookAtSmoothTime = &NativeGetLookAtSmoothTime;
+    table.GetMouseDeltaX = &NativeGetMouseDeltaX;
+    table.GetMouseDeltaY = &NativeGetMouseDeltaY;
+    table.RaycastDistance = &NativeRaycastDistance;
     return table;
 }
 

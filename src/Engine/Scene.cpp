@@ -43,6 +43,15 @@ float FloatFromJson(const Json& json, const char* key, float fallback) {
     return std::isfinite(value) ? value : fallback;
 }
 
+// 整数値を型確認付きで読む（型違いの手書きJSONでシーン全体を落とさない）。
+int IntFromJson(const Json& json, const char* key, int fallback) {
+    const auto it = json.find(key);
+    if (it == json.end() || !it->is_number()) {
+        return fallback;
+    }
+    return it->get<int>();
+}
+
 bool BoolFromJson(const Json& json, const char* key, bool fallback) {
     if (!json.is_object() || !json.contains(key) || !json[key].is_boolean()) {
         return fallback;
@@ -703,10 +712,24 @@ bool RayVsSphere(Core::Vec3 origin, Core::Vec3 direction, const ColliderGeometry
 
 bool Scene::Raycast(Core::Vec3 origin, Core::Vec3 direction, float maxDistance,
                     std::uint32_t excludeEntityId, RaycastHit& outHit) const {
-    if (!IsFiniteVec3(origin) || !IsFiniteVec3(direction) ||
-        !std::isfinite(maxDistance) || maxDistance < 0.0f) {
+    // maxDistance の +inf は「無制限」として受け付ける（C# の Physics.Raycast で
+    // float.PositiveInfinity を渡す書き方に対応する）。NaN と負値は無効。
+    if (!IsFiniteVec3(origin) || !IsFiniteVec3(direction) || std::isnan(maxDistance) ||
+        maxDistance < 0.0f) {
         return false;
     }
+    if (std::isinf(maxDistance)) {
+        maxDistance = 1e30f;
+    }
+    // 方向ベクトルは最大成分で割ってから正規化する。そのまま長さを取ると
+    // 巨大な成分（1e30 等）で二乗が inf になり、微小な成分（1e-30 等）で
+    // 0 に潰れて、正規化できる方向でもヒットしなくなるため。
+    const float maxComponent = std::max(
+        {std::abs(direction.x), std::abs(direction.y), std::abs(direction.z)});
+    if (maxComponent <= 0.0f) {
+        return false;
+    }
+    direction = direction * (1.0f / maxComponent);
     const float length = direction.Length();
     if (length <= 0.0f) {
         return false;
@@ -1443,7 +1466,7 @@ bool Scene::Deserialize(const std::string& jsonText) {
                             }
                             state.loop = stateJson.value("loop", true);
                             state.rootMotionMode = std::clamp(
-                                stateJson.value("rootMotionMode", -1), -1, 2);
+                                IntFromJson(stateJson, "rootMotionMode", -1), -1, 2);
                             animator.states.push_back(std::move(state));
                         }
                     }
@@ -1575,9 +1598,10 @@ bool Scene::Deserialize(const std::string& jsonText) {
                         FloatFromJson(animatorJson, "footPlantHeight", 0.15f), 0.0f, 2.0f);
                     animator.footPlantSpeed = std::clamp(
                         FloatFromJson(animatorJson, "footPlantSpeed", 0.5f), 0.0f, 20.0f);
-                    animator.rootMotionMode = static_cast<RootMotionMode>(
-                        static_cast<int>(std::clamp(
-                            FloatFromJson(animatorJson, "rootMotionMode", 0.0f), 0.0f, 2.0f)));
+                    // ルートモーションモードも型確認付きで読む
+                    // （型違いの手書きJSONでシーン全体を落とさない）。
+                    animator.rootMotionMode = static_cast<RootMotionMode>(std::clamp(
+                        IntFromJson(animatorJson, "rootMotionMode", 0), 0, 2));
                     animator.rootMotionKeepY =
                         BoolFromJson(animatorJson, "rootMotionKeepY", true);
                     if (animatorJson.contains("ikChains") &&

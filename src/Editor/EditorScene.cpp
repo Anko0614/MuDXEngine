@@ -1,5 +1,7 @@
 #include "EditorScene.h"
 
+#include "BuildAssetScan.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -735,6 +737,9 @@ void EditorScene::LoadSceneForPlay(const std::string& relativePath) {
     }
     m_scriptSystem.Stop();
     m_engine->GetAudio().StopAll();
+    // 前シーンの入力（遷移のきっかけになったキー押下やマウス移動量）が
+    // 新シーンの Start / 最初のステップへ混入しないよう破棄する。
+    m_engine->GetInput().ClearStepState();
     if (!m_scene.Deserialize(text)) {
         // Deserialize は失敗時に元のシーンを保つため、スクリプトだけ再開する。
         Core::LogError("Scene load failed: invalid scene file: " + target);
@@ -988,6 +993,27 @@ void EditorScene::BuildGame() {
         collectFromScene(m_scene);
     }
 
+    // スクリプト内だけで参照されるアセット（Audio.Play("assets/collect.wav") 等）も集める。
+    // シーンのコンポーネントに現れないため、ここで拾わないとビルド出力から漏れる。
+    // 実在しない候補は後段のコピーで失敗として数えられ、結果表示に出る。
+    {
+        std::set<std::string> scannedScripts;
+        for (const std::string& scriptPath : scriptPaths) {
+            if (!scannedScripts.insert(scriptPath).second) {
+                continue;
+            }
+            const fs::path scriptFile =
+                projectDir / fs::path(std::u8string(scriptPath.begin(), scriptPath.end()));
+            std::string scriptText;
+            if (!ReadTextFile(scriptFile.wstring(), scriptText)) {
+                continue; // 不足はコンパイル段階で失敗として扱われる
+            }
+            for (const std::string& candidate : ScanScriptTextForAssetPaths(scriptText)) {
+                assetPaths.insert(candidate);
+            }
+        }
+    }
+
     // 実行ファイルとシーン（プロジェクト形式では project.json と scenes/）を出力する。
     const std::wstring exeName =
         projectMode ? SanitizeFileName(m_projectSettings.name) : SanitizeFileName(m_scene.name);
@@ -1110,6 +1136,8 @@ void EditorScene::StartPlay() {
     m_particleSystem.StartScene(m_scene);
     m_animationSystem.StartScene(m_scene);
     m_engine->GetAudio().PlaySceneSources(m_scene);
+    // Playボタンを押すまでのマウス移動などが最初のステップへ混入しないよう破棄する。
+    m_engine->GetInput().ClearStepState();
     m_scriptSystem.Start(m_scene, &m_engine->GetInput());
     Core::LogInfo("Editor: play started");
 }

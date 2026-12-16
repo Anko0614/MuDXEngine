@@ -99,6 +99,9 @@ void Input::BeginFrame() {
 
     // Raw Input の移動量があればそちらを優先する（ポインタ加速なし）。
     m_frameMouseDelta = m_rawSeen ? m_pendingRawDelta : m_pendingMouseDelta;
+    // ステップ用は、ステップが走るまで持ち越して蓄積する。
+    m_stepMouseDelta.x += m_frameMouseDelta.x;
+    m_stepMouseDelta.y += m_frameMouseDelta.y;
     m_pendingMouseDelta = {};
     m_pendingRawDelta = {};
     m_rawSeen = false;
@@ -110,6 +113,20 @@ void Input::BeginFrame() {
 void Input::ConsumeStepEdges() {
     std::memset(m_stepPressed, 0, sizeof(m_stepPressed));
     std::memset(m_stepReleased, 0, sizeof(m_stepReleased));
+    m_stepMouseDelta = {};
+}
+
+void Input::ClearStepState() {
+    // 確定済みのステップ用状態と、次フレームへ渡す前の蓄積をどちらも捨てる。
+    // 押されている状態（m_down）は実際のキー状態なので残す。
+    std::memset(m_stepPressed, 0, sizeof(m_stepPressed));
+    std::memset(m_stepReleased, 0, sizeof(m_stepReleased));
+    m_stepMouseDelta = {};
+    std::memset(m_pendingPressed, 0, sizeof(m_pendingPressed));
+    std::memset(m_pendingReleased, 0, sizeof(m_pendingReleased));
+    m_pendingMouseDelta = {};
+    m_pendingRawDelta = {};
+    m_rawSeen = false;
 }
 
 int Input::KeyToVirtualKey(Key key) {
@@ -259,6 +276,11 @@ void Input::ClearAllState() {
             m_pendingReleased[vk] = true;
         }
     }
+    // フォーカスを失う前に確定したステップ用エッジ・マウス移動量も捨てる。
+    // 残すと、復帰後の最初のステップで古いフリックやキー押下が適用されてしまう。
+    std::memset(m_stepPressed, 0, sizeof(m_stepPressed));
+    std::memset(m_stepReleased, 0, sizeof(m_stepReleased));
+    m_stepMouseDelta = {};
     m_pendingMouseDelta = {};
     m_pendingRawDelta = {};
     m_rawSeen = false;
@@ -317,6 +339,10 @@ Core::Vec2 Input::GetMousePosition() const {
 
 Core::Vec2 Input::GetMouseDelta() const {
     return m_frameMouseDelta;
+}
+
+Core::Vec2 Input::GetMouseDeltaStep() const {
+    return m_stepMouseDelta;
 }
 
 float Input::GetMouseWheelDelta() const {

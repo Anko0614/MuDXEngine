@@ -75,6 +75,9 @@ internal unsafe struct NativeApiTable
     public delegate* unmanaged[Cdecl]<uint, int> GetRootMotionMode;
     public delegate* unmanaged[Cdecl]<uint, float, void> SetLookAtSmoothTime;
     public delegate* unmanaged[Cdecl]<uint, float> GetLookAtSmoothTime;
+    public delegate* unmanaged[Cdecl]<float> GetMouseDeltaX;
+    public delegate* unmanaged[Cdecl]<float> GetMouseDeltaY;
+    public delegate* unmanaged[Cdecl]<float, float, float, float, float, float, float, uint, float> RaycastDistance;
 }
 
 /// <summary>ネイティブAPIへのアクセス口。Host.Initialize でテーブルを受け取る。</summary>
@@ -417,6 +420,16 @@ internal static unsafe class Native
     {
         if (_api == null) return 0.15f;
         return _api->GetLookAtSmoothTime(id);
+    }
+
+    public static float GetMouseDeltaX() => _api != null ? _api->GetMouseDeltaX() : 0f;
+    public static float GetMouseDeltaY() => _api != null ? _api->GetMouseDeltaY() : 0f;
+
+    public static float RaycastDistance(float ox, float oy, float oz,
+        float dx, float dy, float dz, float maxDistance, uint excludeEntityId)
+    {
+        if (_api == null) return -1f;
+        return _api->RaycastDistance(ox, oy, oz, dx, dy, dz, maxDistance, excludeEntityId);
     }
 
     public static float GetBlendShape(uint id, string name)
