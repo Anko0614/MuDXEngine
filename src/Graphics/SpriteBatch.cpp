@@ -163,6 +163,8 @@ bool SpriteBatch::Initialize(GraphicsDevice& graphics) {
     rasterizerDesc.FillMode = D3D11_FILL_SOLID;
     rasterizerDesc.CullMode = D3D11_CULL_NONE;
     rasterizerDesc.DepthClipEnable = TRUE;
+    // Feature Level 10.0 でもMSAA描画先でアンチエイリアスが効くようにする。
+    rasterizerDesc.MultisampleEnable = TRUE;
 
     hr = device->CreateRasterizerState(&rasterizerDesc, &m_rasterizerState);
     if (FAILED(hr)) {

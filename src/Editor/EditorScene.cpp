@@ -3371,12 +3371,16 @@ void EditorScene::DrawProjectSettingsPopup() {
         }
         ImGui::Separator();
         if (ImGui::Button("Save", {100.0f, 0.0f})) {
-            m_projectSettings.name = m_settingsName.empty() ? "MyGame" : m_settingsName;
-            m_projectSettings.windowWidth = m_settingsWidth;
-            m_projectSettings.windowHeight = m_settingsHeight;
-            m_projectSettings.msaaSamples = m_settingsMsaaSamples;
-            m_projectSettings.startScene = m_settingsStartScene;
-            if (Engine::SaveProjectSettings(fs::path(m_projectPath), m_projectSettings)) {
+            // 候補設定を別に作り、保存に成功したときだけメモリ上の設定へ
+            // 反映する（失敗時にファイルとメモリ上の設定が食い違わないように）。
+            Engine::ProjectSettings candidate = m_projectSettings;
+            candidate.name = m_settingsName.empty() ? "MyGame" : m_settingsName;
+            candidate.windowWidth = m_settingsWidth;
+            candidate.windowHeight = m_settingsHeight;
+            candidate.msaaSamples = Graphics::NormalizeMsaaSamples(m_settingsMsaaSamples);
+            candidate.startScene = m_settingsStartScene;
+            if (Engine::SaveProjectSettings(fs::path(m_projectPath), candidate)) {
+                m_projectSettings = candidate;
                 Core::LogInfo("Editor: project settings saved");
                 // MSAA倍率を即座に反映する（Viewportは次の描画で作り直される）。
                 m_engine->GetGraphics().SetMsaaSamples(m_projectSettings.msaaSamples);

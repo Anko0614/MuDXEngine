@@ -1,6 +1,7 @@
 #include "Project.h"
 
 #include <algorithm>
+#include <cmath>
 #include <fstream>
 
 #include "../Core/Log.h"
@@ -21,12 +22,30 @@ int ClampWindowSize(int value, int fallback) {
 }
 
 // 型違いの値では既定値へ落とす（手書きJSONで全体が失敗しないようにする）。
-int IntFromJson(const Json& root, const char* key, int fallback) {
+// 他の整数項目用に残す（msaaSamples は下の専用解析を使う）。
+[[maybe_unused]] int IntFromJson(const Json& root, const char* key, int fallback) {
     const auto it = root.find(key);
     if (it == root.end() || !it->is_number_integer()) {
         return fallback;
     }
     return it->get<int>();
+}
+
+// msaaSamples 専用の解析。整数・符号なし・浮動小数のいずれの数値でも
+// double として読み、[1, 8] へクランプして最も近い整数へ丸める。
+// 8.0 や 3000000000 のような値でも意図どおりの倍率になるようにする
+// （整数として読むと浮動小数は既定値へ落ち、大きな値は桁あふれする）。
+// 数値でない場合は既定値へ落とす。
+int MsaaSamplesFromJson(const Json& root, int fallback) {
+    const auto it = root.find("msaaSamples");
+    if (it == root.end() || !it->is_number()) {
+        return fallback;
+    }
+    const double value = it->get<double>();
+    if (!std::isfinite(value)) {
+        return fallback;
+    }
+    return static_cast<int>(std::lround(std::clamp(value, 1.0, 8.0)));
 }
 
 } // namespace
@@ -45,7 +64,7 @@ bool ParseProjectSettings(const std::string& jsonText, ProjectSettings& outSetti
         settings.windowHeight =
             ClampWindowSize(root.value("windowHeight", settings.windowHeight), 720);
         settings.msaaSamples = Graphics::NormalizeMsaaSamples(
-            IntFromJson(root, "msaaSamples", settings.msaaSamples));
+            MsaaSamplesFromJson(root, settings.msaaSamples));
         if (settings.name.empty()) {
             settings.name = "MyGame";
         }

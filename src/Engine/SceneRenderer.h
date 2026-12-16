@@ -103,7 +103,9 @@ private:
         // x: 影の強さ、y: 1テクセル分のUV、z: 深度バイアス、w: 法線バイアス（ワールド単位）
         Core::Color shadowParams;
         float uvRepeat;
-        float alphaCutout;      // 1でテクスチャのアルファ切り抜き有効
+        // テクスチャのアルファ切り抜き方式。0: なし、1: discard（MSAA無効時）、
+        // 2: AlphaToCoverage（MSAA有効時。被覆率はテクスチャアルファのみで決める）
+        float alphaCutout;
         float solidColor;       // 1でライティングなしの単色描画（輪郭用）
         float outlineThickness; // >0で選択輪郭用に画面上でずらして描く
         Core::Vec2 viewportSize;
@@ -163,6 +165,10 @@ private:
     // サブメッシュのアルファ描画方式をテクスチャのアルファ統計から決める。
     // 0: 不透明、1: 切り抜き、2: 半透明ブレンド。
     int SubMeshAlphaMode(Mesh::SubMesh& subMesh, Graphics::Texture& fallbackTexture);
+    // 切り抜き対象サブメッシュ用の alphaCutout 定数値を返す。
+    // 現在の描画先がMSAA（サンプル数2以上）なら方式2（AlphaToCoverage）、
+    // 1サンプルなら方式1（discard）。切り抜き対象でなければ0。
+    float CutoutConstant(bool cutoutLike) const;
     // スプライトとテキスト（半透明）を奥から順に描く。不透明メッシュの後に呼ぶ。
     void DrawSprites(const Scene& scene, const Core::Mat4& view,
                      const Core::Mat4& viewProjection);
@@ -206,11 +212,19 @@ private:
     Graphics::IndexBuffer m_particleIndexBuffer;
     Microsoft::WRL::ComPtr<ID3D11DepthStencilState> m_spriteDepthState;
     Microsoft::WRL::ComPtr<ID3D11RasterizerState> m_spriteRasterizerState;
+    // 既定のラスタライザ（裏面カリング＋MultisampleEnable有効）。
+    // Feature Level 10.0 では MultisampleEnable が無効だとMSAA描画先でも
+    // 三角形・ラインにアンチエイリアスが掛からないため、既定状態
+    // （RSSetState(nullptr)）の代わりにこれを使う。1サンプルの描画先では無害。
+    Microsoft::WRL::ComPtr<ID3D11RasterizerState> m_defaultRasterizerState;
     Microsoft::WRL::ComPtr<ID3D11DepthStencilState> m_stencilMaskState;
     Microsoft::WRL::ComPtr<ID3D11DepthStencilState> m_stencilOutlineState;
     Microsoft::WRL::ComPtr<ID3D11BlendState> m_noColorBlendState;
     // アルファ切り抜き用: アルファ値をMSAAカバレッジへ変換し、切り抜き境界を滑らかにする。
     Microsoft::WRL::ComPtr<ID3D11BlendState> m_alphaToCoverageBlendState;
+    // 選択輪郭のステンシルマスク用: AlphaToCoverage有効＋色書き込みなし。
+    // 本体と同じ被覆率でステンシルを書くため、輪郭と本体の被覆が一致する。
+    Microsoft::WRL::ComPtr<ID3D11BlendState> m_alphaToCoverageNoColorBlendState;
     Core::Mat4 m_currentView;
     Core::Mat4 m_currentProjection;
     // スキニング用（ボーン行列は float4 行として渡す。最大1024ボーン）。

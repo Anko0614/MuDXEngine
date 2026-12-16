@@ -258,11 +258,17 @@ float3 GgxSpecular(float3 normal, float3 lightDir, float3 viewDir, float roughne
 float4 PSMain(VSOutput input, bool isFrontFace : SV_IsFrontFace) : SV_TARGET
 {
     float4 texColor = meshTexture.Sample(meshSampler, input.uv);
-    if (alphaCutout > 0.5f && texColor.a < 0.5f) {
+    // alphaCutout: 0=切り抜きなし、1=discard方式（MSAA無効時）、
+    // 2=AlphaToCoverage方式（MSAA有効時）。方式2ではdiscardせず、
+    // 出力アルファをテクスチャアルファのみにして被覆率へ変換する
+    // （色アルファを混ぜると髪などが網点化・消失してしまう）。
+    if (alphaCutout > 0.5f && alphaCutout < 1.5f && texColor.a < 0.5f) {
         discard; // 輪郭描画でも切り抜きを効かせ、髪カード等の形に合わせる
     }
     if (solidColor > 0.5f) {
-        return float4(tint.rgb, 1.0f); // 輪郭線は単色
+        // 輪郭線は単色。方式2では被覆率が本体と一致するよう
+        // テクスチャアルファをそのまま出す（方式1ではdiscard済みで不透明）。
+        return float4(tint.rgb, alphaCutout > 1.5f ? texColor.a : 1.0f);
     }
     float3 normal = normalize(input.normal);
     if (!isFrontFace) {
@@ -300,11 +306,18 @@ float4 PSMain(VSOutput input, bool isFrontFace : SV_IsFrontFace) : SV_TARGET
     // リムライト: 輪郭を光の側で際立たせる。
     float rim = pow(1.0f - saturate(dot(normal, viewDir)), 3.0f) * ndl * ambientParams.y;
     float3 color = direct + ambient + lightLinear * rim;
-    return float4(LinearToSrgb(color), texColor.a * input.color.a * tint.a);
+    float outAlpha = texColor.a * input.color.a * tint.a;
+    if (alphaCutout > 1.5f) {
+        outAlpha = texColor.a; // AlphaToCoverage: 被覆率はテクスチャアルファのみで決める
+    } else if (alphaCutout > 0.5f) {
+        outAlpha = 1.0f; // discard方式: 残ったピクセルは不透明として書く
+    }
+    return float4(LinearToSrgb(color), outAlpha);
 }
 
 // シャドウマップ用ピクセルシェーダ。色は書かず、アルファ切り抜きだけ効かせる
 // （髪カード等の影が四角くならないようにする）。
+// シャドウマップは1サンプルのため、方式によらずdiscardで切り抜く。
 void PSDepthMain(VSOutput input)
 {
     float4 texColor = meshTexture.Sample(meshSampler, input.uv);
@@ -796,6 +809,20 @@ bool SceneRenderer::Initialize(Graphics::GraphicsDevice& graphics) {
             Core::LogError("CreateRasterizerState (sprite) failed");
             return false;
         }
+        // 既定のラスタライザ（不透明メッシュ・グリッド・ワイヤーフレーム用）。
+        // Feature Level 10.0 では MultisampleEnable が無効だとMSAA描画先でも
+        // アンチエイリアスが掛からないため、既定状態の代わりに使う。
+        D3D11_RASTERIZER_DESC defaultRasterizerDesc{};
+        defaultRasterizerDesc.FillMode = D3D11_FILL_SOLID;
+        defaultRasterizerDesc.CullMode = D3D11_CULL_BACK;
+        defaultRasterizerDesc.FrontCounterClockwise = FALSE;
+        defaultRasterizerDesc.DepthClipEnable = TRUE;
+        defaultRasterizerDesc.MultisampleEnable = TRUE;
+        if (FAILED(device->CreateRasterizerState(&defaultRasterizerDesc,
+                                                 &m_defaultRasterizerState))) {
+            Core::LogError("CreateRasterizerState (default) failed");
+            return false;
+        }
         // 選択輪郭のステンシル: マスク（本体の場所に1を書く）と輪郭（1以外に描く）。
         D3D11_DEPTH_STENCIL_DESC stencilDesc{};
         stencilDesc.DepthEnable = TRUE;
@@ -828,13 +855,24 @@ bool SceneRenderer::Initialize(Graphics::GraphicsDevice& graphics) {
             return false;
         }
         // アルファ切り抜き用: アルファ値をMSAAカバレッジへ変換する。
-        // discard（0.5未満）と併用し、境界ピクセルの被覆率で滑らかにする。
-        // MSAA無効時（倍率1）は従来どおりの見た目になる。
+        // MSAA有効時（描画先サンプル数2以上）のみ使い、シェーダ側は
+        // discardせずテクスチャアルファをそのまま被覆率にする。
+        // 1サンプルの描画先ではdiscard方式を使い、このステートは使わない。
         D3D11_BLEND_DESC coverageBlendDesc{};
         coverageBlendDesc.AlphaToCoverageEnable = TRUE;
         coverageBlendDesc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
         if (FAILED(device->CreateBlendState(&coverageBlendDesc, &m_alphaToCoverageBlendState))) {
             Core::LogError("CreateBlendState (alpha to coverage) failed");
+            return false;
+        }
+        // 選択輪郭のステンシルマスク用: AlphaToCoverage有効＋色書き込みなし。
+        // 本体と同じ被覆率でステンシルを書き、輪郭と本体の被覆を一致させる。
+        D3D11_BLEND_DESC coverageNoColorBlendDesc{};
+        coverageNoColorBlendDesc.AlphaToCoverageEnable = TRUE;
+        coverageNoColorBlendDesc.RenderTarget[0].RenderTargetWriteMask = 0;
+        if (FAILED(device->CreateBlendState(&coverageNoColorBlendDesc,
+                                            &m_alphaToCoverageNoColorBlendState))) {
+            Core::LogError("CreateBlendState (alpha to coverage, no color) failed");
             return false;
         }
     }
@@ -933,6 +971,16 @@ int SceneRenderer::SubMeshAlphaMode(Mesh::SubMesh& subMesh, Graphics::Texture& f
     }
     // 中間アルファが多いテクスチャは半透明ブレンド、ほぼ2値なら切り抜き。
     return texture->MidAlphaRatio() > 0.02f ? 2 : 1;
+}
+
+float SceneRenderer::CutoutConstant(bool cutoutLike) const {
+    if (!cutoutLike) {
+        return 0.0f;
+    }
+    // 実効サンプル数が2以上の描画先でのみAlphaToCoverage方式を使う。
+    // 1サンプルではdiscard方式にし、色アルファが被覆率へ漏れないようにする。
+    const int sampleCount = m_graphics ? m_graphics->GetBoundSampleCount() : 1;
+    return sampleCount > 1 ? 2.0f : 1.0f;
 }
 
 
@@ -1184,7 +1232,7 @@ void SceneRenderer::DrawShadowMap(std::vector<RenderItem>& items,
     if (savedViewportCount > 0) {
         context->RSSetViewports(1, &savedViewport);
     }
-    context->RSSetState(nullptr);
+    context->RSSetState(m_defaultRasterizerState.Get());
 }
 
 void SceneRenderer::DrawSelectionOutline(const std::vector<RenderItem*>& items,
@@ -1220,9 +1268,11 @@ void SceneRenderer::DrawSelectionOutline(const std::vector<RenderItem*>& items,
     // 平面のような片面メッシュや、カメラが中に入った場合でも正しく扱えるよう両面描画する。
     context->RSSetState(m_spriteRasterizerState.Get());
 
-    // 対象1件を描く。アルファ切り抜き・半透明のサブメッシュはdiscardで
+    // 対象1件を描く。アルファ切り抜き・半透明のサブメッシュは本体と同じ
+    // 被覆（MSAA有効時はAlphaToCoverage、無効時はdiscard）で描き、
     // 実際の見た目のシルエットに合わせる（マスクと輪郭の両方で使う）。
-    const auto drawItem = [&](RenderItem* item) {
+    // maskPass が true のときは色を書かずステンシルだけを書く。
+    const auto drawItem = [&](RenderItem* item, bool maskPass) {
         Mesh& mesh = *item->mesh;
         constants.world = item->world;
         constants.mvp = Core::Mat4Multiply(item->world, viewProjection);
@@ -1240,7 +1290,19 @@ void SceneRenderer::DrawSelectionOutline(const std::vector<RenderItem*>& items,
                 ID3D11ShaderResourceView* view = subTexture->GetView();
                 context->PSSetShaderResources(0, 1, &view);
                 constants.alphaCutout =
-                    SubMeshAlphaMode(subMesh, *item->texture) != 0 ? 1.0f : 0.0f;
+                    CutoutConstant(SubMeshAlphaMode(subMesh, *item->texture) != 0);
+                const bool useAlphaToCoverage = constants.alphaCutout > 1.5f;
+                // マスクでは本体と同じ被覆率でステンシルを書き（色は書かない）、
+                // 輪郭では同じ被覆率で色を書く。これで輪郭と本体の被覆が一致する。
+                ID3D11BlendState* blendState = nullptr;
+                if (maskPass) {
+                    blendState = useAlphaToCoverage
+                                     ? m_alphaToCoverageNoColorBlendState.Get()
+                                     : m_noColorBlendState.Get();
+                } else if (useAlphaToCoverage) {
+                    blendState = m_alphaToCoverageBlendState.Get();
+                }
+                context->OMSetBlendState(blendState, nullptr, 0xFFFFFFFF);
                 m_constantBuffer.Update(context, &constants, sizeof(constants));
                 context->DrawIndexed(subMesh.indexCount, subMesh.indexOffset, 0);
             }
@@ -1248,6 +1310,8 @@ void SceneRenderer::DrawSelectionOutline(const std::vector<RenderItem*>& items,
             ID3D11ShaderResourceView* view = item->texture->GetView();
             context->PSSetShaderResources(0, 1, &view);
             constants.alphaCutout = 0.0f;
+            context->OMSetBlendState(maskPass ? m_noColorBlendState.Get() : nullptr, nullptr,
+                                     0xFFFFFFFF);
             m_constantBuffer.Update(context, &constants, sizeof(constants));
             context->DrawIndexed(mesh.indexBuffer.GetCount(), 0, 0);
         }
@@ -1256,10 +1320,9 @@ void SceneRenderer::DrawSelectionOutline(const std::vector<RenderItem*>& items,
     // 1) マスク: 本体が描かれたピクセルのステンシルに1を書く（色は書かない）。
     //    選択エンティティと子孫のシルエットをまとめて書く。
     m_graphics->ClearStencil();
-    context->OMSetBlendState(m_noColorBlendState.Get(), nullptr, 0xFFFFFFFF);
     context->OMSetDepthStencilState(m_stencilMaskState.Get(), 1);
     for (RenderItem* item : items) {
-        drawItem(item);
+        drawItem(item, true);
     }
 
     // 2) 輪郭: メッシュを画面上で8方向へ少しずらして描き、ステンシルが
@@ -1267,7 +1330,6 @@ void SceneRenderer::DrawSelectionOutline(const std::vector<RenderItem*>& items,
     //    正面を向いた面でも全方向に一定の太さの輪郭になる。
     constexpr float kOutlineThicknessPixels = 2.5f;
     constants.outlineThickness = kOutlineThicknessPixels;
-    context->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
     context->OMSetDepthStencilState(m_stencilOutlineState.Get(), 1);
     for (int dirY = -1; dirY <= 1; ++dirY) {
         for (int dirX = -1; dirX <= 1; ++dirX) {
@@ -1278,13 +1340,14 @@ void SceneRenderer::DrawSelectionOutline(const std::vector<RenderItem*>& items,
                 static_cast<float>(dirX) * kOutlineThicknessPixels * 2.0f / viewport.Width,
                 static_cast<float>(dirY) * kOutlineThicknessPixels * 2.0f / viewport.Height};
             for (RenderItem* item : items) {
-                drawItem(item);
+                drawItem(item, false);
             }
         }
     }
 
+    context->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
     context->OMSetDepthStencilState(nullptr, 0);
-    context->RSSetState(nullptr);
+    context->RSSetState(m_defaultRasterizerState.Get());
 }
 
 void SceneRenderer::DrawMesh(Mesh& mesh, const Core::Mat4& world, const Core::Mat4& viewProjection,
@@ -1362,6 +1425,13 @@ void SceneRenderer::DrawMesh(Mesh& mesh, const Core::Mat4& world, const Core::Ma
     mesh.indexBuffer.Bind(context);
     context->IASetPrimitiveTopology(topology);
     if (useSubMeshTextures && !mesh.subMeshes.empty()) {
+        // 呼び出し側が設定したブレンドステート（半透明パスの合成など）を
+        // 退避し、切り抜き描画の後でその設定へ戻す。
+        Microsoft::WRL::ComPtr<ID3D11BlendState> savedBlendState;
+        float savedBlendFactor[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+        UINT savedSampleMask = 0xFFFFFFFF;
+        context->OMGetBlendState(savedBlendState.GetAddressOf(), savedBlendFactor,
+                                 &savedSampleMask);
         // サブメッシュごとにテクスチャを切り替えて描く。
         for (Mesh::SubMesh& subMesh : mesh.subMeshes) {
             const int alphaMode = SubMeshAlphaMode(subMesh, texture);
@@ -1379,26 +1449,31 @@ void SceneRenderer::DrawMesh(Mesh& mesh, const Core::Mat4& world, const Core::Ma
             context->PSSetShaderResources(0, 1, &view);
             bindMaterialTextures(&subMesh);
             constants.materialParams = materialParamsOf(&subMesh);
-            // 切り抜きはdiscard、半透明はブレンド。どちらも両面描画する。
-            constants.alphaCutout = alphaMode == 1 ? 1.0f : 0.0f;
+            // 切り抜きはMSAA有効時のみAlphaToCoverage、無効時はdiscard。
+            // 半透明はブレンド（呼び出し側の設定をそのまま使う）。どちらも両面描画する。
+            constants.alphaCutout = CutoutConstant(alphaMode == 1);
+            const bool useAlphaToCoverage = constants.alphaCutout > 1.5f;
             m_constantBuffer.Update(context, &constants, sizeof(constants));
-            context->RSSetState(alphaMode != 0 ? m_spriteRasterizerState.Get() : nullptr);
-            // 切り抜き境界をMSAAカバレッジで滑らかにする。
-            // 半透明パスのブレンド設定は呼び出し側が管理するため、切り抜き時だけ切り替える。
-            if (alphaMode == 1) {
+            context->RSSetState(alphaMode != 0 ? m_spriteRasterizerState.Get()
+                                                   : m_defaultRasterizerState.Get());
+            if (useAlphaToCoverage) {
                 context->OMSetBlendState(m_alphaToCoverageBlendState.Get(), nullptr, 0xFFFFFFFF);
             }
             context->DrawIndexed(subMesh.indexCount, subMesh.indexOffset, 0);
-            if (alphaMode == 1) {
-                context->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
+            if (useAlphaToCoverage) {
+                context->OMSetBlendState(savedBlendState.Get(), savedBlendFactor,
+                                         savedSampleMask);
             }
         }
-        context->RSSetState(nullptr);
+        context->RSSetState(m_defaultRasterizerState.Get());
         return;
     }
     if (transparentPass) {
         return; // サブメッシュを持たないメッシュは不透明パスでのみ描く
     }
+    // 不透明メッシュ・グリッド・ワイヤーフレームは既定ラスタライザで描く
+    // （MultisampleEnable有効。FL10.0でもMSAAが効く）。
+    context->RSSetState(m_defaultRasterizerState.Get());
     bindMaterialTextures(nullptr);
     constants.materialParams = materialParamsOf(nullptr);
     m_constantBuffer.Update(context, &constants, sizeof(constants));
@@ -1525,7 +1600,7 @@ void SceneRenderer::DrawSprites(const Scene& scene, const Core::Mat4& view,
     // 後続の描画（選択枠など）のために既定状態へ戻す。
     context->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
     context->OMSetDepthStencilState(nullptr, 0);
-    context->RSSetState(nullptr);
+    context->RSSetState(m_defaultRasterizerState.Get());
     m_vertexShader.Bind(context);
     m_pixelShader.Bind(context);
     m_constantBuffer.BindVertexShader(context, 0);
@@ -1632,7 +1707,7 @@ void SceneRenderer::DrawParticles(const Scene& scene, const ParticleSystem& part
 
     context->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
     context->OMSetDepthStencilState(nullptr, 0);
-    context->RSSetState(nullptr);
+    context->RSSetState(m_defaultRasterizerState.Get());
     m_vertexShader.Bind(context);
     m_pixelShader.Bind(context);
     m_constantBuffer.BindVertexShader(context, 0);
@@ -1736,7 +1811,7 @@ void SceneRenderer::Render(const Scene& scene, const Core::Mat4& view,
     }
 
     context->OMSetDepthStencilState(nullptr, 0);
-    context->RSSetState(nullptr);
+    context->RSSetState(m_defaultRasterizerState.Get());
     context->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
 
     m_vertexShader.Bind(context);
