@@ -73,6 +73,12 @@ public sealed class Entity : IEquatable<Entity>
     /// <summary>継続放出の開始・停止。</summary>
     public void SetParticleEmission(bool enabled) => Native.SetParticleEmission(Id, enabled);
 
+    /// <summary>ブレンドシェイプのウェイトを設定する（0〜1が目安。Animatorが無ければ追加される）。</summary>
+    public void SetBlendShape(string name, float weight) => Native.SetBlendShape(Id, name, weight);
+
+    /// <summary>ブレンドシェイプのウェイトを取得する（未設定は0。eye_closeは瞬きの値も反映する）。</summary>
+    public float GetBlendShape(string name) => Native.GetBlendShape(Id, name);
+
     /// <summary>テキスト表示の文字列（TextRenderer）。コンポーネントが無ければ追加される。</summary>
     public string Text
     {

@@ -563,6 +563,7 @@ void EditorScene::PickEntityAtMouse() {
 
 void EditorScene::FrameUpdate(float deltaTime) {
     m_particleSystem.Update(m_scene, deltaTime);
+    m_animationSystem.Update(m_scene, deltaTime);
     if (!m_initialized) {
         return;
     }
@@ -730,6 +731,7 @@ void EditorScene::LoadSceneForPlay(const std::string& relativePath) {
         m_scriptSystem.Start(m_scene, &m_engine->GetInput());
     m_engine->GetAudio().PlaySceneSources(m_scene);
     m_particleSystem.StartScene(m_scene);
+    m_animationSystem.StartScene(m_scene);
         return;
     }
     m_playScenePath = target;
@@ -737,12 +739,14 @@ void EditorScene::LoadSceneForPlay(const std::string& relativePath) {
     m_scriptSystem.Start(m_scene, &m_engine->GetInput());
     m_engine->GetAudio().PlaySceneSources(m_scene);
     m_particleSystem.StartScene(m_scene);
+    m_animationSystem.StartScene(m_scene);
     Core::LogInfo("Editor: scene loaded for play: " + target);
 }
 
 void EditorScene::NewScene() {
     m_scene.Clear();
     m_particleSystem.Reset(); // 前のシーンの粒子状態を持ち越さない。
+    m_animationSystem.Reset();
     m_scene.name = "Untitled";
 
     Engine::Entity& camera = m_scene.CreateEntity("Main Camera");
@@ -786,6 +790,7 @@ void EditorScene::OpenSceneFile(const std::wstring& path) {
     m_savedJson = m_scene.Serialize();
     m_selectedId = 0;
     m_particleSystem.Reset(); // 前のシーンの粒子状態を持ち越さない。
+    m_animationSystem.Reset();
     ResetUndoHistory();
     RefreshAssetBaseDirectory();
     Core::LogInfo("Editor: scene loaded");
@@ -1082,6 +1087,7 @@ void EditorScene::StartPlay() {
     m_scriptSystem.Start(m_scene, &m_engine->GetInput());
     m_engine->GetAudio().PlaySceneSources(m_scene);
     m_particleSystem.StartScene(m_scene);
+    m_animationSystem.StartScene(m_scene);
     Core::LogInfo("Editor: play started");
 }
 
@@ -1090,6 +1096,7 @@ void EditorScene::StopPlay() {
     m_engine->GetAudio().StopAll();
     m_scene.Deserialize(m_playSnapshot);
     m_particleSystem.Reset(); // Play中の粒子状態を編集プレビューに持ち越さない。
+    m_animationSystem.Reset();
     m_lastEditJson = m_playSnapshot;
     m_playing = false;
     if (m_selectedId != 0 && !m_scene.FindEntity(m_selectedId)) {
@@ -1124,6 +1131,7 @@ void EditorScene::RefreshAssetBaseDirectory() {
     m_engine->GetAudio().SetAssetBaseDirectory(GetProjectDirectory());
     m_scriptSystem.SetAudioSystem(&m_engine->GetAudio());
     m_scriptSystem.SetParticleSystem(&m_particleSystem);
+    m_scriptSystem.SetAnimationSystem(&m_animationSystem);
 }
 
 std::string EditorScene::ImportAssetFile(const std::wstring& sourcePath) {
@@ -2154,6 +2162,22 @@ void EditorScene::DrawInspectorPanel() {
     }
     ImGui::PopID();
 
+    // Animator。
+    ImGui::PushID("Animator");
+    if (entity->animator) {
+        if (ImGui::CollapsingHeader("Animator", ImGuiTreeNodeFlags_DefaultOpen)) {
+            Engine::AnimatorComponent& animator = *entity->animator;
+            ImGui::Checkbox("Idle (Breathing / Head Sway)", &animator.idleEnabled);
+            ImGui::Checkbox("Blink (eye_close)", &animator.blinkEnabled);
+            ImGui::DragFloat("Speed", &animator.speed, 0.02f, 0.0f, 10.0f);
+            ImGui::TextUnformatted("Blend shapes: Entity.SetBlendShape from C#");
+            if (ImGui::Button("Remove Animator")) {
+                entity->animator.reset();
+            }
+        }
+    }
+    ImGui::PopID();
+
     // Light。
     if (entity->light) {
         if (ImGui::CollapsingHeader("Light", ImGuiTreeNodeFlags_DefaultOpen)) {
@@ -2335,11 +2359,14 @@ void EditorScene::DrawInspectorPanel() {
         if (!entity->script && ImGui::MenuItem("Script")) {
             entity->script = Engine::ScriptComponent{};
         }
+        if (!entity->animator && ImGui::MenuItem("Animator")) {
+            entity->animator = Engine::AnimatorComponent{};
+        }
         const bool allAdded = entity->meshRenderer && entity->spriteRenderer &&
                               entity->textRenderer && entity->audioSource &&
                               entity->particleEmitter && entity->light && entity->camera &&
                               entity->rotator && entity->collider && entity->rigidbody &&
-                              entity->script;
+                              entity->script && entity->animator;
         if (allAdded) {
             ImGui::MenuItem("(All components added)", nullptr, false, false);
         }
@@ -2586,11 +2613,12 @@ void EditorScene::Render() {
         Core::Mat4 view;
         Core::Mat4 projection;
         if (m_playing && m_scene.GetMainCameraProjection(aspect, view, projection)) {
-            m_sceneRenderer.Render(m_scene, view, projection, 0, false, false, &m_particleSystem);
+            m_sceneRenderer.Render(m_scene, view, projection, 0, false, false, &m_particleSystem,
+                                   &m_animationSystem);
         } else {
             m_sceneRenderer.Render(m_scene, GetEditorView(), GetEditorProjection(aspect),
                                    m_playing ? 0 : m_selectedId, !m_playing, m_viewport2D,
-                                   &m_particleSystem);
+                                   &m_particleSystem, &m_animationSystem);
         }
         graphics.BindBackBuffer();
     }

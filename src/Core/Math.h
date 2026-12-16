@@ -286,6 +286,33 @@ inline void Mat4DecomposeTRS(const Mat4& m, Vec3& outPosition, Vec3& outRotation
     outRotationEuler = {x, y, z};
 }
 
+// 法線変換用の行列。左上3x3の逆転置を返す（拡大縮小を含む変換でも法線が正しくなる）。
+// 逆行列が存在しない場合は単位行列を返す。
+inline Mat4 Mat4NormalMatrix(const Mat4& m) {
+    const float a = m.m[0][0], b = m.m[0][1], c = m.m[0][2];
+    const float d = m.m[1][0], e = m.m[1][1], f = m.m[1][2];
+    const float g = m.m[2][0], h = m.m[2][1], i = m.m[2][2];
+
+    const float det = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g);
+    if (det == 0.0f) {
+        return Mat4Identity();
+    }
+    const float invDet = 1.0f / det;
+
+    // 逆行列（余因子行列の転置 ÷ 行列式）を求め、さらに転置して法線用にする。
+    Mat4 result{};
+    result.m[0][0] = (e * i - f * h) * invDet;
+    result.m[0][1] = (f * g - d * i) * invDet;
+    result.m[0][2] = (d * h - e * g) * invDet;
+    result.m[1][0] = (c * h - b * i) * invDet;
+    result.m[1][1] = (a * i - c * g) * invDet;
+    result.m[1][2] = (b * g - a * h) * invDet;
+    result.m[2][0] = (b * f - c * e) * invDet;
+    result.m[2][1] = (c * d - a * f) * invDet;
+    result.m[2][2] = (a * e - b * d) * invDet;
+    return result;
+}
+
 // 任意範囲の平行投影行列（左手座標系）。
 // 画面ピクセル座標（左上原点、y下向き）には left=0, right=幅, top=0, bottom=高さ を渡す。
 inline Mat4 Mat4OrthographicOffCenterLH(float left, float right, float top, float bottom,

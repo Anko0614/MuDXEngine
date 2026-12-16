@@ -145,6 +145,14 @@ struct AudioSourceComponent {
     bool playOnStart = true;
 };
 
+// ボーンアニメーション。スキン付きFBXモデルに対して手続き的アイドル
+// （呼吸・頭の揺れ・瞬き）を再生する。ブレンドシェイプはC#からも操作できる。
+struct AnimatorComponent {
+    bool idleEnabled = true;  // 呼吸・頭の揺れを再生するか
+    float speed = 1.0f;       // 再生速度
+    bool blinkEnabled = true; // eye_close による瞬きを行うか
+};
+
 // C#スクリプト（Play時にコンパイルされ、Playerではコンパイル済みDLLが読み込まれる）。
 struct ScriptComponent {
     std::string scriptPath; // .csファイルの相対パス（クラス名はファイル名と一致させる）
@@ -173,6 +181,7 @@ struct Entity {
     std::optional<ScriptComponent> script;
     std::optional<AudioSourceComponent> audioSource;
     std::optional<ParticleEmitterComponent> particleEmitter;
+    std::optional<AnimatorComponent> animator;
 };
 
 class Scene {
@@ -213,7 +222,7 @@ public:
     // 直近のUpdateで発生した衝突イベント（スクリプトへの通知用）。
     const std::vector<CollisionEvent>& GetCollisionEvents() const { return m_collisionEvents; }
 
-    // JSON形式で保存・読み込みする（形式バージョン4。旧バージョンも読める）。
+    // JSON形式で保存・読み込みする（形式バージョン8。旧バージョンも読める）。
     std::string Serialize() const;
     bool Deserialize(const std::string& jsonText);
 

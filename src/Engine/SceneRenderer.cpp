@@ -21,22 +21,22 @@ struct Vertex {
     Core::Vec3 normal;
     Core::Vec2 uv;
     Core::Color color;
+    std::uint32_t boneIndices[4] = {0, 0, 0, 0};
+    float boneWeights[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 };
 
-struct SceneConstants {
-    Core::Mat4 mvp;
-    Core::Mat4 world;
-    Core::Mat4 view;
-    Core::Mat4 projection;
-    Core::Color tint;
-    Core::Color lightDirection; // xyz: 光源への方向、w: 強さ
-    Core::Color lightColor;
-    float uvRepeat;
-    float alphaCutout; // 1でテクスチャのアルファ切り抜き有効
-    float solidColor;  // 1でライティングなしの単色描画（輪郭用）
-    float outlineThickness; // >0で選択輪郭用に画面上でずらして描く
-    Core::Vec2 viewportSize;
-    Core::Vec2 outlineOffset; // 輪郭描画時の画面上オフセット（NDC単位）
+// ブレンドシェイプのGPU用エントリ（HLSL側の MorphEntry とレイアウト一致）。
+struct MorphEntryGpu {
+    std::uint32_t channel;
+    float positionOffset[3];
+    float normalOffset[3];
+    float padding;
+};
+
+// ブレンドシェイプの頂点ごとの範囲（HLSL側の uint2 と一致）。
+struct MorphRangeGpu {
+    std::uint32_t start;
+    std::uint32_t count;
 };
 
 constexpr const char* kShaderSource = R"(
@@ -55,10 +55,27 @@ cbuffer Scene : register(b0)
     float outlineThickness;
     float2 viewportSize;
     float2 outlineOffset;
+    float skinningEnabled;
+    float morphEnabled;
+    float2 skinningPadding;
+    float4 morphWeights[128];
 };
 
 Texture2D meshTexture : register(t0);
 SamplerState meshSampler : register(s0);
+
+// ボーン行列は float4 の行として渡す（1ボーン=4行）。
+StructuredBuffer<float4> bonePalette : register(t1);
+StructuredBuffer<float4> boneNormalPalette : register(t2);
+struct MorphEntry
+{
+    uint channel;
+    float3 positionOffset;
+    float3 normalOffset;
+    float padding;
+};
+StructuredBuffer<MorphEntry> morphEntries : register(t3);
+StructuredBuffer<uint2> morphRanges : register(t4);
 
 struct VSInput
 {
@@ -66,6 +83,9 @@ struct VSInput
     float3 normal : NORMAL;
     float2 uv : TEXCOORD;
     float4 color : COLOR;
+    uint4 boneIndices : BLENDINDICES;
+    float4 boneWeights : BLENDWEIGHT;
+    uint vertexId : SV_VertexID;
 };
 
 struct VSOutput
@@ -76,11 +96,61 @@ struct VSOutput
     float4 color : COLOR;
 };
 
+// ボーンパレットで位置を変形する（行ベクトル方式）。
+float3 SkinPosition(float3 pos, uint4 indices, float4 weights)
+{
+    float3 result = float3(0.0f, 0.0f, 0.0f);
+    [unroll]
+    for (int i = 0; i < 4; ++i)
+    {
+        uint bone = indices[i] * 4;
+        float3 p = pos.x * bonePalette[bone].xyz + pos.y * bonePalette[bone + 1].xyz +
+                   pos.z * bonePalette[bone + 2].xyz + bonePalette[bone + 3].xyz;
+        result += p * weights[i];
+    }
+    return result;
+}
+
+// 法線用パレットで法線を変形する。
+float3 SkinNormal(float3 normal, uint4 indices, float4 weights)
+{
+    float3 result = float3(0.0f, 0.0f, 0.0f);
+    [unroll]
+    for (int i = 0; i < 4; ++i)
+    {
+        uint bone = indices[i] * 4;
+        float3 n = normal.x * boneNormalPalette[bone].xyz +
+                   normal.y * boneNormalPalette[bone + 1].xyz +
+                   normal.z * boneNormalPalette[bone + 2].xyz;
+        result += n * weights[i];
+    }
+    return result;
+}
+
 VSOutput VSMain(VSInput input)
 {
     VSOutput output;
-    output.position = mul(float4(input.position, 1.0f), mvp);
-    output.normal = mul(input.normal, (float3x3)world);
+    float3 pos = input.position;
+    float3 normal = input.normal;
+    if (morphEnabled > 0.5f) {
+        // ブレンドシェイプ: 頂点ごとのオフセットをウェイト付きで加算する。
+        uint2 range = morphRanges[input.vertexId];
+        for (uint i = 0; i < range.y; ++i) {
+            MorphEntry entry = morphEntries[range.x + i];
+            float w = morphWeights[entry.channel >> 2][entry.channel & 3];
+            pos += entry.positionOffset * w;
+            normal += entry.normalOffset * w;
+        }
+    }
+    if (skinningEnabled > 0.5f) {
+        float weightSum = dot(input.boneWeights, float4(1.0f, 1.0f, 1.0f, 1.0f));
+        if (weightSum > 0.001f) {
+            pos = SkinPosition(pos, input.boneIndices, input.boneWeights);
+            normal = SkinNormal(normal, input.boneIndices, input.boneWeights);
+        }
+    }
+    output.position = mul(float4(pos, 1.0f), mvp);
+    output.normal = mul(normal, (float3x3)world);
     if (outlineThickness > 0.0f) {
         // 選択輪郭: 画面上で一定ピクセルだけずらして描く（複数方向に描いて
         // シルエットを膨らませる）。法線方向への膨らませと違い、平面や
@@ -461,6 +531,15 @@ bool SceneRenderer::Initialize(Graphics::GraphicsDevice& graphics) {
         {"NORMAL", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 12, D3D11_INPUT_PER_VERTEX_DATA, 0},
         {"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 24, D3D11_INPUT_PER_VERTEX_DATA, 0},
         {"COLOR", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 32, D3D11_INPUT_PER_VERTEX_DATA, 0},
+        {"BLENDINDICES", 0, DXGI_FORMAT_R32G32B32A32_UINT, 0, 48, D3D11_INPUT_PER_VERTEX_DATA, 0},
+        {"BLENDWEIGHT", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 64, D3D11_INPUT_PER_VERTEX_DATA, 0},
+    };
+    // スプライトシェーダはボーン属性を使わないため、先頭4要素だけのレイアウトを使う。
+    const D3D11_INPUT_ELEMENT_DESC spriteLayout[] = {
+        {"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0},
+        {"NORMAL", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 12, D3D11_INPUT_PER_VERTEX_DATA, 0},
+        {"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 24, D3D11_INPUT_PER_VERTEX_DATA, 0},
+        {"COLOR", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 32, D3D11_INPUT_PER_VERTEX_DATA, 0},
     };
 
     if (!m_vertexShader.Create(device, kShaderSource, "VSMain", layout,
@@ -472,6 +551,20 @@ bool SceneRenderer::Initialize(Graphics::GraphicsDevice& graphics) {
     }
     if (!m_constantBuffer.Create(device, sizeof(SceneConstants))) {
         return false;
+    }
+    // スキニング用バッファ（ボーンパレットは毎フレーム書き換える動的バッファ）。
+    if (!m_bonePaletteBuffer.CreateDynamic(device, sizeof(float) * 4, 8192) ||
+        !m_boneNormalPaletteBuffer.CreateDynamic(device, sizeof(float) * 4, 8192)) {
+        return false;
+    }
+    {
+        // モーフを持たないメッシュでもSRVが有効になるよう、ダミーを用意する。
+        const MorphEntryGpu dummyEntry{};
+        const MorphRangeGpu dummyRange{};
+        if (!m_dummyMorphEntries.Create(device, &dummyEntry, sizeof(MorphEntryGpu), 1) ||
+            !m_dummyMorphRanges.Create(device, &dummyRange, sizeof(MorphRangeGpu), 1)) {
+            return false;
+        }
     }
     if (!CreateCubeMesh(graphics, m_cubeMesh.vertexBuffer, m_cubeMesh.indexBuffer)) {
         return false;
@@ -502,8 +595,8 @@ bool SceneRenderer::Initialize(Graphics::GraphicsDevice& graphics) {
                               m_spriteQuadMesh.indexBuffer)) {
         return false;
     }
-    if (!m_spriteVertexShader.Create(device, kSpriteShaderSource, "VSMain", layout,
-                                     static_cast<UINT>(std::size(layout)))) {
+    if (!m_spriteVertexShader.Create(device, kSpriteShaderSource, "VSMain", spriteLayout,
+                                     static_cast<UINT>(std::size(spriteLayout)))) {
         return false;
     }
     if (!m_spritePixelShader.Create(device, kSpriteShaderSource, "PSMain")) {
@@ -656,6 +749,86 @@ int SceneRenderer::SubMeshAlphaMode(Mesh::SubMesh& subMesh, Graphics::Texture& f
 }
 
 
+bool SceneRenderer::PrepareSkinning(const Entity& entity, const Mesh& mesh,
+                                    const AnimationSystem* animation,
+                                    SkinningData& out) const {
+    if (!mesh.skinned) {
+        return false;
+    }
+    // Animatorが無い場合はバインドポーズ（既定モーフウェイトのみ）で描く。
+    AnimatorComponent animator;
+    animator.idleEnabled = false;
+    animator.blinkEnabled = false;
+    float time = 0.0f;
+    float blinkWeight = 0.0f;
+    const std::map<std::string, float>* scriptWeights = nullptr;
+    if (entity.animator) {
+        animator = *entity.animator;
+    }
+    if (animation) {
+        time = animation->GetTime(entity.id);
+        blinkWeight = animation->GetBlinkWeight(entity.id);
+        scriptWeights = animation->GetBlendWeights(entity.id);
+    }
+    ComputeBonePalettes(mesh.skeleton, animator, time, out.palettes, out.normalPalettes);
+    ComputeMorphWeights(mesh.skeleton, animator, blinkWeight, scriptWeights, out.morphWeights);
+    return true;
+}
+
+void SceneRenderer::BindSkinning(const Mesh& mesh, const SkinningData* skinning,
+                                 SceneConstants& constants) {
+    ID3D11DeviceContext* context = m_graphics->GetContext();
+    constants.skinningEnabled = 0.0f;
+    constants.morphEnabled = 0.0f;
+    constants.skinningPadding[0] = 0.0f;
+    constants.skinningPadding[1] = 0.0f;
+    for (Core::Color& weight : constants.morphWeights) {
+        weight = {0.0f, 0.0f, 0.0f, 0.0f};
+    }
+    // SRVは常に有効なバッファをバインドしておく（シェーダ側で分岐して読まない）。
+    m_bonePaletteBuffer.BindVertexShader(context, 1);
+    m_boneNormalPaletteBuffer.BindVertexShader(context, 2);
+    if (mesh.morphEntryCount > 0) {
+        mesh.morphEntries.BindVertexShader(context, 3);
+        mesh.morphRanges.BindVertexShader(context, 4);
+    } else {
+        m_dummyMorphEntries.BindVertexShader(context, 3);
+        m_dummyMorphRanges.BindVertexShader(context, 4);
+    }
+    if (!skinning || !mesh.skinned) {
+        return;
+    }
+    // ボーンパレットを行（float4×4）としてアップロードする。
+    std::vector<float> paletteRows;
+    paletteRows.reserve(skinning->palettes.size() * 16);
+    for (const Core::Mat4& palette : skinning->palettes) {
+        for (int r = 0; r < 4; ++r) {
+            for (int c = 0; c < 4; ++c) {
+                paletteRows.push_back(palette.m[r][c]);
+            }
+        }
+    }
+    m_bonePaletteBuffer.Update(context, paletteRows.data(),
+                               static_cast<std::uint32_t>(paletteRows.size() / 4));
+    paletteRows.clear();
+    for (const Core::Mat4& palette : skinning->normalPalettes) {
+        for (int r = 0; r < 4; ++r) {
+            for (int c = 0; c < 4; ++c) {
+                paletteRows.push_back(palette.m[r][c]);
+            }
+        }
+    }
+    m_boneNormalPaletteBuffer.Update(context, paletteRows.data(),
+                                     static_cast<std::uint32_t>(paletteRows.size() / 4));
+    constants.skinningEnabled = 1.0f;
+    constants.morphEnabled = mesh.morphEntryCount > 0 ? 1.0f : 0.0f;
+    const std::size_t weightCount = std::min<std::size_t>(skinning->morphWeights.size(), 512);
+    for (std::size_t i = 0; i < weightCount; ++i) {
+        float* components = &constants.morphWeights[i / 4].r;
+        components[i % 4] = skinning->morphWeights[i];
+    }
+}
+
 void SceneRenderer::DrawSelectionOutline(const std::vector<OutlineItem>& items,
                                          const Core::Mat4& viewProjection,
                                          const Core::Color& color) {
@@ -693,6 +866,7 @@ void SceneRenderer::DrawSelectionOutline(const std::vector<OutlineItem>& items,
         Mesh& mesh = *item.mesh;
         constants.world = item.world;
         constants.mvp = Core::Mat4Multiply(item.world, viewProjection);
+        BindSkinning(mesh, item.hasSkinning ? &item.skinning : nullptr, constants);
         mesh.vertexBuffer.Bind(context);
         mesh.indexBuffer.Bind(context);
         if (item.useSubMeshTextures && !mesh.subMeshes.empty()) {
@@ -756,7 +930,7 @@ void SceneRenderer::DrawSelectionOutline(const std::vector<OutlineItem>& items,
 void SceneRenderer::DrawMesh(Mesh& mesh, const Core::Mat4& world, const Core::Mat4& viewProjection,
                              Graphics::Texture& texture, const Core::Color& tint, float uvRepeat,
                              D3D11_PRIMITIVE_TOPOLOGY topology, bool useSubMeshTextures,
-                             bool transparentPass) {
+                             bool transparentPass, const SkinningData* skinning) {
     ID3D11DeviceContext* context = m_graphics->GetContext();
 
     SceneConstants constants;
@@ -774,6 +948,7 @@ void SceneRenderer::DrawMesh(Mesh& mesh, const Core::Mat4& world, const Core::Ma
     // ライト定数は Render() がシーンから設定した現在値を使う。
     constants.lightDirection = m_lightDirection;
     constants.lightColor = m_lightColor;
+    BindSkinning(mesh, skinning, constants);
     m_constantBuffer.Update(context, &constants, sizeof(constants));
 
     mesh.vertexBuffer.Bind(context);
@@ -1046,7 +1221,8 @@ void SceneRenderer::DrawParticles(const Scene& scene, const ParticleSystem& part
 
 void SceneRenderer::Render(const Scene& scene, const Core::Mat4& view,
                            const Core::Mat4& projection, std::uint32_t selectedId,
-                           bool drawGrid, bool gridOnXY, const ParticleSystem* particles) {
+                           bool drawGrid, bool gridOnXY, const ParticleSystem* particles,
+                           const AnimationSystem* animation) {
     ID3D11DeviceContext* context = m_graphics->GetContext();
 
     const Core::Mat4 viewProjection = Core::Mat4Multiply(view, projection);
@@ -1101,9 +1277,12 @@ void SceneRenderer::Render(const Scene& scene, const Core::Mat4& view,
             // テクスチャ未指定時はモデル側のサブメッシュ毎テクスチャを使う。
             useSubMeshTextures = true;
         }
+        SkinningData skinning;
+        const bool hasSkinning = PrepareSkinning(entity, *mesh, animation, skinning);
         DrawMesh(*mesh, scene.GetWorldMatrix(entity), viewProjection, *texture,
                  entity.meshRenderer->color, entity.meshRenderer->uvRepeat,
-                 D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST, useSubMeshTextures, transparentPass);
+                 D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST, useSubMeshTextures, transparentPass,
+                 hasSkinning ? &skinning : nullptr);
         return useSubMeshTextures && !mesh->subMeshes.empty();
     };
 
@@ -1188,6 +1367,7 @@ void SceneRenderer::Render(const Scene& scene, const Core::Mat4& view,
                 OutlineItem item;
                 item.mesh = mesh;
                 item.world = scene.GetWorldMatrix(entity);
+                item.hasSkinning = PrepareSkinning(entity, *mesh, animation, item.skinning);
                 item.texture = &m_whiteTexture;
                 if (entity.meshRenderer->checkerTexture) {
                     item.texture = &m_checkerTexture;
@@ -1333,12 +1513,13 @@ SceneRenderer::Mesh& SceneRenderer::GetModelMesh(const std::string& relativePath
     std::vector<ModelVertex> modelVertices;
     std::vector<std::uint32_t> indices;
     std::vector<ModelSubMesh> modelSubMeshes;
+    ModelSkeleton skeleton;
     const std::string extension =
         std::filesystem::path(relativePath).extension().string();
     const bool isFbx = extension == ".fbx" || extension == ".FBX";
     const bool loaded =
         isFbx ? LoadFbxModel(ResolveAssetPath(relativePath), modelVertices, indices,
-                             modelSubMeshes)
+                             modelSubMeshes, skeleton)
               : LoadObjModel(ResolveAssetPath(relativePath), modelVertices, indices);
     if (!loaded) {
         Core::LogError("Model load failed: " + relativePath);
@@ -1348,13 +1529,74 @@ SceneRenderer::Mesh& SceneRenderer::GetModelMesh(const std::string& relativePath
     std::vector<Vertex> vertices;
     vertices.reserve(modelVertices.size());
     for (const ModelVertex& v : modelVertices) {
-        vertices.push_back({v.position, v.normal, v.uv, v.color});
+        Vertex vertex;
+        vertex.position = v.position;
+        vertex.normal = v.normal;
+        vertex.uv = v.uv;
+        vertex.color = v.color;
+        for (int b = 0; b < 4; ++b) {
+            vertex.boneIndices[b] = v.boneIndices[b];
+            vertex.boneWeights[b] = v.boneWeights[b];
+        }
+        vertices.push_back(vertex);
     }
     Mesh mesh;
     if (!CreateMesh(*m_graphics, vertices, indices, mesh.vertexBuffer, mesh.indexBuffer)) {
         Core::LogError("Model buffer creation failed: " + relativePath);
         m_failedAssets.insert(relativePath);
         return m_cubeMesh;
+    }
+    // 骨格とブレンドシェイプをGPU用バッファへ変換する。
+    mesh.skeleton = std::move(skeleton);
+    mesh.skinned = mesh.skeleton.HasSkin() || !mesh.skeleton.blendShapes.empty();
+    if (mesh.skeleton.blendShapes.size() > 512) {
+        Core::LogError("Model has too many blend shapes (GPU limit 512): " + relativePath);
+    }
+    {
+        std::vector<MorphRangeGpu> ranges(vertices.size(), MorphRangeGpu{0, 0});
+        for (const ModelBlendShapeChannel& channel : mesh.skeleton.blendShapes) {
+            for (const ModelBlendShapeChannel::Entry& entry : channel.entries) {
+                if (entry.vertex < ranges.size()) {
+                    ranges[entry.vertex].count++;
+                }
+            }
+        }
+        std::uint32_t running = 0;
+        for (MorphRangeGpu& range : ranges) {
+            range.start = running;
+            running += range.count;
+            range.count = 0; // 書き込み位置として再利用し、後で個数に戻す
+        }
+        std::vector<MorphEntryGpu> entries(running);
+        for (std::size_t c = 0; c < mesh.skeleton.blendShapes.size(); ++c) {
+            for (const ModelBlendShapeChannel::Entry& entry :
+                 mesh.skeleton.blendShapes[c].entries) {
+                if (entry.vertex >= ranges.size()) {
+                    continue;
+                }
+                MorphRangeGpu& range = ranges[entry.vertex];
+                MorphEntryGpu& gpu = entries[range.start + range.count++];
+                gpu.channel = static_cast<std::uint32_t>(c);
+                gpu.positionOffset[0] = entry.positionOffset.x;
+                gpu.positionOffset[1] = entry.positionOffset.y;
+                gpu.positionOffset[2] = entry.positionOffset.z;
+                gpu.normalOffset[0] = entry.normalOffset.x;
+                gpu.normalOffset[1] = entry.normalOffset.y;
+                gpu.normalOffset[2] = entry.normalOffset.z;
+                gpu.padding = 0.0f;
+            }
+        }
+        mesh.morphEntryCount = static_cast<std::uint32_t>(entries.size());
+        if (mesh.morphEntryCount > 0) {
+            if (!mesh.morphEntries.Create(m_graphics->GetDevice(), entries.data(),
+                                          sizeof(MorphEntryGpu), mesh.morphEntryCount) ||
+                !mesh.morphRanges.Create(m_graphics->GetDevice(), ranges.data(),
+                                         sizeof(MorphRangeGpu),
+                                         static_cast<std::uint32_t>(ranges.size()))) {
+                Core::LogError("Morph buffer creation failed: " + relativePath);
+                mesh.morphEntryCount = 0;
+            }
+        }
     }
     // サブメッシュごとにテクスチャを解決する（埋め込み優先、次にモデルと同じフォルダのファイル）。
     for (const ModelSubMesh& modelSubMesh : modelSubMeshes) {

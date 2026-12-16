@@ -37,6 +37,27 @@ private:
     std::uint32_t m_count = 0;
 };
 
+// 構造化バッファ（シェーダから StructuredBuffer として読む）。
+// ボーンパレットやモーフデータなど、定数バッファに収まらない配列に使う。
+class StructuredBuffer {
+public:
+    // 静的バッファ（初期データ付き）。
+    bool Create(ID3D11Device* device, const void* data, std::uint32_t stride,
+                std::uint32_t count);
+    // 毎フレーム書き換える動的バッファ。
+    bool CreateDynamic(ID3D11Device* device, std::uint32_t stride, std::uint32_t capacity);
+    void Update(ID3D11DeviceContext* context, const void* data, std::uint32_t count);
+    void BindVertexShader(ID3D11DeviceContext* context, std::uint32_t slot) const;
+    std::uint32_t GetCount() const { return m_count; }
+
+private:
+    Microsoft::WRL::ComPtr<ID3D11Buffer> m_buffer;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> m_view;
+    std::uint32_t m_stride = 0;
+    std::uint32_t m_count = 0;
+    std::uint32_t m_capacity = 0;
+};
+
 // 定数バッファ。毎フレーム書き換える用途のため動的バッファとして作る。
 class ConstantBuffer {
 public:

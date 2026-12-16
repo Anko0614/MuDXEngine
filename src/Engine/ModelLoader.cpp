@@ -1,14 +1,18 @@
 #include "ModelLoader.h"
 
+#include <algorithm>
+#include <array>
 #include <filesystem>
 #include <fstream>
 #include <cctype>
 #include <cstring>
 #include <map>
+#include <set>
 #include <unordered_map>
 #include <sstream>
 #include <string>
 #include <tuple>
+#include <utility>
 
 #include "../Core/Log.h"
 
@@ -221,26 +225,49 @@ std::string WideToUtf8(const std::wstring& wide) {
 
 struct VertexKey {
     std::uint32_t px, py, pz, nx, ny, nz, u, v, cr, cg, cb;
+    std::uint32_t boneIndices[4];
+    std::uint32_t boneWeightBits[4];
+    std::uint32_t sourceNode;     // 由来メッシュノード（ブレンドシェイプ対応付け用）
+    std::uint32_t sourcePosition; // 由来の位置インデックス
     bool operator==(const VertexKey& other) const {
-        return px == other.px && py == other.py && pz == other.pz && nx == other.nx &&
-               ny == other.ny && nz == other.nz && u == other.u && v == other.v &&
-               cr == other.cr && cg == other.cg && cb == other.cb;
+        if (px != other.px || py != other.py || pz != other.pz || nx != other.nx ||
+            ny != other.ny || nz != other.nz || u != other.u || v != other.v ||
+            cr != other.cr || cg != other.cg || cb != other.cb ||
+            sourceNode != other.sourceNode || sourcePosition != other.sourcePosition) {
+            return false;
+        }
+        for (int i = 0; i < 4; ++i) {
+            if (boneIndices[i] != other.boneIndices[i] ||
+                boneWeightBits[i] != other.boneWeightBits[i]) {
+                return false;
+            }
+        }
+        return true;
     }
 };
 
 struct VertexKeyHash {
     std::size_t operator()(const VertexKey& key) const {
         std::size_t hash = key.px * 2654435761u;
-        hash ^= key.py * 40503u + (hash << 6) + (hash >> 2);
-        hash ^= key.pz * 2654435761u + (hash << 6) + (hash >> 2);
-        hash ^= key.nx * 40503u + (hash << 6) + (hash >> 2);
-        hash ^= key.ny * 2654435761u + (hash << 6) + (hash >> 2);
-        hash ^= key.nz * 40503u + (hash << 6) + (hash >> 2);
-        hash ^= key.u * 2654435761u + (hash << 6) + (hash >> 2);
-        hash ^= key.v * 40503u + (hash << 6) + (hash >> 2);
-        hash ^= key.cr * 2654435761u + (hash << 6) + (hash >> 2);
-        hash ^= key.cg * 40503u + (hash << 6) + (hash >> 2);
-        hash ^= key.cb * 2654435761u + (hash << 6) + (hash >> 2);
+        const auto mix = [&hash](std::uint32_t value) {
+            hash ^= value * 2654435761u + (hash << 6) + (hash >> 2);
+        };
+        mix(key.py);
+        mix(key.pz);
+        mix(key.nx);
+        mix(key.ny);
+        mix(key.nz);
+        mix(key.u);
+        mix(key.v);
+        mix(key.cr);
+        mix(key.cg);
+        mix(key.cb);
+        for (int i = 0; i < 4; ++i) {
+            mix(key.boneIndices[i]);
+            mix(key.boneWeightBits[i]);
+        }
+        mix(key.sourceNode);
+        mix(key.sourcePosition);
         return hash;
     }
 };
@@ -255,8 +282,9 @@ std::uint32_t FloatBits(float value) {
 
 bool LoadFbxModel(const std::wstring& path, std::vector<ModelVertex>& outVertices,
                   std::vector<std::uint32_t>& outIndices,
-                  std::vector<ModelSubMesh>& outSubMeshes) {
+                  std::vector<ModelSubMesh>& outSubMeshes, ModelSkeleton& outSkeleton) {
     outSubMeshes.clear();
+    outSkeleton = ModelSkeleton{};
 
     // ファイルをメモリへ読み込み、ufbxで解析する（日本語パスでも開けるよう自前で読む）。
     std::ifstream stream{std::filesystem::path(path), std::ios::binary};
@@ -285,6 +313,19 @@ bool LoadFbxModel(const std::wstring& path, std::vector<ModelVertex>& outVertice
         Core::LogError(std::string("LoadFbxModel: ") + error.description.data);
         return false;
     }
+
+    // ufbxの行列（3x4アフィン）をエンジンのMat4（行ベクトル方式）へ変換する。
+    // ufbxは r.x = m00*x + m01*y + m02*z + m03 の形なので、
+    // Mat4.m[i][j] = cols[i].v[j] と置くと Mat4TransformPoint と一致する。
+    const auto toMat4 = [](const ufbx_matrix& m) {
+        Core::Mat4 result{};
+        for (int i = 0; i < 4; ++i) {
+            for (int j = 0; j < 3; ++j) {
+                result.m[i][j] = static_cast<float>(m.cols[i].v[j]);
+            }
+        }
+        return result;
+    };
 
     // マテリアルのテクスチャ情報を取り出す。
     const auto materialTexture = [](const ufbx_material* material) {
@@ -348,25 +389,131 @@ bool LoadFbxModel(const std::wstring& path, std::vector<ModelVertex>& outVertice
         return name.find("alpha") != std::string::npos;
     };
 
+    // ---- 骨格の構築 ----
+    // スキンクラスタが参照するボーンノードとその祖先を集める。
+    std::vector<const ufbx_node*> boneNodes;
+    {
+        std::set<const ufbx_node*> collected;
+        for (std::size_t n = 0; n < scene->nodes.count; ++n) {
+            const ufbx_mesh* mesh = scene->nodes.data[n]->mesh;
+            if (mesh == nullptr || mesh->skin_deformers.count == 0) {
+                continue;
+            }
+            const ufbx_skin_deformer* skin = mesh->skin_deformers.data[0];
+            for (std::size_t c = 0; c < skin->clusters.count; ++c) {
+                const ufbx_node* boneNode = skin->clusters.data[c]->bone_node;
+                for (const ufbx_node* cursor = boneNode; cursor != nullptr;
+                     cursor = cursor->parent) {
+                    if (!collected.insert(cursor).second) {
+                        break;
+                    }
+                    boneNodes.push_back(cursor);
+                }
+            }
+        }
+        // 親が子より前に来るよう深さ順に並べる。
+        const auto depthOf = [](const ufbx_node* node) {
+            int depth = 0;
+            for (const ufbx_node* cursor = node->parent; cursor != nullptr;
+                 cursor = cursor->parent) {
+                ++depth;
+            }
+            return depth;
+        };
+        std::sort(boneNodes.begin(), boneNodes.end(),
+                  [&](const ufbx_node* a, const ufbx_node* b) {
+                      const int depthA = depthOf(a);
+                      const int depthB = depthOf(b);
+                      if (depthA != depthB) {
+                          return depthA < depthB;
+                      }
+                      return a->typed_id < b->typed_id;
+                  });
+    }
+    std::unordered_map<const ufbx_node*, int> boneIndexOf;
+    std::vector<bool> boneHasClusterInverseBind;
+    for (const ufbx_node* node : boneNodes) {
+        ModelBone bone;
+        bone.name.assign(node->name.data, node->name.length);
+        bone.bindWorld = toMat4(node->node_to_world);
+        const auto parentIt = node->parent ? boneIndexOf.find(node->parent) : boneIndexOf.end();
+        bone.parent = parentIt != boneIndexOf.end() ? parentIt->second : -1;
+        bone.bindLocal = bone.parent >= 0 ? toMat4(node->node_to_parent) : bone.bindWorld;
+        bone.inverseBind = Core::Mat4Inverse(bone.bindWorld);
+        boneIndexOf[node] = static_cast<int>(outSkeleton.bones.size());
+        outSkeleton.bones.push_back(std::move(bone));
+        boneHasClusterInverseBind.push_back(false);
+    }
+    const bool hasSkeleton = !outSkeleton.bones.empty();
+
+    // メッシュノードの最も近い骨格祖先ボーン（スキン無しメッシュの追従先）。
+    const auto nearestBoneOf = [&](const ufbx_node* node) -> int {
+        for (const ufbx_node* cursor = node; cursor != nullptr; cursor = cursor->parent) {
+            const auto it = boneIndexOf.find(cursor);
+            if (it != boneIndexOf.end()) {
+                return it->second;
+            }
+        }
+        return -1;
+    };
+
     outVertices.clear();
     outIndices.clear();
     std::unordered_map<VertexKey, std::uint32_t, VertexKeyHash> vertexCache;
+    // 出力頂点ごとの由来（ノードtyped_id << 32 | 位置インデックス）。
+    std::vector<std::uint64_t> vertexSources;
 
-    const auto getVertexIndex = [&](const ModelVertex& vertex) -> std::uint32_t {
-        const VertexKey key{FloatBits(vertex.position.x), FloatBits(vertex.position.y),
-                            FloatBits(vertex.position.z), FloatBits(vertex.normal.x),
-                            FloatBits(vertex.normal.y),   FloatBits(vertex.normal.z),
-                            FloatBits(vertex.uv.x),       FloatBits(vertex.uv.y),
-                            FloatBits(vertex.color.r),    FloatBits(vertex.color.g),
-                            FloatBits(vertex.color.b)};
+    const auto getVertexIndex = [&](const ModelVertex& vertex, std::uint32_t sourceNode,
+                                    std::uint32_t sourcePosition) -> std::uint32_t {
+        VertexKey key{};
+        key.px = FloatBits(vertex.position.x);
+        key.py = FloatBits(vertex.position.y);
+        key.pz = FloatBits(vertex.position.z);
+        key.nx = FloatBits(vertex.normal.x);
+        key.ny = FloatBits(vertex.normal.y);
+        key.nz = FloatBits(vertex.normal.z);
+        key.u = FloatBits(vertex.uv.x);
+        key.v = FloatBits(vertex.uv.y);
+        key.cr = FloatBits(vertex.color.r);
+        key.cg = FloatBits(vertex.color.g);
+        key.cb = FloatBits(vertex.color.b);
+        for (int i = 0; i < 4; ++i) {
+            key.boneIndices[i] = vertex.boneIndices[i];
+            key.boneWeightBits[i] = FloatBits(vertex.boneWeights[i]);
+        }
+        key.sourceNode = sourceNode;
+        key.sourcePosition = sourcePosition;
         const auto it = vertexCache.find(key);
         if (it != vertexCache.end()) {
             return it->second;
         }
         const std::uint32_t index = static_cast<std::uint32_t>(outVertices.size());
         outVertices.push_back(vertex);
+        vertexSources.push_back((static_cast<std::uint64_t>(sourceNode) << 32) | sourcePosition);
         vertexCache[key] = index;
         return index;
+    };
+
+    // ブレンドシェイプの蓄積（チャンネル名で統合し、由来頂点ごとにオフセットを集める）。
+    struct BlendAccum {
+        float defaultWeight = 0.0f;
+        // 由来キー → モデル空間のオフセット（位置・法線）
+        std::unordered_map<std::uint64_t, std::pair<Core::Vec3, Core::Vec3>> offsets;
+    };
+    std::vector<BlendAccum> blendAccums;
+    std::vector<std::string> blendNames;
+    std::unordered_map<std::string, std::size_t> blendIndexOf;
+    const auto blendChannelFor = [&](const std::string& name, float defaultWeight) -> BlendAccum& {
+        const auto it = blendIndexOf.find(name);
+        if (it != blendIndexOf.end()) {
+            return blendAccums[it->second];
+        }
+        blendIndexOf[name] = blendAccums.size();
+        blendNames.push_back(name);
+        BlendAccum accum;
+        accum.defaultWeight = defaultWeight;
+        blendAccums.push_back(std::move(accum));
+        return blendAccums.back();
     };
 
     // マテリアルごとにインデックスを集め、サブメッシュとして並べる。
@@ -391,45 +538,50 @@ bool LoadFbxModel(const std::wstring& path, std::vector<ModelVertex>& outVertice
         if (mesh == nullptr) {
             continue;
         }
-        const ufbx_matrix normalMatrix = ufbx_matrix_for_normals(&node->geometry_to_world);
+        const Core::Mat4 geometryToWorld = toMat4(node->geometry_to_world);
+        const Core::Mat4 geometryNormalMatrix = Core::Mat4NormalMatrix(geometryToWorld);
         const bool hasUv = mesh->vertex_uv.exists;
         const bool hasVertexColor = mesh->vertex_color.exists;
         const ufbx_skin_deformer* skin =
             mesh->skin_deformers.count > 0 ? mesh->skin_deformers.data[0] : nullptr;
 
-        // ブレンドシェイプの静的ウェイトを頂点（位置インデックス）ごとに集める。
-        std::unordered_map<std::uint32_t, ufbx_vec3> blendOffsets;
-        for (std::size_t d = 0; d < mesh->blend_deformers.count; ++d) {
-            const ufbx_blend_deformer* deformer = mesh->blend_deformers.data[d];
-            for (std::size_t c = 0; c < deformer->channels.count; ++c) {
-                const ufbx_blend_channel* channel = deformer->channels.data[c];
-                if (channel->weight <= 0.0 || channel->target_shape == nullptr) {
+        // クラスタから inverseBind を決める（最初に参照したメッシュ基準）。
+        // palette(bind) = inverseBind × bindWorld = inv(geometryToWorld) × cluster.geometry_to_world
+        // となり、従来のバインドポーズ焼き込みと一致する。
+        if (skin != nullptr) {
+            const Core::Mat4 inverseGeometry = Core::Mat4Inverse(geometryToWorld);
+            for (std::size_t c = 0; c < skin->clusters.count; ++c) {
+                const ufbx_skin_cluster* cluster = skin->clusters.data[c];
+                if (cluster->bone_node == nullptr) {
                     continue;
                 }
-                const ufbx_blend_shape* shape = channel->target_shape;
-                const double weight = channel->weight > 1.0 ? 1.0 : channel->weight;
-                for (std::size_t o = 0; o < shape->num_offsets; ++o) {
-                    const std::uint32_t vertexIndex = shape->offset_vertices.data[o];
-                    if (vertexIndex >= mesh->num_vertices) {
-                        continue;
-                    }
-                    ufbx_vec3& offset = blendOffsets[vertexIndex];
-                    offset.x += shape->position_offsets.data[o].x * weight;
-                    offset.y += shape->position_offsets.data[o].y * weight;
-                    offset.z += shape->position_offsets.data[o].z * weight;
+                const auto boneIt = boneIndexOf.find(cluster->bone_node);
+                if (boneIt == boneIndexOf.end() || boneHasClusterInverseBind[boneIt->second]) {
+                    continue;
                 }
+                ModelBone& bone = outSkeleton.bones[boneIt->second];
+                bone.inverseBind = Core::Mat4Multiply(
+                    Core::Mat4Multiply(inverseGeometry, toMat4(cluster->geometry_to_world)),
+                    Core::Mat4Inverse(bone.bindWorld));
+                boneHasClusterInverseBind[boneIt->second] = true;
             }
         }
 
-        // スキニング行列を位置インデックスごとに計算する（バインドポーズ評価）。
-        std::unordered_map<std::uint32_t, ufbx_matrix> skinMatrices;
-        const auto skinMatrixFor = [&](std::uint32_t positionIndex) -> const ufbx_matrix& {
-            const auto it = skinMatrices.find(positionIndex);
-            if (it != skinMatrices.end()) {
+        // 位置インデックスごとのボーンウェイト（上位4本、正規化）を求める。
+        const int fallbackBone = hasSkeleton ? nearestBoneOf(node) : -1;
+        std::unordered_map<std::uint32_t, std::pair<std::array<std::uint32_t, 4>,
+                                                     std::array<float, 4>>>
+            boneWeightsCache;
+        const auto boneWeightsFor =
+            [&](std::uint32_t positionIndex) -> const std::pair<std::array<std::uint32_t, 4>,
+                                                                 std::array<float, 4>>& {
+            const auto it = boneWeightsCache.find(positionIndex);
+            if (it != boneWeightsCache.end()) {
                 return it->second;
             }
-            ufbx_matrix blended = {};
-            double totalWeight = 0.0;
+            std::pair<std::array<std::uint32_t, 4>, std::array<float, 4>> result{
+                {0, 0, 0, 0}, {0.0f, 0.0f, 0.0f, 0.0f}};
+            std::vector<std::pair<float, std::uint32_t>> weights;
             if (skin != nullptr && positionIndex < skin->vertices.count) {
                 const ufbx_skin_vertex& skinVertex = skin->vertices.data[positionIndex];
                 for (std::uint32_t w = 0; w < skinVertex.num_weights; ++w) {
@@ -438,27 +590,77 @@ bool LoadFbxModel(const std::wstring& path, std::vector<ModelVertex>& outVertice
                     if (weight.cluster_index >= skin->clusters.count || weight.weight <= 0.0) {
                         continue;
                     }
-                    const ufbx_matrix& m =
-                        skin->clusters.data[weight.cluster_index]->geometry_to_world;
-                    for (int r = 0; r < 3; ++r) {
-                        for (int c = 0; c < 4; ++c) {
-                            blended.cols[c].v[r] += m.cols[c].v[r] * weight.weight;
-                        }
+                    const ufbx_node* boneNode =
+                        skin->clusters.data[weight.cluster_index]->bone_node;
+                    if (boneNode == nullptr) {
+                        continue;
                     }
-                    totalWeight += weight.weight;
+                    const auto boneIt = boneIndexOf.find(boneNode);
+                    if (boneIt == boneIndexOf.end()) {
+                        continue;
+                    }
+                    weights.emplace_back(static_cast<float>(weight.weight),
+                                         static_cast<std::uint32_t>(boneIt->second));
                 }
             }
-            if (totalWeight > 0.0) {
-                for (int r = 0; r < 3; ++r) {
-                    for (int c = 0; c < 4; ++c) {
-                        blended.cols[c].v[r] /= totalWeight;
-                    }
-                }
-            } else {
-                blended = node->geometry_to_world;
+            if (weights.empty() && fallbackBone >= 0) {
+                weights.emplace_back(1.0f, static_cast<std::uint32_t>(fallbackBone));
             }
-            return skinMatrices.emplace(positionIndex, blended).first->second;
+            std::sort(weights.begin(), weights.end(),
+                      [](const auto& a, const auto& b) { return a.first > b.first; });
+            float total = 0.0f;
+            const std::size_t take = std::min<std::size_t>(weights.size(), 4);
+            for (std::size_t i = 0; i < take; ++i) {
+                total += weights[i].first;
+            }
+            if (total > 0.0f) {
+                for (std::size_t i = 0; i < take; ++i) {
+                    result.first[i] = weights[i].second;
+                    result.second[i] = weights[i].first / total;
+                }
+            }
+            return boneWeightsCache.emplace(positionIndex, result).first->second;
         };
+
+        // ブレンドシェイプのオフセットをモデル空間で蓄積する。
+        for (std::size_t d = 0; d < mesh->blend_deformers.count; ++d) {
+            const ufbx_blend_deformer* deformer = mesh->blend_deformers.data[d];
+            for (std::size_t c = 0; c < deformer->channels.count; ++c) {
+                const ufbx_blend_channel* channel = deformer->channels.data[c];
+                if (channel->target_shape == nullptr) {
+                    continue;
+                }
+                const std::string name(channel->name.data, channel->name.length);
+                const float defaultWeight = static_cast<float>(
+                    channel->weight < 0.0 ? 0.0 : (channel->weight > 1.0 ? 1.0 : channel->weight));
+                BlendAccum& accum = blendChannelFor(name, defaultWeight);
+                const ufbx_blend_shape* shape = channel->target_shape;
+                for (std::size_t o = 0; o < shape->num_offsets; ++o) {
+                    const std::uint32_t vertexIndex = shape->offset_vertices.data[o];
+                    if (vertexIndex >= mesh->num_vertices) {
+                        continue;
+                    }
+                    const ufbx_vec3& posOffset = shape->position_offsets.data[o];
+                    Core::Vec3 normalOffset{};
+                    if (o < shape->normal_offsets.count) {
+                        const ufbx_vec3& nrmOffset = shape->normal_offsets.data[o];
+                        normalOffset = Core::Mat4TransformDirection(
+                            geometryNormalMatrix,
+                            {static_cast<float>(nrmOffset.x), static_cast<float>(nrmOffset.y),
+                             static_cast<float>(nrmOffset.z)});
+                    }
+                    const std::uint64_t key =
+                        (static_cast<std::uint64_t>(node->typed_id) << 32) | vertexIndex;
+                    auto& entry = accum.offsets[key];
+                    const Core::Vec3 modelOffset = Core::Mat4TransformDirection(
+                        geometryToWorld,
+                        {static_cast<float>(posOffset.x), static_cast<float>(posOffset.y),
+                         static_cast<float>(posOffset.z)});
+                    entry.first = entry.first + modelOffset;
+                    entry.second = entry.second + normalOffset;
+                }
+            }
+        }
 
         // マテリアルパートごとに面を処理する（パートが無い場合は全体を1つとして扱う）。
         const std::size_t partCount = mesh->material_parts.count > 0 ? mesh->material_parts.count : 1;
@@ -481,30 +683,22 @@ bool LoadFbxModel(const std::wstring& path, std::vector<ModelVertex>& outVertice
                         triIndices[triBase + (i % 3 == 0 ? 0 : (i % 3 == 1 ? 2 : 1))];
                     const std::uint32_t positionIndex =
                         static_cast<std::uint32_t>(mesh->vertex_position.indices.data[vertexIndex]);
-                    ufbx_vec3 localPosition =
+                    const ufbx_vec3 localPosition =
                         ufbx_get_vertex_vec3(&mesh->vertex_position, vertexIndex);
-                    const auto blendIt = blendOffsets.find(positionIndex);
-                    if (blendIt != blendOffsets.end()) {
-                        localPosition.x += blendIt->second.x;
-                        localPosition.y += blendIt->second.y;
-                        localPosition.z += blendIt->second.z;
-                    }
-                    const ufbx_matrix& vertexMatrix =
-                        skin != nullptr ? skinMatrixFor(positionIndex) : node->geometry_to_world;
-                    const ufbx_matrix vertexNormalMatrix =
-                        skin != nullptr ? ufbx_matrix_for_normals(&vertexMatrix) : normalMatrix;
-                    const ufbx_vec3 position =
-                        ufbx_transform_position(&vertexMatrix, localPosition);
-                    const ufbx_vec3 normal = ufbx_transform_direction(
-                        &vertexNormalMatrix,
-                        ufbx_get_vertex_vec3(&mesh->vertex_normal, vertexIndex));
+                    const ufbx_vec3 localNormal =
+                        ufbx_get_vertex_vec3(&mesh->vertex_normal, vertexIndex);
                     ModelVertex vertex;
-                    vertex.position = {static_cast<float>(position.x),
-                                       static_cast<float>(position.y),
-                                       static_cast<float>(position.z)};
-                    vertex.normal = Core::Vec3{static_cast<float>(normal.x),
-                                               static_cast<float>(normal.y),
-                                               static_cast<float>(normal.z)}
+                    // 頂点はバインドポーズのモデル空間で保持する（変形は描画時スキニング）。
+                    vertex.position = Core::Mat4TransformPoint(
+                        geometryToWorld,
+                        {static_cast<float>(localPosition.x),
+                         static_cast<float>(localPosition.y),
+                         static_cast<float>(localPosition.z)});
+                    vertex.normal = Core::Mat4TransformDirection(
+                                        geometryNormalMatrix,
+                                        {static_cast<float>(localNormal.x),
+                                         static_cast<float>(localNormal.y),
+                                         static_cast<float>(localNormal.z)})
                                         .Normalized();
                     if (hasUv) {
                         const ufbx_vec2 uv = ufbx_get_vertex_vec2(&mesh->vertex_uv, vertexIndex);
@@ -519,7 +713,13 @@ bool LoadFbxModel(const std::wstring& path, std::vector<ModelVertex>& outVertice
                         vertex.color.b *= static_cast<float>(vc.z);
                         vertex.color.a *= static_cast<float>(vc.w);
                     }
-                    group.indices.push_back(getVertexIndex(vertex));
+                    const auto& boneWeights = boneWeightsFor(positionIndex);
+                    for (int b = 0; b < 4; ++b) {
+                        vertex.boneIndices[b] = boneWeights.first[b];
+                        vertex.boneWeights[b] = boneWeights.second[b];
+                    }
+                    group.indices.push_back(
+                        getVertexIndex(vertex, node->typed_id, positionIndex));
                 }
             };
 
@@ -550,6 +750,36 @@ bool LoadFbxModel(const std::wstring& path, std::vector<ModelVertex>& outVertice
         outIndices.insert(outIndices.end(), group.indices.begin(), group.indices.end());
     }
 
+    // ブレンドシェイプを出力頂点へ対応付ける（同じ由来の頂点すべてに付ける）。
+    if (!blendAccums.empty()) {
+        std::unordered_map<std::uint64_t, std::vector<std::uint32_t>> verticesBySource;
+        for (std::uint32_t i = 0; i < vertexSources.size(); ++i) {
+            verticesBySource[vertexSources[i]].push_back(i);
+        }
+        for (std::size_t c = 0; c < blendAccums.size(); ++c) {
+            ModelBlendShapeChannel channel;
+            channel.name = blendNames[c];
+            channel.defaultWeight = blendAccums[c].defaultWeight;
+            for (const auto& [sourceKey, offsets] : blendAccums[c].offsets) {
+                const auto it = verticesBySource.find(sourceKey);
+                if (it == verticesBySource.end()) {
+                    continue;
+                }
+                if (offsets.first.Length() <= 0.0f && offsets.second.Length() <= 0.0f) {
+                    continue;
+                }
+                for (const std::uint32_t vertexIndex : it->second) {
+                    ModelBlendShapeChannel::Entry entry;
+                    entry.vertex = vertexIndex;
+                    entry.positionOffset = offsets.first;
+                    entry.normalOffset = offsets.second;
+                    channel.entries.push_back(entry);
+                }
+            }
+            outSkeleton.blendShapes.push_back(std::move(channel));
+        }
+    }
+
     ufbx_free_scene(scene);
 
     if (outVertices.empty() || outIndices.empty()) {
@@ -557,7 +787,9 @@ bool LoadFbxModel(const std::wstring& path, std::vector<ModelVertex>& outVertice
         return false;
     }
     Core::LogInfo("LoadFbxModel: loaded " + std::to_string(outVertices.size()) + " vertices, " +
-                  std::to_string(outSubMeshes.size()) + " submeshes");
+                  std::to_string(outSubMeshes.size()) + " submeshes, " +
+                  std::to_string(outSkeleton.bones.size()) + " bones, " +
+                  std::to_string(outSkeleton.blendShapes.size()) + " blend shapes");
     return true;
 }
 
