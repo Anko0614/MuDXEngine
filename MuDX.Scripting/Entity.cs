@@ -2,6 +2,19 @@ using System.Numerics;
 
 namespace MuDX.Scripting;
 
+/// <summary>ルートモーション（腰ボーンの平行移動）の扱い。</summary>
+public enum RootMotionMode
+{
+    /// <summary>従来動作: ルート移動をボーンにそのまま適用する。</summary>
+    BoneRoot = 0,
+
+    /// <summary>その場再生: 水平移動をクリップ開始位置に固定する（上下動は残る）。</summary>
+    InPlace = 1,
+
+    /// <summary>ルートモーション: 水平移動をエンティティへ適用し、ボーンはその場に固定する。</summary>
+    ApplyToEntity = 2,
+}
+
 /// <summary>
 /// シーン内のエンティティへの参照。
 /// 位置・回転・速度などはネイティブ側の実体を直接読み書きする。
@@ -142,6 +155,16 @@ public sealed class Entity : IEquatable<Entity>
 
     /// <summary>汎用IKチェーンのウェイトを取得する（未定義は0）。</summary>
     public float GetIkChainWeight(string rootBoneName) => Native.GetIkChainWeight(Id, rootBoneName);
+
+    /// <summary>
+    /// ルートモーションの扱い（Animatorが無ければ追加される）。
+    /// InPlaceでその場再生、ApplyToEntityでモーションの移動をエンティティへ適用する。
+    /// </summary>
+    public RootMotionMode RootMotionMode
+    {
+        get => (RootMotionMode)Native.GetRootMotionMode(Id);
+        set => Native.SetRootMotionMode(Id, (int)value);
+    }
 
     /// <summary>テキスト表示の文字列（TextRenderer）。コンポーネントが無ければ追加される。</summary>
     public string Text

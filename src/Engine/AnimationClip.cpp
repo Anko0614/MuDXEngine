@@ -494,6 +494,44 @@ void EvaluateRetargetedPose(const ModelSkeleton& model, const MotionData& motion
     }
 }
 
+bool EvaluateRootPosition(const ModelSkeleton& model, const MotionData& motion,
+                          const RetargetMap& map, const AnimationClipData& clip, float time,
+                          Core::Vec3& outPosition, int& outModelBone) {
+    outModelBone = -1;
+    const RetargetEntry* rootEntry = nullptr;
+    for (const RetargetEntry& entry : map.entries) {
+        if (entry.isRoot && !entry.motionBones.empty()) {
+            rootEntry = &entry;
+            break;
+        }
+    }
+    if (!rootEntry || rootEntry->modelBone < 0 ||
+        rootEntry->modelBone >= static_cast<int>(model.bones.size())) {
+        return false;
+    }
+    outModelBone = rootEntry->modelBone;
+    const int motionBone = rootEntry->motionBones.back();
+    const MotionSkeleton::Bone& motionBoneData = motion.skeleton.bones[motionBone];
+    Core::Mat4 motionWorld = motionBoneData.restWorld;
+    for (const AnimationBoneTrack& track : clip.tracks) {
+        if (track.bone == motionBone) {
+            motionWorld = clip.SampleWorld(track, time);
+            break;
+        }
+    }
+    // EvaluateRetargetedPose のルート処理と同じデルタ転送でワールド位置を求める。
+    const Core::Mat4 delta =
+        Core::Mat4Multiply(Core::Mat4Inverse(motionBoneData.restWorld), motionWorld);
+    Core::Mat4 scaledDelta = delta;
+    scaledDelta.m[3][0] *= map.rootHeightRatio;
+    scaledDelta.m[3][1] *= map.rootHeightRatio;
+    scaledDelta.m[3][2] *= map.rootHeightRatio;
+    const Core::Mat4 world =
+        Core::Mat4Multiply(model.bones[outModelBone].bindWorld, scaledDelta);
+    outPosition = {world.m[3][0], world.m[3][1], world.m[3][2]};
+    return true;
+}
+
 void BlendPoses(const std::vector<BonePose>& a, const std::vector<BonePose>& b, float weight,
                 std::vector<BonePose>& out) {
     const std::size_t count = std::min(a.size(), b.size());

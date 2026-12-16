@@ -160,6 +160,13 @@ struct AnimatorParameter {
     bool defaultBool = false;  // Bool型の既定値
 };
 
+// ルートモーション（腰ボーンの平行移動）の扱い。
+enum class RootMotionMode {
+    BoneRoot = 0,      // 従来動作: ルート移動をボーンにそのまま適用する
+    InPlace = 1,       // その場再生: 水平移動をクリップ開始位置に固定する
+    ApplyToEntity = 2, // ルートモーション: 水平移動をエンティティへ適用する
+};
+
 // ステートマシンのステート1件（クリップ再生の単位）。
 struct AnimationState {
     std::string name;
@@ -167,6 +174,7 @@ struct AnimationState {
     std::string clipName;   // 再生するクリップ名（空なら先頭クリップ）
     float speed = 1.0f;     // 再生速度倍率（AnimatorComponentの速度に掛かる）
     bool loop = true;       // クリップをループ再生するか
+    int rootMotionMode = -1; // ルートモーションの上書き（-1はAnimatorComponentの設定に従う）
 };
 
 // 遷移条件の種類。
@@ -259,8 +267,18 @@ struct AnimatorComponent {
     float footHeightOffset = 0.0f;  // 足ボーンの地面からの高さ（0でバインド姿勢から自動）
     bool footPelvisAdjust = true;   // 両足に合わせて骨盤を下げるか
     std::vector<IkChain> ikChains;  // 汎用2ボーンIKチェーン
+    // ルートモーション（腰の移動）の扱い。既定は従来動作。
+    RootMotionMode rootMotionMode = RootMotionMode::BoneRoot;
+    bool rootMotionKeepY = true; // その場再生時に上下動を残すか（falseで上下も固定）
 
     bool HasStateMachine() const { return !states.empty(); }
+    // ステートの上書きを考慮した実効ルートモーション（state は nullptr 可）。
+    RootMotionMode RootMotionModeFor(const AnimationState* state) const {
+        if (state && state->rootMotionMode >= 0 && state->rootMotionMode <= 2) {
+            return static_cast<RootMotionMode>(state->rootMotionMode);
+        }
+        return rootMotionMode;
+    }
     bool HasSpringBones() const { return springEnabled && !springChains.empty(); }
     bool HasIk() const {
         return lookAtEnabled || footIkEnabled || !ikChains.empty();

@@ -50,6 +50,8 @@ bool PlayerApp::Initialize(Engine::Engine& engine, const std::wstring& baseDirec
     m_scriptSystem.SetAudioSystem(&engine.GetAudio());
     m_scriptSystem.SetParticleSystem(&m_particleSystem);
     m_scriptSystem.SetAnimationSystem(&m_animationSystem);
+    // Playerではルートモーションをエンティティへ適用する。
+    m_animationSystem.SetApplyRootMotionToEntities(true);
     // Playerはコンパイル済み GameScripts.dll を読む（.csのコンパイルはエディタ側で行う）。
     m_scriptSystem.SetMode(Engine::ScriptSystem::Mode::LoadPrebuilt);
 

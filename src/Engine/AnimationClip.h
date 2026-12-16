@@ -109,6 +109,13 @@ void EvaluateRetargetedPose(const ModelSkeleton& model, const MotionData& motion
 // レスト姿勢のポーズを求める（クリップ停止時の戻り先）。
 void EvaluateRestPose(const ModelSkeleton& model, std::vector<BonePose>& outPoses);
 
+// クリップ時刻におけるルート（腰）ボーンのモデル空間位置を求める。
+// EvaluateRetargetedPose のルート処理と同じ計算で、ルートモーション制御に使う。
+// ルートの対応付けが無い場合は false（outModelBone は -1）。
+bool EvaluateRootPosition(const ModelSkeleton& model, const MotionData& motion,
+                          const RetargetMap& map, const AnimationClipData& clip, float time,
+                          Core::Vec3& outPosition, int& outModelBone);
+
 // 2つのポーズを補間する（クロスフェード用）。weight は b の割合（0〜1）。
 void BlendPoses(const std::vector<BonePose>& a, const std::vector<BonePose>& b, float weight,
                 std::vector<BonePose>& out);

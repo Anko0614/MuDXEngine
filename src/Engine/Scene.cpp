@@ -836,7 +836,7 @@ void Scene::StepPhysicsSubstep(
 
 std::string Scene::Serialize() const {
     Json root;
-    root["version"] = 12;
+    root["version"] = 13;
     root["name"] = name;
     root["entities"] = Json::array();
 
@@ -976,6 +976,8 @@ std::string Scene::Serialize() const {
                 {"footRayLength", animator.footRayLength},
                 {"footHeightOffset", animator.footHeightOffset},
                 {"footPelvisAdjust", animator.footPelvisAdjust},
+                {"rootMotionMode", static_cast<int>(animator.rootMotionMode)},
+                {"rootMotionKeepY", animator.rootMotionKeepY},
             };
             if (!animator.ikChains.empty()) {
                 Json ikChains = Json::array();
@@ -1028,13 +1030,17 @@ std::string Scene::Serialize() const {
                 animatorJson["parameters"] = std::move(parameters);
                 Json states = Json::array();
                 for (const AnimationState& state : animator.states) {
-                    states.push_back({
+                    Json stateJson = {
                         {"name", state.name},
                         {"motion", state.motionPath},
                         {"clip", state.clipName},
                         {"speed", state.speed},
                         {"loop", state.loop},
-                    });
+                    };
+                    if (state.rootMotionMode >= 0) {
+                        stateJson["rootMotionMode"] = state.rootMotionMode;
+                    }
+                    states.push_back(std::move(stateJson));
                 }
                 animatorJson["states"] = std::move(states);
                 Json transitions = Json::array();
@@ -1260,6 +1266,8 @@ bool Scene::Deserialize(const std::string& jsonText) {
                                 state.speed = 1.0f;
                             }
                             state.loop = stateJson.value("loop", true);
+                            state.rootMotionMode = std::clamp(
+                                stateJson.value("rootMotionMode", -1), -1, 2);
                             animator.states.push_back(std::move(state));
                         }
                     }
@@ -1401,6 +1409,10 @@ bool Scene::Deserialize(const std::string& jsonText) {
                     if (!std::isfinite(animator.footHeightOffset)) {
                         animator.footHeightOffset = 0.0f;
                     }
+                    animator.rootMotionMode = static_cast<RootMotionMode>(
+                        std::clamp(animatorJson.value("rootMotionMode", 0), 0, 2));
+                    animator.rootMotionKeepY =
+                        animatorJson.value("rootMotionKeepY", true);
                     if (animatorJson.contains("ikChains") &&
                         animatorJson["ikChains"].is_array()) {
                         for (const Json& chainJson : animatorJson["ikChains"]) {

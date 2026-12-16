@@ -28,7 +28,13 @@ public:
     // 全状態を消す（シーン切り替え・Play停止時）。
     void Reset();
     // AnimatorComponent を持つエンティティの時刻とクリップ再生を進める。
-    void Update(const Scene& scene, float deltaTime);
+    // ルートモーション（ApplyToEntity）のエンティティ移動もここで適用する。
+    void Update(Scene& scene, float deltaTime);
+    // ルートモーションをエンティティへ適用するか（Player: 常時、エディタ: Play中のみ。
+    // 編集プレビューでは無効にしてシーンを書き換えない）。
+    void SetApplyRootMotionToEntities(bool enabled) {
+        m_applyRootMotionToEntities = enabled;
+    }
 
     float GetTime(std::uint32_t entityId) const;
     float GetBlinkWeight(std::uint32_t entityId) const;
@@ -92,6 +98,14 @@ public:
                                     Core::Vec3& outPosition) const;
     // スプリング粒子の状態をリセットする（テレポート時など）。
     void ResetSpringBones(std::uint32_t entityId);
+
+    // ルートモーションの実行時操作（C# Entity.RootMotionMode から呼ばれる）。
+    // AnimatorComponent の設定より優先される上書きとして保持する。
+    void SetRootMotionMode(std::uint32_t entityId, RootMotionMode mode);
+    // 実効ルートモーション（上書き＞現在ステート＞Animator設定）。
+    RootMotionMode GetRootMotionMode(std::uint32_t entityId) const;
+    // 直近の ComputePalettes でのルート変位（モデル空間。デバッグ・検証用）。
+    bool GetRootOffset(std::uint32_t entityId, Core::Vec3& outOffset) const;
 
     // クリップ＋アイドル＋クロスフェード＋IK＋スプリングボーン込みで
     // ボーンパレットを計算する。entityWorld はスプリングとIKの
@@ -188,8 +202,17 @@ private:
         // 直近の ComputePalettes でのボーンワールド行列（モデル空間）。
         std::vector<Core::Mat4> lastBoneWorlds;
         const ModelSkeleton* lastSkeleton = nullptr;
+        // ルートモーション実行時（変位はモデル空間、基準はクリップ開始位置）。
+        int rootMotionModeOverride = -1; // -1: 設定に従う、0〜2: C#上書き
+        RootMotionMode fadeFromRootMotionMode = RootMotionMode::BoneRoot; // フェード元のモード
+        Core::Vec3 rootOffset{};         // 現在のルート変位
+        Core::Vec3 prevAppliedOffset{};  // 前回 ComputePalettes 時の適用変位
+        bool rootOffsetValid = false;    // prevAppliedOffset が有効か
+        float prevRootClipTime = 0.0f;   // 前回のクリップ時刻（ループ巻き戻し検出用）
+        Core::Vec3 pendingRootDelta{};   // エンティティへ未適用の水平移動
     };
     mutable std::map<std::uint32_t, State> m_states;
+    bool m_applyRootMotionToEntities = false;
     std::wstring m_assetBaseDirectory;
     mutable std::map<std::string, MotionData> m_motionCache;
     mutable std::set<std::string> m_failedMotions;
@@ -225,6 +248,14 @@ private:
                  const Scene* scene, std::vector<BonePose>& pose) const;
     // IK用キャッシュ（正面方向・主要ボーン・脚チェーン）を構築する。
     void BuildIkCache(State& state, const ModelSkeleton& skeleton) const;
+
+    // ルートモーション: アニメーション確定後のポーズへルート変位の処理を適用する。
+    // モードに応じてボーン側から水平変位を差し引き、ApplyToEntity では
+    // エンティティ移動量を pendingRootDelta へ積む（適用は Update）。
+    void ApplyRootMotion(State& state, const AnimatorComponent& animator,
+                         const ModelSkeleton& skeleton, const std::string& motionPath,
+                         const std::string& clipName, bool playing, bool fading,
+                         std::vector<BonePose>& pose) const;
 };
 
 // 瞬きウェイト（0〜1）を時刻から求める。数秒周期で短く1へ達する。

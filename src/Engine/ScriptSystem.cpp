@@ -96,6 +96,8 @@ struct NativeApiTable {
     int (MUDX_CDECL* GetFootIkEnabled)(std::uint32_t);
     void (MUDX_CDECL* SetIkChainWeight)(std::uint32_t, const char*, float);
     float (MUDX_CDECL* GetIkChainWeight)(std::uint32_t, const char*);
+    void (MUDX_CDECL* SetRootMotionMode)(std::uint32_t, int);
+    int (MUDX_CDECL* GetRootMotionMode)(std::uint32_t);
 };
 
 // ネイティブAPIが参照する実行中コンテキスト（単一スレッドのゲームループ前提）。
@@ -537,6 +539,24 @@ float MUDX_CDECL NativeGetIkChainWeight(std::uint32_t id, const char* rootBoneNa
     return g_context.animation->GetIkChainWeight(id, rootBoneName);
 }
 
+void MUDX_CDECL NativeSetRootMotionMode(std::uint32_t id, int mode) {
+    Entity* entity = ResolveEntity(id);
+    if (!entity || !g_context.animation || mode < 0 || mode > 2) {
+        return;
+    }
+    if (!entity->animator) {
+        entity->animator = AnimatorComponent{};
+    }
+    g_context.animation->SetRootMotionMode(id, static_cast<RootMotionMode>(mode));
+}
+
+int MUDX_CDECL NativeGetRootMotionMode(std::uint32_t id) {
+    if (!ResolveEntity(id) || !g_context.animation) {
+        return 0;
+    }
+    return static_cast<int>(g_context.animation->GetRootMotionMode(id));
+}
+
 void MUDX_CDECL NativeLoadScene(const char* path) {
     if (g_context.pendingSceneLoad && g_context.hasPendingSceneLoad) {
         *g_context.pendingSceneLoad = path ? path : "";
@@ -606,6 +626,8 @@ NativeApiTable MakeNativeApiTable() {
     table.GetFootIkEnabled = &NativeGetFootIkEnabled;
     table.SetIkChainWeight = &NativeSetIkChainWeight;
     table.GetIkChainWeight = &NativeGetIkChainWeight;
+    table.SetRootMotionMode = &NativeSetRootMotionMode;
+    table.GetRootMotionMode = &NativeGetRootMotionMode;
     return table;
 }
 
