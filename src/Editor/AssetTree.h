@@ -1,0 +1,304 @@
+#pragma once
+
+#include <algorithm>
+#include <cstddef>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace MuDX::Editor {
+
+// アセットの種類（拡張子で判定する）。Projectパネルの色分け表示と
+// ドロップ可否判定で共通に使う。
+enum class AssetKind {
+    Model,   // 3Dモデル（.obj / .fbx）
+    Texture, // 画像（.png / .jpg / .jpeg / .bmp）
+    Script,  // C#スクリプト（.cs）
+    Audio,   // 音声（.wav / .mp3 / .ogg）
+    Font,    // フォント（.ttf / .ttc / .otf）
+    Scene,   // シーン（.json）
+    Other,   // その他
+};
+
+inline std::string AssetPathToLowerAscii(std::string text) {
+    for (char& c : text) {
+        if (c >= 'A' && c <= 'Z') {
+            c = static_cast<char>(c - 'A' + 'a');
+        }
+    }
+    return text;
+}
+
+inline bool AssetPathHasExtension(const std::string& path, const char* extension) {
+    const std::string lower = AssetPathToLowerAscii(path);
+    const std::string ext = extension;
+    return lower.size() >= ext.size() &&
+           lower.compare(lower.size() - ext.size(), ext.size(), ext) == 0;
+}
+
+// パスの拡張子からアセットの種類を判定する（大文字小文字を区別しない）。
+inline AssetKind ClassifyAssetPath(const std::string& path) {
+    if (AssetPathHasExtension(path, ".obj") || AssetPathHasExtension(path, ".fbx")) {
+        return AssetKind::Model;
+    }
+    if (AssetPathHasExtension(path, ".png") || AssetPathHasExtension(path, ".jpg") ||
+        AssetPathHasExtension(path, ".jpeg") || AssetPathHasExtension(path, ".bmp")) {
+        return AssetKind::Texture;
+    }
+    if (AssetPathHasExtension(path, ".cs")) {
+        return AssetKind::Script;
+    }
+    if (AssetPathHasExtension(path, ".wav") || AssetPathHasExtension(path, ".mp3") ||
+        AssetPathHasExtension(path, ".ogg")) {
+        return AssetKind::Audio;
+    }
+    if (AssetPathHasExtension(path, ".ttf") || AssetPathHasExtension(path, ".ttc") ||
+        AssetPathHasExtension(path, ".otf")) {
+        return AssetKind::Font;
+    }
+    if (AssetPathHasExtension(path, ".json")) {
+        return AssetKind::Scene;
+    }
+    return AssetKind::Other;
+}
+
+// 一覧で名前の前に付ける短いラベル。
+inline const char* AssetKindLabel(AssetKind kind) {
+    switch (kind) {
+    case AssetKind::Model: return "[3D]";
+    case AssetKind::Texture: return "[IMG]";
+    case AssetKind::Script: return "[CS]";
+    case AssetKind::Audio: return "[SND]";
+    case AssetKind::Font: return "[FONT]";
+    case AssetKind::Scene: return "[SCENE]";
+    case AssetKind::Other: return "[FILE]";
+    }
+    return "[FILE]";
+}
+
+// ツールチップ等で使う種類の名前。
+inline const char* AssetKindName(AssetKind kind) {
+    switch (kind) {
+    case AssetKind::Model: return "3D Model";
+    case AssetKind::Texture: return "Texture";
+    case AssetKind::Script: return "Script";
+    case AssetKind::Audio: return "Audio";
+    case AssetKind::Font: return "Font";
+    case AssetKind::Scene: return "Scene";
+    case AssetKind::Other: return "File";
+    }
+    return "File";
+}
+
+// 自然順比較。大文字小文字を区別せず、数字の並びは数値として比較する
+// （例: file2 < file10）。戻り値は負（aが先）/ 0（等しい）/ 正（bが先）。
+inline int CompareAssetNames(const std::string& a, const std::string& b) {
+    const auto lowerChar = [](char c) {
+        return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+    };
+    const auto isDigit = [](char c) { return c >= '0' && c <= '9'; };
+
+    std::size_t i = 0;
+    std::size_t j = 0;
+    while (i < a.size() && j < b.size()) {
+        if (isDigit(a[i]) && isDigit(b[j])) {
+            // 数字列同士は数値として比べる（先行ゼロは読み飛ばす）。
+            std::size_t iEnd = i;
+            std::size_t jEnd = j;
+            while (iEnd < a.size() && isDigit(a[iEnd])) {
+                ++iEnd;
+            }
+            while (jEnd < b.size() && isDigit(b[jEnd])) {
+                ++jEnd;
+            }
+            std::size_t iNum = i;
+            std::size_t jNum = j;
+            while (iNum + 1 < iEnd && a[iNum] == '0') {
+                ++iNum;
+            }
+            while (jNum + 1 < jEnd && b[jNum] == '0') {
+                ++jNum;
+            }
+            const std::size_t iLen = iEnd - iNum;
+            const std::size_t jLen = jEnd - jNum;
+            if (iLen != jLen) {
+                return iLen < jLen ? -1 : 1;
+            }
+            for (std::size_t k = 0; k < iLen; ++k) {
+                if (a[iNum + k] != b[jNum + k]) {
+                    return a[iNum + k] < b[jNum + k] ? -1 : 1;
+                }
+            }
+            i = iEnd;
+            j = jEnd;
+            continue;
+        }
+        const char ca = lowerChar(a[i]);
+        const char cb = lowerChar(b[j]);
+        if (ca != cb) {
+            return ca < cb ? -1 : 1;
+        }
+        ++i;
+        ++j;
+    }
+    if (i < a.size()) {
+        return 1;
+    }
+    if (j < b.size()) {
+        return -1;
+    }
+    // 大文字小文字だけ違う等、自然順で等しい場合は元の文字列で決定的に並べる。
+    if (a == b) {
+        return 0;
+    }
+    return a < b ? -1 : 1;
+}
+
+inline bool AssetNameLess(const std::string& a, const std::string& b) {
+    return CompareAssetNames(a, b) < 0;
+}
+
+// アセットツリーのノード。path はプロジェクト基準の相対パス（'/'区切り）。
+struct AssetTreeNode {
+    std::string name; // 表示名（フォルダ名またはファイル名）
+    std::string path; // 相対パス（フォルダは末尾の'/'なし）
+    bool isFolder = false;
+    AssetKind kind = AssetKind::Other; // ファイルのみ有効
+    std::vector<AssetTreeNode> children;
+};
+
+// 子ノードを「フォルダ優先＋名前の自然順」に並べ替える（再帰）。
+inline void SortAssetTree(AssetTreeNode& node) {
+    std::sort(node.children.begin(), node.children.end(),
+              [](const AssetTreeNode& a, const AssetTreeNode& b) {
+                  if (a.isFolder != b.isFolder) {
+                      return a.isFolder;
+                  }
+                  return CompareAssetNames(a.name, b.name) < 0;
+              });
+    for (AssetTreeNode& child : node.children) {
+        SortAssetTree(child);
+    }
+}
+
+// 相対パス一覧からフォルダツリーを構築する。
+// ルートは表示しない仮想フォルダで、その子が最上位のフォルダ/ファイルになる。
+// 区切りは '/' と '\\' の両方を受け付け、重複パスは1件にまとめる。
+inline AssetTreeNode BuildAssetTree(const std::vector<std::string>& relativePaths) {
+    AssetTreeNode root;
+    root.isFolder = true;
+
+    for (const std::string& relativePath : relativePaths) {
+        // パスを要素に分解する（空要素と "." は読み飛ばす）。
+        std::vector<std::string> parts;
+        std::string current;
+        for (char c : relativePath) {
+            if (c == '/' || c == '\\') {
+                if (!current.empty() && current != ".") {
+                    parts.push_back(current);
+                }
+                current.clear();
+            } else {
+                current.push_back(c);
+            }
+        }
+        if (!current.empty() && current != ".") {
+            parts.push_back(current);
+        }
+        if (parts.empty()) {
+            continue;
+        }
+
+        AssetTreeNode* node = &root;
+        std::string accumulated;
+        for (std::size_t depth = 0; depth < parts.size(); ++depth) {
+            const bool last = depth + 1 == parts.size();
+            if (!accumulated.empty()) {
+                accumulated.push_back('/');
+            }
+            accumulated += parts[depth];
+
+            AssetTreeNode* found = nullptr;
+            for (AssetTreeNode& child : node->children) {
+                if (child.name == parts[depth]) {
+                    found = &child;
+                    break;
+                }
+            }
+            if (!found) {
+                AssetTreeNode created;
+                created.name = parts[depth];
+                created.path = accumulated;
+                created.isFolder = !last;
+                created.kind = last ? ClassifyAssetPath(accumulated) : AssetKind::Other;
+                node->children.push_back(std::move(created));
+                found = &node->children.back();
+            } else if (!last && !found->isFolder) {
+                // 同名ファイルがあった場所にフォルダが必要になった場合はフォルダ化する。
+                found->isFolder = true;
+                found->kind = AssetKind::Other;
+            }
+            node = found;
+        }
+    }
+
+    SortAssetTree(root);
+    return root;
+}
+
+// 検索フィルタへの一致判定。パス全体への部分一致で、大文字小文字を区別しない
+// （ファイル名でもフォルダ名でも絞り込める）。空フィルタは常に一致する。
+inline bool MatchesAssetFilter(const std::string& relativePath, const std::string& filter) {
+    if (filter.empty()) {
+        return true;
+    }
+    const std::string lowerPath = AssetPathToLowerAscii(relativePath);
+    const std::string lowerFilter = AssetPathToLowerAscii(filter);
+    return lowerPath.find(lowerFilter) != std::string::npos;
+}
+
+// フィルタで枝刈りしたツリーを返す。一致するファイルと、
+// それを含むフォルダだけが残る。空フィルタでは元のツリーをそのまま返す。
+inline AssetTreeNode FilterAssetTree(const AssetTreeNode& tree, const std::string& filter) {
+    if (filter.empty()) {
+        return tree;
+    }
+    AssetTreeNode result;
+    result.name = tree.name;
+    result.path = tree.path;
+    result.isFolder = tree.isFolder;
+    result.kind = tree.kind;
+    for (const AssetTreeNode& child : tree.children) {
+        if (child.isFolder) {
+            AssetTreeNode filtered = FilterAssetTree(child, filter);
+            if (!filtered.children.empty()) {
+                result.children.push_back(std::move(filtered));
+            }
+        } else if (MatchesAssetFilter(child.path, filter)) {
+            result.children.push_back(child);
+        }
+    }
+    return result;
+}
+
+// 表示順（深さ優先）でファイルのパス一覧を集める。
+inline void CollectAssetFilePaths(const AssetTreeNode& node, std::vector<std::string>& out) {
+    for (const AssetTreeNode& child : node.children) {
+        if (child.isFolder) {
+            CollectAssetFilePaths(child, out);
+        } else {
+            out.push_back(child.path);
+        }
+    }
+}
+
+// ツリー内のファイル数を数える。
+inline std::size_t CountAssetFiles(const AssetTreeNode& node) {
+    std::size_t count = 0;
+    for (const AssetTreeNode& child : node.children) {
+        count += child.isFolder ? CountAssetFiles(child) : 1;
+    }
+    return count;
+}
+
+} // namespace MuDX::Editor

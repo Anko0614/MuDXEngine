@@ -156,6 +156,7 @@
     </ClCompile>
   </ItemGroup>
   <ItemGroup>
+    <ClInclude Include="src\Editor\AssetTree.h" />
     <ClInclude Include="src\Editor\EditorScene.h" />
     <ClInclude Include="third_party\imguizmo\ImGuizmo.h" />
     <ClInclude Include="third_party\imgui\imgui.h" />

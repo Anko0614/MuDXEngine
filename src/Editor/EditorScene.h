@@ -4,6 +4,8 @@
 #include <string>
 #include <vector>
 
+#include "AssetTree.h"
+
 #include "../Engine/Camera.h"
 #include "../Engine/Engine.h"
 #include "../Engine/Project.h"
@@ -47,6 +49,8 @@ private:
     void ExecutePendingHierarchyAction();
     void DrawInspectorPanel();
     void DrawProjectPanel();
+    // アセットツリーのノードを描く（forceOpen は検索中などにフォルダを強制展開する）。
+    void DrawAssetTreeNode(const AssetTreeNode& node, bool forceOpen);
     void DrawViewportPanel();
     void DrawConsolePanel();
     void DrawResultPopup();
@@ -167,6 +171,14 @@ private:
     PendingAction m_pendingAction = PendingAction::None;
     std::wstring m_pendingScenePath;
     bool m_unsavedPopupRequested = false;
+
+    // Projectパネル（アセットツリーと検索）。
+    char m_assetSearchBuffer[128] = {};
+    std::vector<std::string> m_cachedAssetPaths; // ツリー再構築の判定用
+    AssetTreeNode m_assetTree;
+    std::string m_selectedAssetPath;
+    std::string m_pendingAssetPath; // 描画後に適用するアセット（空ならなし）
+    bool m_pendingAssetCreate = false; // true: エンティティ作成、false: 選択中へ適用
 
     bool m_projectSettingsRequested = false;
     std::string m_settingsName;
