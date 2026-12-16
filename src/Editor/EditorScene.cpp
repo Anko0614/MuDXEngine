@@ -735,18 +735,19 @@ void EditorScene::LoadSceneForPlay(const std::string& relativePath) {
     if (!m_scene.Deserialize(text)) {
         // Deserialize は失敗時に元のシーンを保つため、スクリプトだけ再開する。
         Core::LogError("Scene load failed: invalid scene file: " + target);
+        m_particleSystem.StartScene(m_scene);
+        m_animationSystem.StartScene(m_scene);
+        m_engine->GetAudio().PlaySceneSources(m_scene);
         m_scriptSystem.Start(m_scene, &m_engine->GetInput());
-    m_engine->GetAudio().PlaySceneSources(m_scene);
-    m_particleSystem.StartScene(m_scene);
-    m_animationSystem.StartScene(m_scene);
         return;
     }
     m_playScenePath = target;
     m_selectedId = 0;
-    m_scriptSystem.Start(m_scene, &m_engine->GetInput());
-    m_engine->GetAudio().PlaySceneSources(m_scene);
+    // スクリプトのStart()より先にシステム側を開始する（Play開始時と同じ順序）。
     m_particleSystem.StartScene(m_scene);
     m_animationSystem.StartScene(m_scene);
+    m_engine->GetAudio().PlaySceneSources(m_scene);
+    m_scriptSystem.Start(m_scene, &m_engine->GetInput());
     Core::LogInfo("Editor: scene loaded for play: " + target);
 }
 
@@ -1101,10 +1102,12 @@ void EditorScene::StartPlay() {
             m_playScenePath = WideToUtf8(relative.generic_wstring());
         }
     }
-    m_scriptSystem.Start(m_scene, &m_engine->GetInput());
-    m_engine->GetAudio().PlaySceneSources(m_scene);
+    // システム側の開始処理を先に済ませ、スクリプトのStart()での
+    // アニメーションパラメータ設定等が初期化で消えないようにする。
     m_particleSystem.StartScene(m_scene);
     m_animationSystem.StartScene(m_scene);
+    m_engine->GetAudio().PlaySceneSources(m_scene);
+    m_scriptSystem.Start(m_scene, &m_engine->GetInput());
     Core::LogInfo("Editor: play started");
 }
 
@@ -2300,7 +2303,18 @@ void EditorScene::DrawInspectorPanel() {
                 CopyUtf8Truncated(paramNameBuffer, sizeof(paramNameBuffer), parameter.name);
                 ImGui::SetNextItemWidth(120.0f);
                 if (ImGui::InputText("##ParamName", paramNameBuffer, sizeof(paramNameBuffer))) {
+                    // 改名時は遷移条件の参照と実行時の値も追随させる。
+                    const std::string oldName = parameter.name;
                     parameter.name = paramNameBuffer;
+                    for (Engine::AnimationTransition& transition : animator.transitions) {
+                        for (Engine::TransitionCondition& condition : transition.conditions) {
+                            if (condition.parameter == oldName) {
+                                condition.parameter = parameter.name;
+                            }
+                        }
+                    }
+                    m_animationSystem.NotifyParameterRenamed(entity->id, oldName,
+                                                             parameter.name);
                 }
                 ImGui::SameLine();
                 const char* typeNames[] = {"Float", "Bool", "Trigger"};
@@ -2323,11 +2337,37 @@ void EditorScene::DrawInspectorPanel() {
                 ImGui::PopID();
             }
             if (removeParameter >= 0) {
+                // 削除したパラメータを参照する条件も取り除く
+                // （残ると未定義パラメータとして評価され続ける）。
+                const std::string removedName =
+                    animator.parameters[removeParameter].name;
                 animator.parameters.erase(animator.parameters.begin() + removeParameter);
+                for (Engine::AnimationTransition& transition : animator.transitions) {
+                    auto& conditions = transition.conditions;
+                    conditions.erase(
+                        std::remove_if(conditions.begin(), conditions.end(),
+                                       [&](const Engine::TransitionCondition& condition) {
+                                           return condition.parameter == removedName;
+                                       }),
+                        conditions.end());
+                }
             }
             if (ImGui::Button("Add Parameter")) {
                 Engine::AnimatorParameter parameter;
-                parameter.name = "param" + std::to_string(animator.parameters.size() + 1);
+                // 削除後に同名が重複しないよう未使用の名前を探す。
+                int suffix = static_cast<int>(animator.parameters.size()) + 1;
+                const auto nameTaken = [&](const std::string& candidate) {
+                    for (const Engine::AnimatorParameter& existing : animator.parameters) {
+                        if (existing.name == candidate) {
+                            return true;
+                        }
+                    }
+                    return false;
+                };
+                while (nameTaken("param" + std::to_string(suffix))) {
+                    ++suffix;
+                }
+                parameter.name = "param" + std::to_string(suffix);
                 animator.parameters.push_back(std::move(parameter));
             }
             // ステート一覧。
@@ -2340,7 +2380,21 @@ void EditorScene::DrawInspectorPanel() {
                 CopyUtf8Truncated(stateNameBuffer, sizeof(stateNameBuffer), state.name);
                 ImGui::SetNextItemWidth(120.0f);
                 if (ImGui::InputText("##StateName", stateNameBuffer, sizeof(stateNameBuffer))) {
+                    // 改名時は開始ステート・遷移の参照と実行時の現在ステートも追随させる。
+                    const std::string oldName = state.name;
                     state.name = stateNameBuffer;
+                    if (animator.defaultState == oldName) {
+                        animator.defaultState = state.name;
+                    }
+                    for (Engine::AnimationTransition& transition : animator.transitions) {
+                        if (transition.fromState == oldName) {
+                            transition.fromState = state.name;
+                        }
+                        if (transition.toState == oldName) {
+                            transition.toState = state.name;
+                        }
+                    }
+                    m_animationSystem.NotifyStateRenamed(entity->id, oldName, state.name);
                 }
                 ImGui::SameLine();
                 if (ImGui::Button("X")) {
@@ -2395,11 +2449,37 @@ void EditorScene::DrawInspectorPanel() {
                 ImGui::PopID();
             }
             if (removeState >= 0) {
+                // 削除したステートを参照する遷移と開始ステート指定も取り除く。
+                const std::string removedName = animator.states[removeState].name;
                 animator.states.erase(animator.states.begin() + removeState);
+                auto& transitions = animator.transitions;
+                transitions.erase(
+                    std::remove_if(transitions.begin(), transitions.end(),
+                                   [&](const Engine::AnimationTransition& transition) {
+                                       return transition.fromState == removedName ||
+                                              transition.toState == removedName;
+                                   }),
+                    transitions.end());
+                if (animator.defaultState == removedName) {
+                    animator.defaultState.clear(); // 先頭ステートが開始ステートになる
+                }
             }
             if (ImGui::Button("Add State")) {
                 Engine::AnimationState state;
-                state.name = "State" + std::to_string(animator.states.size() + 1);
+                // 削除後に同名が重複しないよう未使用の名前を探す。
+                int suffix = static_cast<int>(animator.states.size()) + 1;
+                const auto nameTaken = [&](const std::string& candidate) {
+                    for (const Engine::AnimationState& existing : animator.states) {
+                        if (existing.name == candidate) {
+                            return true;
+                        }
+                    }
+                    return false;
+                };
+                while (nameTaken("State" + std::to_string(suffix))) {
+                    ++suffix;
+                }
+                state.name = "State" + std::to_string(suffix);
                 animator.states.push_back(std::move(state));
             }
             if (animator.HasStateMachine()) {
@@ -2519,6 +2599,115 @@ void EditorScene::DrawInspectorPanel() {
                     : animator.states.empty() ? std::string{}
                                               : animator.states[0].name;
                 animator.transitions.push_back(std::move(transition));
+            }
+            // スプリングボーン（髪・スカート等の揺れ物理）。
+            ImGui::Separator();
+            ImGui::TextUnformatted("Spring Bones");
+            ImGui::Checkbox("Spring Enabled", &animator.springEnabled);
+            const Engine::ModelSkeleton* skeleton = m_sceneRenderer.GetModelSkeleton(*entity);
+            const auto boneCombo = [&](const char* label, std::string& boneName) {
+                if (skeleton && !skeleton->bones.empty()) {
+                    if (ImGui::BeginCombo(label, boneName.c_str())) {
+                        for (const Engine::ModelBone& bone : skeleton->bones) {
+                            if (ImGui::Selectable(bone.name.c_str(), bone.name == boneName)) {
+                                boneName = bone.name;
+                            }
+                        }
+                        ImGui::EndCombo();
+                    }
+                } else {
+                    char boneBuffer[128];
+                    CopyUtf8Truncated(boneBuffer, sizeof(boneBuffer), boneName);
+                    if (ImGui::InputText(label, boneBuffer, sizeof(boneBuffer))) {
+                        boneName = boneBuffer;
+                    }
+                }
+            };
+            if (ImGui::Button("Auto Detect Spring Bones")) {
+                if (skeleton) {
+                    animator.springChains = Engine::DetectSpringBoneChains(*skeleton);
+                    if (animator.springColliders.empty()) {
+                        // 頭と胸に球コライダを置く（モデル高さから半径を決める）。
+                        float minY = 1e9f;
+                        float maxY = -1e9f;
+                        for (const Engine::ModelBone& bone : skeleton->bones) {
+                            minY = std::min(minY, bone.bindWorld.m[3][1]);
+                            maxY = std::max(maxY, bone.bindWorld.m[3][1]);
+                        }
+                        const float height = std::max(maxY - minY, 0.1f);
+                        if (skeleton->FindBone("Head") >= 0) {
+                            Engine::SpringBoneCollider collider;
+                            collider.boneName = "Head";
+                            collider.offset = {0.0f, height * 0.03f, 0.0f};
+                            collider.radius = height * 0.10f;
+                            animator.springColliders.push_back(std::move(collider));
+                        }
+                        if (skeleton->FindBone("Chest") >= 0) {
+                            Engine::SpringBoneCollider collider;
+                            collider.boneName = "Chest";
+                            collider.radius = height * 0.11f;
+                            animator.springColliders.push_back(std::move(collider));
+                        }
+                    }
+                }
+            }
+            if (!skeleton) {
+                ImGui::TextUnformatted("(skinned FBX model required)");
+            }
+            int removeChain = -1;
+            for (std::size_t i = 0; i < animator.springChains.size(); ++i) {
+                Engine::SpringBoneChain& chain = animator.springChains[i];
+                ImGui::PushID(static_cast<int>(4000 + i));
+                ImGui::Checkbox("##ChainEnabled", &chain.enabled);
+                ImGui::SameLine();
+                ImGui::SetNextItemWidth(160.0f);
+                boneCombo("##ChainRoot", chain.rootBoneName);
+                ImGui::SameLine();
+                if (ImGui::Button("X")) {
+                    removeChain = static_cast<int>(i);
+                }
+                ImGui::DragFloat("Stiffness", &chain.stiffness, 0.01f, 0.0f, 1.0f);
+                ImGui::DragFloat("Damping", &chain.damping, 0.01f, 0.0f, 1.0f);
+                ImGui::DragFloat("Gravity Scale", &chain.gravityScale, 0.05f, -5.0f, 5.0f);
+                ImGui::DragFloat("Radius", &chain.radius, 0.005f, 0.0f, 1.0f);
+                ImGui::Separator();
+                ImGui::PopID();
+            }
+            if (removeChain >= 0) {
+                animator.springChains.erase(animator.springChains.begin() + removeChain);
+            }
+            if (ImGui::Button("Add Spring Chain")) {
+                Engine::SpringBoneChain chain;
+                if (skeleton && !skeleton->bones.empty()) {
+                    chain.rootBoneName = skeleton->bones[0].name;
+                }
+                animator.springChains.push_back(std::move(chain));
+            }
+            ImGui::TextUnformatted("Spring Colliders");
+            int removeCollider = -1;
+            for (std::size_t i = 0; i < animator.springColliders.size(); ++i) {
+                Engine::SpringBoneCollider& collider = animator.springColliders[i];
+                ImGui::PushID(static_cast<int>(5000 + i));
+                ImGui::SetNextItemWidth(160.0f);
+                boneCombo("##ColliderBone", collider.boneName);
+                ImGui::SameLine();
+                if (ImGui::Button("X")) {
+                    removeCollider = static_cast<int>(i);
+                }
+                ImGui::DragFloat("Collider Radius", &collider.radius, 0.01f, 0.0f, 5.0f);
+                ImGui::DragFloat3("Collider Offset", &collider.offset.x, 0.01f);
+                ImGui::Separator();
+                ImGui::PopID();
+            }
+            if (removeCollider >= 0) {
+                animator.springColliders.erase(animator.springColliders.begin() + removeCollider);
+            }
+            if (ImGui::Button("Add Spring Collider")) {
+                Engine::SpringBoneCollider collider;
+                if (skeleton && skeleton->FindBone("Head") >= 0) {
+                    collider.boneName = "Head";
+                }
+                animator.springColliders.push_back(std::move(collider));
             }
             ImGui::TextUnformatted("Blend shapes: Entity.SetBlendShape from C#");
             if (ImGui::Button("Remove Animator")) {

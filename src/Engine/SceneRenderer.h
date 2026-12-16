@@ -38,6 +38,10 @@ public:
                 const ParticleSystem* particles = nullptr,
                 const AnimationSystem* animation = nullptr);
 
+    // エンティティのモデル骨格を取得する（エディタのボーン選択・自動検出用）。
+    // スキン付きモデルでない場合は nullptr。
+    const ModelSkeleton* GetModelSkeleton(const Entity& entity);
+
 private:
     struct Mesh {
         // マテリアルごとの描画範囲とテクスチャ（FBXのサブメッシュ）。
@@ -69,6 +73,7 @@ private:
     // エンティティのAnimatorとアニメーション状態からスキニング入力を作る。
     // メッシュがスキン付きでない場合は false。
     bool PrepareSkinning(const Entity& entity, const Mesh& mesh,
+                         const Core::Mat4& entityWorld,
                          const AnimationSystem* animation, SkinningData& out) const;
     // メッシュ描画の定数バッファ（HLSL側の cbuffer Scene とレイアウト一致）。
     struct SceneConstants {

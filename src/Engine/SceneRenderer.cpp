@@ -750,6 +750,7 @@ int SceneRenderer::SubMeshAlphaMode(Mesh::SubMesh& subMesh, Graphics::Texture& f
 
 
 bool SceneRenderer::PrepareSkinning(const Entity& entity, const Mesh& mesh,
+                                    const Core::Mat4& entityWorld,
                                     const AnimationSystem* animation,
                                     SkinningData& out) const {
     if (!mesh.skinned) {
@@ -770,7 +771,8 @@ bool SceneRenderer::PrepareSkinning(const Entity& entity, const Mesh& mesh,
         blinkWeight = animation->GetBlinkWeight(entity.id);
         scriptWeights = animation->GetBlendWeights(entity.id);
         // クリップ再生・クロスフェード込みのパレット計算。
-        animation->ComputePalettes(entity, mesh.skeleton, out.palettes, out.normalPalettes);
+        animation->ComputePalettes(entity, mesh.skeleton, entityWorld, out.palettes,
+                                   out.normalPalettes);
     } else {
         ComputeBonePalettes(mesh.skeleton, animator, time, out.palettes, out.normalPalettes);
     }
@@ -1281,8 +1283,9 @@ void SceneRenderer::Render(const Scene& scene, const Core::Mat4& view,
             useSubMeshTextures = true;
         }
         SkinningData skinning;
-        const bool hasSkinning = PrepareSkinning(entity, *mesh, animation, skinning);
-        DrawMesh(*mesh, scene.GetWorldMatrix(entity), viewProjection, *texture,
+        const Core::Mat4 entityWorld = scene.GetWorldMatrix(entity);
+        const bool hasSkinning = PrepareSkinning(entity, *mesh, entityWorld, animation, skinning);
+        DrawMesh(*mesh, entityWorld, viewProjection, *texture,
                  entity.meshRenderer->color, entity.meshRenderer->uvRepeat,
                  D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST, useSubMeshTextures, transparentPass,
                  hasSkinning ? &skinning : nullptr);
@@ -1370,7 +1373,8 @@ void SceneRenderer::Render(const Scene& scene, const Core::Mat4& view,
                 OutlineItem item;
                 item.mesh = mesh;
                 item.world = scene.GetWorldMatrix(entity);
-                item.hasSkinning = PrepareSkinning(entity, *mesh, animation, item.skinning);
+                item.hasSkinning =
+                    PrepareSkinning(entity, *mesh, item.world, animation, item.skinning);
                 item.texture = &m_whiteTexture;
                 if (entity.meshRenderer->checkerTexture) {
                     item.texture = &m_checkerTexture;
@@ -1503,6 +1507,14 @@ Graphics::Texture& SceneRenderer::GetTexture(const std::string& relativePath) {
     }
     Core::LogInfo("Texture loaded: " + relativePath);
     return m_textureCache.emplace(relativePath, std::move(texture)).first->second;
+}
+
+const ModelSkeleton* SceneRenderer::GetModelSkeleton(const Entity& entity) {
+    if (!entity.meshRenderer || entity.meshRenderer->mesh != MeshType::Custom) {
+        return nullptr;
+    }
+    Mesh& mesh = GetModelMesh(entity.meshRenderer->modelPath);
+    return mesh.skinned ? &mesh.skeleton : nullptr;
 }
 
 SceneRenderer::Mesh& SceneRenderer::GetModelMesh(const std::string& relativePath) {

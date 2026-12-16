@@ -86,6 +86,8 @@ struct NativeApiTable {
     int (MUDX_CDECL* GetAnimatorBool)(std::uint32_t, const char*);
     int (MUDX_CDECL* GetCurrentAnimationState)(std::uint32_t, char*, int);
     void (MUDX_CDECL* PlayAnimationState)(std::uint32_t, const char*);
+    void (MUDX_CDECL* SetSpringEnabled)(std::uint32_t, int);
+    int (MUDX_CDECL* GetSpringEnabled)(std::uint32_t);
 };
 
 // ネイティブAPIが参照する実行中コンテキスト（単一スレッドのゲームループ前提）。
@@ -432,6 +434,24 @@ void MUDX_CDECL NativePlayAnimationState(std::uint32_t id, const char* stateName
     g_context.animation->PlayAnimationState(id, stateName);
 }
 
+void MUDX_CDECL NativeSetSpringEnabled(std::uint32_t id, int enabled) {
+    Entity* entity = ResolveEntity(id);
+    if (!entity || !g_context.animation) {
+        return;
+    }
+    if (!entity->animator) {
+        entity->animator = AnimatorComponent{};
+    }
+    g_context.animation->SetSpringEnabled(id, enabled != 0);
+}
+
+int MUDX_CDECL NativeGetSpringEnabled(std::uint32_t id) {
+    if (!ResolveEntity(id) || !g_context.animation) {
+        return 0;
+    }
+    return g_context.animation->IsSpringEnabled(id) ? 1 : 0;
+}
+
 void MUDX_CDECL NativeLoadScene(const char* path) {
     if (g_context.pendingSceneLoad && g_context.hasPendingSceneLoad) {
         *g_context.pendingSceneLoad = path ? path : "";
@@ -491,6 +511,8 @@ NativeApiTable MakeNativeApiTable() {
     table.GetAnimatorBool = &NativeGetAnimatorBool;
     table.GetCurrentAnimationState = &NativeGetCurrentAnimationState;
     table.PlayAnimationState = &NativePlayAnimationState;
+    table.SetSpringEnabled = &NativeSetSpringEnabled;
+    table.GetSpringEnabled = &NativeGetSpringEnabled;
     return table;
 }
 
