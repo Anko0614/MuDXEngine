@@ -113,7 +113,9 @@ public class PlayerController : ScriptBehaviour
     private bool IsGrounded()
     {
         Vector3 position = Entity.Position;
-        Span<Vector3> offsets = stackalloc Vector3[]
+        // Spanへのforeachはランタイムのバージョンによってプレビュー機能扱いになり
+        // コンパイルエラーになる場合があるため、通常の配列とforループを使う。
+        Vector3[] offsets =
         {
             new Vector3(0, 0, 0),
             new Vector3(0.09f, 0, 0.09f),
@@ -121,8 +123,9 @@ public class PlayerController : ScriptBehaviour
             new Vector3(0.09f, 0, -0.09f),
             new Vector3(-0.09f, 0, -0.09f),
         };
-        foreach (Vector3 offset in offsets)
+        for (int i = 0; i < offsets.Length; i++)
         {
+            Vector3 offset = offsets[i];
             if (Physics.TryRaycast(position + offset + new Vector3(0, 0.1f, 0),
                     new Vector3(0, -1, 0), 0.2f, out _, Entity))
             {
