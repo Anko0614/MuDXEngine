@@ -57,9 +57,11 @@ bool PlayerApp::Initialize(Engine::Engine& engine, const std::wstring& baseDirec
         Core::LogInfo("start scene not loaded; using default scene");
         m_scene.CreateDefaultScene();
         m_currentScenePath.clear();
-        m_scriptSystem.Start(m_scene, &engine.GetInput());
-        engine.GetAudio().PlaySceneSources(m_scene);
+        // スクリプトのStart()より先にシステム側を開始する。
         m_particleSystem.StartScene(m_scene);
+        m_animationSystem.StartScene(m_scene);
+        engine.GetAudio().PlaySceneSources(m_scene);
+        m_scriptSystem.Start(m_scene, &engine.GetInput());
     }
 
     engine.GetWindow().SetTitle(
@@ -86,10 +88,12 @@ bool PlayerApp::LoadScene(const std::string& relativePath) {
         return false;
     }
     m_currentScenePath = relativePath;
-    m_scriptSystem.Start(m_scene, &m_engine->GetInput());
-    m_engine->GetAudio().PlaySceneSources(m_scene);
+    // スクリプトのStart()でのアニメーションパラメータ設定等が
+    // システム側の開始処理で消えないよう、システム側を先に開始する。
     m_particleSystem.StartScene(m_scene);
     m_animationSystem.StartScene(m_scene);
+    m_engine->GetAudio().PlaySceneSources(m_scene);
+    m_scriptSystem.Start(m_scene, &m_engine->GetInput());
     return true;
 }
 
@@ -106,10 +110,10 @@ void PlayerApp::Update(float deltaTime) {
         const std::string target = loadPath.empty() ? m_currentScenePath : loadPath;
         if (!target.empty() && !LoadScene(target)) {
             // 読み込み失敗時は現在のシーンのスクリプトを再開する。
-            m_scriptSystem.Start(m_scene, &m_engine->GetInput());
-            m_engine->GetAudio().PlaySceneSources(m_scene);
             m_particleSystem.StartScene(m_scene);
             m_animationSystem.StartScene(m_scene);
+            m_engine->GetAudio().PlaySceneSources(m_scene);
+            m_scriptSystem.Start(m_scene, &m_engine->GetInput());
         }
     }
 }

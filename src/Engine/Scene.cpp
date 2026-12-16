@@ -690,7 +690,7 @@ void Scene::StepPhysicsSubstep(
 
 std::string Scene::Serialize() const {
     Json root;
-    root["version"] = 10;
+    root["version"] = 11;
     root["name"] = name;
     root["entities"] = Json::array();
 
@@ -818,7 +818,31 @@ std::string Scene::Serialize() const {
                 {"loop", animator.loop},
                 {"playing", animator.playing},
                 {"idleWithClip", animator.idleWithClip},
+                {"springEnabled", animator.springEnabled},
             };
+            if (!animator.springChains.empty() || !animator.springColliders.empty()) {
+                Json springChains = Json::array();
+                for (const SpringBoneChain& chain : animator.springChains) {
+                    springChains.push_back({
+                        {"root", chain.rootBoneName},
+                        {"stiffness", chain.stiffness},
+                        {"damping", chain.damping},
+                        {"gravityScale", chain.gravityScale},
+                        {"radius", chain.radius},
+                        {"enabled", chain.enabled},
+                    });
+                }
+                animatorJson["springChains"] = std::move(springChains);
+                Json springColliders = Json::array();
+                for (const SpringBoneCollider& collider : animator.springColliders) {
+                    springColliders.push_back({
+                        {"bone", collider.boneName},
+                        {"offset", Vec3ToJson(collider.offset)},
+                        {"radius", collider.radius},
+                    });
+                }
+                animatorJson["springColliders"] = std::move(springColliders);
+            }
             if (animator.HasStateMachine() || !animator.parameters.empty()) {
                 animatorJson["defaultState"] = animator.defaultState;
                 Json parameters = Json::array();
@@ -1018,6 +1042,9 @@ bool Scene::Deserialize(const std::string& jsonText) {
                     AnimatorComponent animator;
                     animator.idleEnabled = animatorJson.value("idle", true);
                     animator.speed = std::clamp(animatorJson.value("speed", 1.0f), 0.0f, 10.0f);
+                    if (!std::isfinite(animator.speed)) {
+                        animator.speed = 1.0f; // clampはNaNを通すため個別に弾く
+                    }
                     animator.blinkEnabled = animatorJson.value("blink", true);
                     animator.motionPath = animatorJson.value("motion", std::string{});
                     animator.clipName = animatorJson.value("clip", std::string{});
@@ -1058,6 +1085,9 @@ bool Scene::Deserialize(const std::string& jsonText) {
                             state.clipName = stateJson.value("clip", std::string{});
                             state.speed =
                                 std::clamp(stateJson.value("speed", 1.0f), 0.0f, 10.0f);
+                            if (!std::isfinite(state.speed)) {
+                                state.speed = 1.0f;
+                            }
                             state.loop = stateJson.value("loop", true);
                             animator.states.push_back(std::move(state));
                         }
@@ -1101,9 +1131,61 @@ bool Scene::Deserialize(const std::string& jsonText) {
                                 transitionJson.value("hasExitTime", false);
                             transition.exitTime = std::clamp(
                                 transitionJson.value("exitTime", 1.0f), 0.0f, 1.0f);
+                            if (!std::isfinite(transition.exitTime)) {
+                                transition.exitTime = 1.0f;
+                            }
                             transition.transitionDuration = std::clamp(
                                 transitionJson.value("duration", 0.2f), 0.0f, 5.0f);
+                            if (!std::isfinite(transition.transitionDuration)) {
+                                transition.transitionDuration = 0.2f;
+                            }
                             animator.transitions.push_back(std::move(transition));
+                        }
+                    }
+                    // スプリングボーン（v11以降。旧形式には無いので空のまま＝無効）。
+                    animator.springEnabled = animatorJson.value("springEnabled", true);
+                    if (animatorJson.contains("springChains") &&
+                        animatorJson["springChains"].is_array()) {
+                        for (const Json& chainJson : animatorJson["springChains"]) {
+                            if (!chainJson.is_object()) {
+                                continue;
+                            }
+                            SpringBoneChain chain;
+                            chain.rootBoneName = chainJson.value("root", std::string{});
+                            chain.stiffness =
+                                std::clamp(chainJson.value("stiffness", 0.4f), 0.0f, 1.0f);
+                            chain.damping =
+                                std::clamp(chainJson.value("damping", 0.25f), 0.0f, 1.0f);
+                            chain.gravityScale = std::clamp(
+                                chainJson.value("gravityScale", 1.0f), -5.0f, 5.0f);
+                            chain.radius =
+                                std::clamp(chainJson.value("radius", 0.02f), 0.0f, 1.0f);
+                            chain.enabled = chainJson.value("enabled", true);
+                            if (!std::isfinite(chain.stiffness) ||
+                                !std::isfinite(chain.damping) ||
+                                !std::isfinite(chain.gravityScale) ||
+                                !std::isfinite(chain.radius)) {
+                                continue;
+                            }
+                            animator.springChains.push_back(std::move(chain));
+                        }
+                    }
+                    if (animatorJson.contains("springColliders") &&
+                        animatorJson["springColliders"].is_array()) {
+                        for (const Json& colliderJson : animatorJson["springColliders"]) {
+                            if (!colliderJson.is_object()) {
+                                continue;
+                            }
+                            SpringBoneCollider collider;
+                            collider.boneName = colliderJson.value("bone", std::string{});
+                            collider.offset =
+                                Vec3FromJson(colliderJson.value("offset", Json()), {});
+                            collider.radius =
+                                std::clamp(colliderJson.value("radius", 0.1f), 0.0f, 5.0f);
+                            if (!std::isfinite(collider.radius)) {
+                                continue;
+                            }
+                            animator.springColliders.push_back(std::move(collider));
                         }
                     }
                     entity.animator = animator;

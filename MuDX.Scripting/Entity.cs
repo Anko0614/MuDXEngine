@@ -109,6 +109,13 @@ public sealed class Entity : IEquatable<Entity>
     /// <summary>指定ステートへ即時遷移する（クロスフェード付き）。</summary>
     public void PlayAnimationState(string stateName) => Native.PlayAnimationState(Id, stateName);
 
+    /// <summary>スプリングボーン（髪・スカート等の揺れ物理）の有効/無効。</summary>
+    public bool SpringEnabled
+    {
+        get => Native.GetSpringEnabled(Id);
+        set => Native.SetSpringEnabled(Id, value);
+    }
+
     /// <summary>テキスト表示の文字列（TextRenderer）。コンポーネントが無ければ追加される。</summary>
     public string Text
     {

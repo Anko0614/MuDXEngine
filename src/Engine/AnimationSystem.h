@@ -62,9 +62,26 @@ public:
     void PlayAnimationState(std::uint32_t entityId, const std::string& stateName);
     // パラメータと現在ステートを開始状態へ戻す（エディタの再開始用）。
     void RestartStateMachine(std::uint32_t entityId);
+    // エディタでステート/パラメータが改名されたときに実行時状態の名前も追随させる。
+    void NotifyStateRenamed(std::uint32_t entityId, const std::string& oldName,
+                            const std::string& newName);
+    void NotifyParameterRenamed(std::uint32_t entityId, const std::string& oldName,
+                                const std::string& newName);
 
-    // クリップ＋アイドル＋クロスフェード込みでボーンパレットを計算する。
+    // スプリングボーンの有効/無効（C# Entity.SetSpringEnabled から呼ばれる）。
+    // AnimatorComponent の設定より優先される。
+    void SetSpringEnabled(std::uint32_t entityId, bool enabled);
+    bool IsSpringEnabled(std::uint32_t entityId) const;
+    // スプリング粒子の現在のワールド位置（デバッグ・検証用。無ければ false）。
+    bool GetSpringBoneWorldPosition(std::uint32_t entityId, const std::string& boneName,
+                                    Core::Vec3& outPosition) const;
+    // スプリング粒子の状態をリセットする（テレポート時など）。
+    void ResetSpringBones(std::uint32_t entityId);
+
+    // クリップ＋アイドル＋クロスフェード＋スプリングボーン込みでボーンパレットを計算する。
+    // entityWorld はスプリングのワールド空間シミュレーションに使う。
     void ComputePalettes(const Entity& entity, const ModelSkeleton& skeleton,
+                         const Core::Mat4& entityWorld,
                          std::vector<Core::Mat4>& outPalettes,
                          std::vector<Core::Mat4>& outNormalPalettes) const;
 
@@ -100,16 +117,45 @@ private:
         std::map<std::string, float> floatParameters;
         std::map<std::string, bool> boolParameters;
         std::set<std::string> triggerParameters;
+        // スプリングボーン実行時
+        struct SpringParticle {
+            Core::Vec3 position; // 現在位置（ワールド）
+            Core::Vec3 previous; // 前ステップの位置（ワールド）
+            bool valid = false;  // 位置が初期化済みか
+        };
+        struct SpringChainRuntime {
+            int rootBone = -1;
+            std::vector<int> bones;              // 根＋子孫（親が先の順）
+            std::vector<SpringParticle> particles; // bones と対応
+            SpringBoneChain settings;            // 構築時の設定（変更検出用）
+        };
+        struct SpringRuntime {
+            const ModelSkeleton* skeleton = nullptr;
+            std::vector<SpringChainRuntime> chains;
+            std::vector<SpringBoneChain> definitions;  // 構築時の定義（変更検出用）
+            std::vector<SpringBoneCollider> colliders; // 構築時の設定（変更検出用）
+            std::vector<int> boneChainIndex; // ボーン→チェーン番号（-1は対象外）
+            bool initialized = false;
+            float accumulator = 0.0f; // 未消化のシミュレーション時間
+            Core::Vec3 lastEntityPosition{};
+            bool hasLastEntityPosition = false;
+        };
+        SpringRuntime spring;
+        int springEnabledOverride = -1; // -1: Animator設定に従う、0: 無効、1: 有効
     };
     mutable std::map<std::uint32_t, State> m_states;
     std::wstring m_assetBaseDirectory;
     mutable std::map<std::string, MotionData> m_motionCache;
     mutable std::set<std::string> m_failedMotions;
 
-    void InitializeStateMachine(State& state, const AnimatorComponent& animator);
+    // resetParameters が false の場合は現在のパラメータ値を保持し、
+    // 未設定のものだけ既定値で補う（現在ステート消失時の復旧用）。
+    void InitializeStateMachine(State& state, const AnimatorComponent& animator,
+                                bool resetParameters);
     void EnterState(State& state, const AnimatorComponent& animator,
                     const std::string& stateName, float fadeDuration);
-    static bool ConditionHolds(const State& state, const TransitionCondition& condition);
+    static bool ConditionHolds(const State& state, const AnimatorComponent& animator,
+                               const TransitionCondition& condition);
     void UpdateStateMachine(const AnimatorComponent& animator, State& state, float dt);
 
     std::wstring ResolveAssetPath(const std::string& relativePath) const;
@@ -117,6 +163,14 @@ private:
     const RetargetMap& GetRetargetMap(State& state, const std::string& motionPath,
                                       const ModelSkeleton& skeleton,
                                       const MotionData& motion) const;
+
+    // スプリングボーン: アニメーション確定後のポーズへ揺れを適用する。
+    void ApplySpringBones(State& state, const AnimatorComponent& animator,
+                          const ModelSkeleton& skeleton, const Core::Mat4& entityWorld,
+                          std::vector<BonePose>& pose) const;
+    // チェーン定義から実行時構造を構築する（粒子の位置は可能な限り引き継ぐ）。
+    void BuildSpringRuntime(State& state, const AnimatorComponent& animator,
+                            const ModelSkeleton& skeleton) const;
 };
 
 // 瞬きウェイト（0〜1）を時刻から求める。数秒周期で短く1へ達する。
@@ -128,6 +182,11 @@ float ComputeBlinkWeight(float time);
 void ComputeBonePalettes(const ModelSkeleton& skeleton, const AnimatorComponent& animator,
                          float time, std::vector<Core::Mat4>& outPalettes,
                          std::vector<Core::Mat4>& outNormalPalettes);
+
+// ボーン名のパターンからスプリングボーンのチェーン候補を検出する。
+// 髪・尻尾・リボン等の名前を持つボーンのうち、親が同パターンでないものを根とし、
+// 子孫が1つ以上あるものだけを返す（既定パラメータ付き）。
+std::vector<SpringBoneChain> DetectSpringBoneChains(const ModelSkeleton& skeleton);
 
 // ブレンドシェイプの実効ウェイトをチャンネル順に求める。
 // 既定ウェイトへスクリプト設定を上書きし、瞬きは eye_close へ最大値で合成する。

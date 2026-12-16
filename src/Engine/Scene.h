@@ -195,6 +195,24 @@ struct AnimationTransition {
     float transitionDuration = 0.2f; // クロスフェード時間（秒）
 };
 
+// スプリングボーンのチェーン1件。rootBoneName のボーンを根として、
+// その子孫ボーン全体を粒子列として物理シミュレーションする（髪・スカート等の揺れ）。
+struct SpringBoneChain {
+    std::string rootBoneName; // チェーンの根ボーン名
+    float stiffness = 0.4f;   // 剛性（0〜1。アニメーション位置へ引き戻す強さ）
+    float damping = 0.25f;    // 減衰（0〜1。大きいほど揺れが早く収まる）
+    float gravityScale = 1.0f; // 重力倍率（1で通常の重力）
+    float radius = 0.02f;     // 粒子の衝突半径（ワールド単位）
+    bool enabled = true;
+};
+
+// スプリングボーン用の球コライダ1件。ボーンに付着し、粒子がめり込まないよう押し出す。
+struct SpringBoneCollider {
+    std::string boneName;   // 付着するボーン名
+    Core::Vec3 offset{};    // ボーン原点からのずれ（ボーンローカル）
+    float radius = 0.1f;    // 球の半径（ワールド単位）
+};
+
 // ボーンアニメーション。スキン付きFBXモデルに対して手続き的アイドル
 // （呼吸・頭の揺れ・瞬き）を再生する。ブレンドシェイプはC#からも操作できる。
 // states が空でない場合はステートマシンで再生し、空の場合は従来の
@@ -213,8 +231,13 @@ struct AnimatorComponent {
     std::vector<AnimatorParameter> parameters;
     std::vector<AnimationState> states;
     std::vector<AnimationTransition> transitions;
+    // スプリングボーン（髪・スカート等の揺れ物理）。springChains が空なら無効。
+    bool springEnabled = true; // スプリング全体の有効/無効
+    std::vector<SpringBoneChain> springChains;
+    std::vector<SpringBoneCollider> springColliders;
 
     bool HasStateMachine() const { return !states.empty(); }
+    bool HasSpringBones() const { return springEnabled && !springChains.empty(); }
     // 名前でステートを探す（見つからなければ nullptr）。
     const AnimationState* FindState(const std::string& name) const {
         for (const AnimationState& state : states) {
@@ -302,7 +325,7 @@ public:
     // 直近のUpdateで発生した衝突イベント（スクリプトへの通知用）。
     const std::vector<CollisionEvent>& GetCollisionEvents() const { return m_collisionEvents; }
 
-    // JSON形式で保存・読み込みする（形式バージョン10。旧バージョンも読める）。
+    // JSON形式で保存・読み込みする（形式バージョン11。旧バージョンも読める）。
     std::string Serialize() const;
     bool Deserialize(const std::string& jsonText);
 

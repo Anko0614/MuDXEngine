@@ -61,6 +61,8 @@ internal unsafe struct NativeApiTable
     // 現在のステート名を書き込む。戻り値は書き込んだバイト数（終端除く）。無ければ -1。
     public delegate* unmanaged[Cdecl]<uint, byte*, int, int> GetCurrentAnimationState;
     public delegate* unmanaged[Cdecl]<uint, byte*, void> PlayAnimationState;
+    public delegate* unmanaged[Cdecl]<uint, int, void> SetSpringEnabled;
+    public delegate* unmanaged[Cdecl]<uint, int> GetSpringEnabled;
 }
 
 /// <summary>ネイティブAPIへのアクセス口。Host.Initialize でテーブルを受け取る。</summary>
@@ -314,6 +316,18 @@ internal static unsafe class Native
         {
             _api->PlayAnimationState(id, p);
         }
+    }
+
+    public static void SetSpringEnabled(uint id, bool enabled)
+    {
+        if (_api == null) return;
+        _api->SetSpringEnabled(id, enabled ? 1 : 0);
+    }
+
+    public static bool GetSpringEnabled(uint id)
+    {
+        if (_api == null) return false;
+        return _api->GetSpringEnabled(id) != 0;
     }
 
     public static float GetBlendShape(uint id, string name)

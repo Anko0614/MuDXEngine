@@ -188,6 +188,10 @@ Core::Mat4 AnimationClipData::SampleWorld(const AnimationBoneTrack& track, float
     if (track.worldMatrices.empty()) {
         return Core::Mat4Identity();
     }
+    // 非有限の時刻ではインデックス計算が壊れるため先頭フレームとして扱う。
+    if (!std::isfinite(time)) {
+        time = 0.0f;
+    }
     const float frame = std::clamp(time * sampleRate, 0.0f,
                                    static_cast<float>(track.worldMatrices.size() - 1));
     const std::size_t index = static_cast<std::size_t>(frame);
