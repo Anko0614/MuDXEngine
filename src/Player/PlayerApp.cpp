@@ -100,11 +100,13 @@ bool PlayerApp::LoadScene(const std::string& relativePath) {
 }
 
 void PlayerApp::Update(float deltaTime) {
-    // スクリプト（入力→速度設定など）→ 物理 → 衝突通知、の順で進める。
+    // スクリプト（入力→速度設定など）→ アニメーション → 物理 → 衝突通知、の順で進める。
+    // ルートモーションのエンティティ移動を物理より前に適用し、
+    // めり込みが同じステップで押し戻されるようにする（エディタPlayと同じ順序）。
     m_scriptSystem.Update(m_scene, deltaTime, m_engine->GetInput());
+    m_animationSystem.Update(m_scene, deltaTime);
     m_scene.Update(deltaTime);
     m_particleSystem.Update(m_scene, deltaTime);
-    m_animationSystem.Update(m_scene, deltaTime);
     m_scriptSystem.DispatchCollisions(m_scene);
     // スクリプトからのシーン遷移要求があれば、ステップの終わりに差し替える。
     std::string loadPath;
