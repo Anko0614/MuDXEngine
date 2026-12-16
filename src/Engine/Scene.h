@@ -37,6 +37,9 @@ struct MeshRendererComponent {
     float uvRepeat = 1.0f;
     std::string texturePath; // テクスチャ画像の相対パス（空なら色のみ）
     std::string modelPath;   // OBJモデルの相対パス（Custom時のみ）
+    // マテリアルの上書き（-1: モデル側の値を使う。0〜1で上書き）。
+    float materialRoughness = -1.0f;
+    float materialMetallic = -1.0f;
 };
 
 struct LightComponent {
@@ -46,6 +49,7 @@ struct LightComponent {
     float shadowStrength = 1.0f; // 影の濃さ（0: 影なし、1: 完全に暗くする）
     float shadowDistance = 40.0f; // 影を描く範囲の半径（カメラ中心、ワールド単位）
     int shadowMapSize = 2048;     // シャドウマップ解像度（1024 / 2048 / 4096）
+    float ambientStrength = 1.0f; // 半球環境光の強さ（0で環境光なし）
 };
 
 struct CameraComponent {

@@ -33,7 +33,7 @@ void Texture::AnalyzeAlpha(const std::uint8_t* rgbaPixels, std::uint32_t width,
 }
 
 bool Texture::CreateFromPixels(ID3D11Device* device, const std::uint8_t* rgbaPixels,
-                               std::uint32_t width, std::uint32_t height) {
+                               std::uint32_t width, std::uint32_t height, bool srgb) {
     m_width = width;
     m_height = height;
     AnalyzeAlpha(rgbaPixels, width, height);
@@ -43,7 +43,7 @@ bool Texture::CreateFromPixels(ID3D11Device* device, const std::uint8_t* rgbaPix
     desc.Height = height;
     desc.MipLevels = 1;
     desc.ArraySize = 1;
-    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.Format = srgb ? DXGI_FORMAT_R8G8B8A8_UNORM_SRGB : DXGI_FORMAT_R8G8B8A8_UNORM;
     desc.SampleDesc.Count = 1;
     desc.SampleDesc.Quality = 0;
     desc.Usage = D3D11_USAGE_DEFAULT;
@@ -71,7 +71,7 @@ bool Texture::CreateFromPixels(ID3D11Device* device, const std::uint8_t* rgbaPix
 namespace {
 
 // WICデコーダからRGBAピクセルを取り出してテクスチャを作る共通処理。
-bool DecodeWithWic(ID3D11Device* device, Texture& texture,
+bool DecodeWithWic(ID3D11Device* device, Texture& texture, bool srgb,
                    const std::function<HRESULT(IWICImagingFactory*, IWICBitmapDecoder**)>&
                        createDecoder) {
     const HRESULT hrCo = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
@@ -108,7 +108,8 @@ bool DecodeWithWic(ID3D11Device* device, Texture& texture,
                         hr = converter->CopyPixels(nullptr, width * 4,
                                                    static_cast<UINT>(pixels.size()), pixels.data());
                         if (SUCCEEDED(hr)) {
-                            succeeded = texture.CreateFromPixels(device, pixels.data(), width, height);
+                            succeeded =
+                                texture.CreateFromPixels(device, pixels.data(), width, height, srgb);
                         } else {
                             Core::LogError("WIC CopyPixels failed");
                         }
@@ -130,8 +131,8 @@ bool DecodeWithWic(ID3D11Device* device, Texture& texture,
 
 } // namespace
 
-bool Texture::LoadFromFile(ID3D11Device* device, const std::wstring& path) {
-    return DecodeWithWic(device, *this,
+bool Texture::LoadFromFile(ID3D11Device* device, const std::wstring& path, bool srgb) {
+    return DecodeWithWic(device, *this, srgb,
                          [&path](IWICImagingFactory* factory, IWICBitmapDecoder** decoder) {
                              return factory->CreateDecoderFromFilename(
                                  path.c_str(), nullptr, GENERIC_READ,
@@ -139,11 +140,12 @@ bool Texture::LoadFromFile(ID3D11Device* device, const std::wstring& path) {
                          });
 }
 
-bool Texture::LoadFromMemory(ID3D11Device* device, const std::uint8_t* data, std::size_t size) {
+bool Texture::LoadFromMemory(ID3D11Device* device, const std::uint8_t* data, std::size_t size,
+                             bool srgb) {
     if (data == nullptr || size == 0) {
         return false;
     }
-    return DecodeWithWic(device, *this,
+    return DecodeWithWic(device, *this, srgb,
                          [data, size](IWICImagingFactory* factory, IWICBitmapDecoder** decoder) {
                              Microsoft::WRL::ComPtr<IWICStream> stream;
                              HRESULT hr = factory->CreateStream(&stream);

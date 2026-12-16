@@ -1980,6 +1980,21 @@ void EditorScene::DrawInspectorPanel() {
                 }
             }
             ImGui::DragFloat("UV Repeat", &entity->meshRenderer->uvRepeat, 0.1f, 0.1f, 50.0f);
+            // マテリアルの上書き（-1: モデル側の値を使う）。
+            {
+                bool useModelMaterial = entity->meshRenderer->materialRoughness < 0.0f &&
+                                        entity->meshRenderer->materialMetallic < 0.0f;
+                if (ImGui::Checkbox("Use Model Material", &useModelMaterial)) {
+                    entity->meshRenderer->materialRoughness = useModelMaterial ? -1.0f : 0.5f;
+                    entity->meshRenderer->materialMetallic = useModelMaterial ? -1.0f : 0.0f;
+                }
+                if (!useModelMaterial) {
+                    ImGui::SliderFloat("Roughness", &entity->meshRenderer->materialRoughness,
+                                       0.0f, 1.0f);
+                    ImGui::SliderFloat("Metallic", &entity->meshRenderer->materialMetallic, 0.0f,
+                                       1.0f);
+                }
+            }
             if (ImGui::Button("Remove Mesh Renderer")) {
                 entity->meshRenderer.reset();
             }
@@ -2880,6 +2895,8 @@ void EditorScene::DrawInspectorPanel() {
         if (ImGui::CollapsingHeader("Light", ImGuiTreeNodeFlags_DefaultOpen)) {
             ImGui::ColorEdit3("Light Color", &entity->light->color.r);
             ImGui::DragFloat("Intensity", &entity->light->intensity, 0.02f, 0.0f, 5.0f);
+            ImGui::DragFloat("Ambient Strength", &entity->light->ambientStrength, 0.02f, 0.0f,
+                             3.0f);
             ImGui::Checkbox("Cast Shadow", &entity->light->castShadow);
             if (entity->light->castShadow) {
                 ImGui::SliderFloat("Shadow Strength", &entity->light->shadowStrength, 0.0f, 1.0f);

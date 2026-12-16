@@ -53,6 +53,19 @@ private:
             Graphics::Texture embeddedTexture; // FBX埋め込みテクスチャ
             bool hasEmbeddedTexture = false;
             bool alphaCutout = false; // アルファ切り抜き＋両面描画
+            // PBRマテリアル（法線・粗さ・金属感）。テクスチャはリニアで読む。
+            std::string normalTexturePath;
+            Graphics::Texture embeddedNormalTexture;
+            bool hasEmbeddedNormalTexture = false;
+            std::string roughnessTexturePath;
+            Graphics::Texture embeddedRoughnessTexture;
+            bool hasEmbeddedRoughnessTexture = false;
+            std::string metallicTexturePath;
+            Graphics::Texture embeddedMetallicTexture;
+            bool hasEmbeddedMetallicTexture = false;
+            float roughness = 0.5f;
+            float metallic = 0.0f;
+            float normalScale = 1.0f;
         };
         Graphics::VertexBuffer vertexBuffer;
         Graphics::IndexBuffer indexBuffer;
@@ -98,6 +111,11 @@ private:
         float skinningEnabled;    // 1でボーンスキニング有効
         float morphEnabled;       // 1でブレンドシェイプ有効
         float skinningPadding[2];
+        Core::Color cameraPosition{0.0f, 0.0f, 0.0f, 0.0f}; // xyz: カメラのワールド位置
+        // x: 粗さ、y: 金属感、z: 法線マップの強さ、w: 法線マップ有効（1で有効）
+        Core::Color materialParams{0.5f, 0.0f, 1.0f, 0.0f};
+        // x: 半球環境光の強さ、y: リムライトの強さ
+        Core::Color ambientParams{1.0f, 0.35f, 0.0f, 0.0f};
         Core::Color morphWeights[128]; // チャンネルごとのウェイト（512チャンネル分）
     };
     // スキニング入力をシェーダへ渡す（定数とStructuredBufferのバインド）。
@@ -108,11 +126,13 @@ private:
     // （texture はテクスチャ未設定サブメッシュの代替として使う）。
     // transparentPass が true の場合は半透明サブメッシュだけを描く（false はそれ以外）。
     // receiveShadow が false の場合は影を受けない（グリッド・ワイヤーフレーム用）。
+    // materialRoughness / materialMetallic が0以上の場合はモデル側のマテリアル値を上書きする。
     void DrawMesh(Mesh& mesh, const Core::Mat4& world, const Core::Mat4& viewProjection,
                   Graphics::Texture& texture, const Core::Color& tint, float uvRepeat,
                   D3D11_PRIMITIVE_TOPOLOGY topology, bool useSubMeshTextures = false,
                   bool transparentPass = false, const SkinningData* skinning = nullptr,
-                  bool receiveShadow = true);
+                  bool receiveShadow = true, float materialRoughness = -1.0f,
+                  float materialMetallic = -1.0f);
     // メッシュエンティティ1件分の描画情報（影・本体・半透明・輪郭で共通）。
     // スキニング入力は1回だけ作り、全パスで同じポーズを使う。
     struct RenderItem {
@@ -124,6 +144,8 @@ private:
         Core::Mat4 world;
         Core::Color tint{1.0f, 1.0f, 1.0f, 1.0f};
         float uvRepeat = 1.0f;
+        float materialRoughness = -1.0f; // -1: モデル側の値を使う
+        float materialMetallic = -1.0f;
         SkinningData skinning;
         bool hasSkinning = false;
     };
@@ -158,6 +180,8 @@ private:
 
     // 相対パスのテクスチャを取得する（キャッシュ付き）。失敗時は白テクスチャ。
     Graphics::Texture& GetTexture(const std::string& relativePath);
+    // モデル用テクスチャを取得する（sRGBとして読む。キャッシュ付き）。
+    Graphics::Texture& GetModelTexture(const std::string& relativePath);
     // 相対パスのOBJモデルを取得する（キャッシュ付き）。失敗時は立方体。
     Mesh& GetModelMesh(const std::string& relativePath);
     std::wstring ResolveAssetPath(const std::string& relativePath) const;
@@ -168,6 +192,7 @@ private:
     Graphics::ConstantBuffer m_constantBuffer;
     Microsoft::WRL::ComPtr<ID3D11SamplerState> m_samplerState;
     Graphics::Texture m_whiteTexture;
+    Graphics::Texture m_flatNormalTexture; // 法線マップ未設定時の平坦な法線（128,128,255）
     Graphics::Texture m_checkerTexture;
     Graphics::Texture m_particleTexture; // 柔らかい円（既定のパーティクル画像）
 
@@ -205,6 +230,8 @@ private:
     // Render() がシーンのライトから設定する現在のライト定数。
     Core::Color m_lightDirection{0.4f, 0.8f, -0.3f, 1.0f};
     Core::Color m_lightColor{1.0f, 1.0f, 1.0f, 1.0f};
+    Core::Vec3 m_cameraPosition{}; // Render() がビュー行列から求めるカメラ位置
+    float m_ambientStrength = 1.0f;
 
     // シャドウマップ（深度テクスチャ＋比較サンプラー＋深度専用ピクセルシェーダ）。
     Graphics::PixelShader m_shadowPixelShader;
@@ -222,6 +249,7 @@ private:
     std::wstring m_assetBaseDirectory;
     std::map<std::string, FontEntry> m_fontCache;
     std::map<std::string, Graphics::Texture> m_textureCache;
+    std::map<std::string, Graphics::Texture> m_modelTextureCache; // sRGBで読んだモデル用
     std::map<std::string, Mesh> m_modelCache;
     std::set<std::string> m_failedAssets; // 読み込み失敗済み（再試行とログ連発を防ぐ）
 };

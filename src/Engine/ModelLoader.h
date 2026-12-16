@@ -18,7 +18,15 @@ struct ModelVertex {
     Core::Color color{1.0f, 1.0f, 1.0f, 1.0f}; // マテリアルの拡散色
     std::uint32_t boneIndices[4] = {0, 0, 0, 0}; // 影響するボーン（最大4本）
     float boneWeights[4] = {0.0f, 0.0f, 0.0f, 0.0f}; // 正規化済みウェイト（合計1）
+    Core::Vec3 tangent{1.0f, 0.0f, 0.0f}; // 法線マップ用の接線（UVのU方向）
+    float tangentSign = 1.0f;             // 従法線の向き（±1）
 };
+
+// 頂点の接線を位置とUVから計算する（法線マップ用）。
+// 三角形ごとに求めた接線・従法線を頂点へ蓄積し、法線で直交化する。
+// UVが退化した頂点では法線に直交する任意の接線を使う。
+void ComputeModelTangents(std::vector<ModelVertex>& vertices,
+                          const std::vector<std::uint32_t>& indices);
 
 // 骨格のボーン1本。行列はモデル空間基準（行ベクトル方式）。
 struct ModelBone {
@@ -86,6 +94,13 @@ struct ModelSubMesh {
     std::uint32_t indexCount = 0;
     ModelTextureInfo texture;
     bool alphaCutout = false; // テクスチャのアルファで切り抜く（髪など）
+    // PBRマテリアル情報（FBXのpbr値。テクスチャがある場合は値×テクセルで使う）。
+    ModelTextureInfo normalTexture;    // 法線マップ（リニアで読む）
+    ModelTextureInfo roughnessTexture; // 粗さマップ（R成分）
+    ModelTextureInfo metallicTexture;  // 金属感マップ（R成分）
+    float roughness = 0.5f;            // 粗さ（0: 鏡面、1: 拡散）
+    float metallic = 0.0f;             // 金属感（0: 非金属、1: 金属）
+    float normalScale = 1.0f;          // 法線マップの強さ
 };
 
 // FBX ファイルを読み込む（ufbx使用）。全メッシュをワールド変換込みで統合し、

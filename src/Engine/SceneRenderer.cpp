@@ -23,6 +23,8 @@ struct Vertex {
     Core::Color color;
     std::uint32_t boneIndices[4] = {0, 0, 0, 0};
     float boneWeights[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    Core::Vec3 tangent{1.0f, 0.0f, 0.0f}; // 法線マップ用の接線（UVのU方向）
+    float tangentSign = 1.0f;             // 従法線の向き（±1）
 };
 
 // ブレンドシェイプのGPU用エントリ（HLSL側の MorphEntry とレイアウト一致）。
@@ -60,6 +62,9 @@ cbuffer Scene : register(b0)
     float skinningEnabled;
     float morphEnabled;
     float2 skinningPadding;
+    float4 cameraPosition; // xyz: カメラのワールド位置
+    float4 materialParams; // x: 粗さ、y: 金属感、z: 法線マップの強さ、w: 法線マップ有効
+    float4 ambientParams;  // x: 半球環境光の強さ、y: リムライトの強さ
     float4 morphWeights[128];
 };
 
@@ -67,6 +72,27 @@ Texture2D meshTexture : register(t0);
 SamplerState meshSampler : register(s0);
 Texture2D<float> shadowMap : register(t5);
 SamplerComparisonState shadowSampler : register(s1);
+Texture2D normalTexture : register(t6);
+Texture2D roughnessTexture : register(t7);
+Texture2D metallicTexture : register(t8);
+
+// sRGB（表示用）からリニアへ変換する。拡散テクスチャはsRGBビューで読むため
+// ハードウェア変換済みであり、ここでは色定数（頂点色・ティント・ライト色）へ使う。
+float3 SrgbToLinear(float3 c)
+{
+    float3 lo = c / 12.92f;
+    float3 hi = pow(max((c + 0.055f) / 1.055f, 0.0f), 2.4f);
+    return lerp(hi, lo, step(c, 0.04045f));
+}
+
+// リニアからsRGB（表示用）へ変換する。描画先はUNORMのためシェーダで変換する。
+float3 LinearToSrgb(float3 c)
+{
+    c = clamp(c, 0.0f, 1.0f);
+    float3 lo = c * 12.92f;
+    float3 hi = 1.055f * pow(c, 1.0f / 2.4f) - 0.055f;
+    return lerp(hi, lo, step(c, 0.0031308f));
+}
 
 // ボーン行列は float4 の行として渡す（1ボーン=4行）。
 StructuredBuffer<float4> bonePalette : register(t1);
@@ -89,6 +115,7 @@ struct VSInput
     float4 color : COLOR;
     uint4 boneIndices : BLENDINDICES;
     float4 boneWeights : BLENDWEIGHT;
+    float4 tangent : TANGENT; // xyz: 接線、w: 従法線の向き（±1）
     uint vertexId : SV_VertexID;
 };
 
@@ -99,6 +126,7 @@ struct VSOutput
     float2 uv : TEXCOORD;
     float4 color : COLOR;
     float3 worldPosition : TEXCOORD1;
+    float4 tangent : TANGENT;
 };
 
 // ボーンパレットで位置を変形する（行ベクトル方式）。
@@ -147,16 +175,19 @@ VSOutput VSMain(VSInput input)
             normal += entry.normalOffset * w;
         }
     }
+    float3 tangent = input.tangent.xyz;
     if (skinningEnabled > 0.5f) {
         float weightSum = dot(input.boneWeights, float4(1.0f, 1.0f, 1.0f, 1.0f));
         if (weightSum > 0.001f) {
             pos = SkinPosition(pos, input.boneIndices, input.boneWeights);
             normal = SkinNormal(normal, input.boneIndices, input.boneWeights);
+            tangent = SkinNormal(tangent, input.boneIndices, input.boneWeights);
         }
     }
     output.position = mul(float4(pos, 1.0f), mvp);
     output.worldPosition = mul(float4(pos, 1.0f), world).xyz;
     output.normal = mul(normal, (float3x3)world);
+    output.tangent = float4(mul(tangent, (float3x3)world), input.tangent.w);
     if (outlineThickness > 0.0f) {
         // 選択輪郭: 画面上で一定ピクセルだけずらして描く（複数方向に描いて
         // シルエットを膨らませる）。法線方向への膨らませと違い、平面や
@@ -204,6 +235,26 @@ float ComputeShadowFactor(float3 worldPosition, float3 normal)
     return lerp(1.0f, lit, shadowParams.x);
 }
 
+// GGX鏡面反射（ShadingMath.hのCPU実装と同じ式）。
+float3 GgxSpecular(float3 normal, float3 lightDir, float3 viewDir, float roughness,
+                   float metallic, float3 albedo, float ndl)
+{
+    float3 halfVec = normalize(lightDir + viewDir);
+    float ndv = saturate(dot(normal, viewDir));
+    float ndh = saturate(dot(normal, halfVec));
+    float vdh = saturate(dot(viewDir, halfVec));
+    float alpha = roughness * roughness;
+    float alpha2 = alpha * alpha;
+    float denom = ndh * ndh * (alpha2 - 1.0f) + 1.0f;
+    float distribution = alpha2 / (3.14159265f * denom * denom + 1e-8f);
+    float k = (roughness + 1.0f) * (roughness + 1.0f) * 0.125f;
+    float geometryV = ndv / (ndv * (1.0f - k) + k + 1e-8f);
+    float geometryL = ndl / (ndl * (1.0f - k) + k + 1e-8f);
+    float3 f0 = 0.04f * (1.0f - metallic) + albedo * metallic;
+    float3 fresnel = f0 + (1.0f - f0) * pow(1.0f - vdh, 5.0f);
+    return fresnel * (distribution * geometryV * geometryL * ndl / (4.0f * ndv * ndl + 1e-4f));
+}
+
 float4 PSMain(VSOutput input, bool isFrontFace : SV_IsFrontFace) : SV_TARGET
 {
     float4 texColor = meshTexture.Sample(meshSampler, input.uv);
@@ -217,11 +268,39 @@ float4 PSMain(VSOutput input, bool isFrontFace : SV_IsFrontFace) : SV_TARGET
     if (!isFrontFace) {
         normal = -normal; // 両面描画時に裏面の法線を反転する
     }
-    float diffuse = max(dot(normal, normalize(lightDirection.xyz)), 0.0f);
+    if (materialParams.w > 0.5f) {
+        // 法線マップ: 接空間法線でワールド法線を傾ける。
+        float3 tangent = normalize(input.tangent.xyz - normal * dot(normal, input.tangent.xyz));
+        float3 bitangent = cross(normal, tangent) * input.tangent.w;
+        float3 tsNormal = normalTexture.Sample(meshSampler, input.uv).xyz * 2.0f - 1.0f;
+        tsNormal.xy *= materialParams.z;
+        normal = normalize(tangent * tsNormal.x + bitangent * tsNormal.y + normal * tsNormal.z);
+    }
+    float roughness = clamp(materialParams.x * roughnessTexture.Sample(meshSampler, input.uv).r,
+                            0.05f, 1.0f);
+    float metallic = clamp(materialParams.y * metallicTexture.Sample(meshSampler, input.uv).r,
+                           0.0f, 1.0f);
+    // ライティングはリニア空間で行う。拡散テクスチャはsRGBビューで変換済み。
+    float3 albedo = texColor.rgb * SrgbToLinear(input.color.rgb) * SrgbToLinear(tint.rgb);
+    float3 lightDir = normalize(lightDirection.xyz);
+    float3 viewDir = normalize(cameraPosition.xyz - input.worldPosition);
+    float ndl = saturate(dot(normal, lightDir));
     float shadowFactor = ComputeShadowFactor(input.worldPosition, normal);
-    float3 lighting = 0.35f + lightColor.rgb * diffuse * shadowFactor * lightDirection.w * 0.65f;
-    return float4(texColor.rgb * input.color.rgb * tint.rgb * lighting,
-                  texColor.a * input.color.a * tint.a);
+    float3 lightLinear = SrgbToLinear(lightColor.rgb) * lightDirection.w;
+    float3 specular = GgxSpecular(normal, lightDir, viewDir, roughness, metallic, albedo, ndl);
+    float3 direct = lightLinear * (albedo * ndl * (1.0f - metallic) + specular) * shadowFactor;
+    // 半球環境光（空と地面の色を法線の上下で混ぜる）。
+    float3 skyColor = float3(0.50f, 0.58f, 0.72f);
+    float3 groundColor = float3(0.28f, 0.22f, 0.18f);
+    float3 ambientLight = lerp(groundColor, skyColor, normal.y * 0.5f + 0.5f) *
+                          ambientParams.x * 0.6f;
+    float3 f0 = 0.04f * (1.0f - metallic) + albedo * metallic;
+    float3 ambient = albedo * ambientLight * (1.0f - metallic * 0.7f) +
+                     f0 * ambientLight * (1.0f - roughness) * 0.5f;
+    // リムライト: 輪郭を光の側で際立たせる。
+    float rim = pow(1.0f - saturate(dot(normal, viewDir)), 3.0f) * ndl * ambientParams.y;
+    float3 color = direct + ambient + lightLinear * rim;
+    return float4(LinearToSrgb(color), texColor.a * input.color.a * tint.a);
 }
 
 // シャドウマップ用ピクセルシェーダ。色は書かず、アルファ切り抜きだけ効かせる
@@ -565,11 +644,18 @@ bool CreateCheckerTexture(Graphics::GraphicsDevice& graphics, Graphics::Texture&
             pixel[3] = 255;
         }
     }
-    return outTexture.CreateFromPixels(graphics.GetDevice(), pixels.data(), kSize, kSize);
+    // モデル用テクスチャとしてsRGBで作る（ライティングはリニア空間で行う）。
+    return outTexture.CreateFromPixels(graphics.GetDevice(), pixels.data(), kSize, kSize, true);
 }
 
 bool CreateWhiteTexture(Graphics::GraphicsDevice& graphics, Graphics::Texture& outTexture) {
     const std::uint8_t pixel[] = {255, 255, 255, 255};
+    return outTexture.CreateFromPixels(graphics.GetDevice(), pixel, 1, 1);
+}
+
+// 法線マップ未設定時の平坦な法線テクスチャ（接空間で真上を向く）。
+bool CreateFlatNormalTexture(Graphics::GraphicsDevice& graphics, Graphics::Texture& outTexture) {
+    const std::uint8_t pixel[] = {128, 128, 255, 255};
     return outTexture.CreateFromPixels(graphics.GetDevice(), pixel, 1, 1);
 }
 
@@ -586,6 +672,7 @@ bool SceneRenderer::Initialize(Graphics::GraphicsDevice& graphics) {
         {"COLOR", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 32, D3D11_INPUT_PER_VERTEX_DATA, 0},
         {"BLENDINDICES", 0, DXGI_FORMAT_R32G32B32A32_UINT, 0, 48, D3D11_INPUT_PER_VERTEX_DATA, 0},
         {"BLENDWEIGHT", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 64, D3D11_INPUT_PER_VERTEX_DATA, 0},
+        {"TANGENT", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 80, D3D11_INPUT_PER_VERTEX_DATA, 0},
     };
     // スプライトシェーダはボーン属性を使わないため、先頭4要素だけのレイアウトを使う。
     const D3D11_INPUT_ELEMENT_DESC spriteLayout[] = {
@@ -746,6 +833,9 @@ bool SceneRenderer::Initialize(Graphics::GraphicsDevice& graphics) {
     if (!CreateWhiteTexture(graphics, m_whiteTexture)) {
         return false;
     }
+    if (!CreateFlatNormalTexture(graphics, m_flatNormalTexture)) {
+        return false;
+    }
     if (!CreateParticleTexture(graphics, m_particleTexture)) {
         return false;
     }
@@ -825,7 +915,7 @@ int SceneRenderer::SubMeshAlphaMode(Mesh::SubMesh& subMesh, Graphics::Texture& f
     if (subMesh.hasEmbeddedTexture) {
         texture = &subMesh.embeddedTexture;
     } else if (!subMesh.texturePath.empty()) {
-        texture = &GetTexture(subMesh.texturePath);
+        texture = &GetModelTexture(subMesh.texturePath);
     }
     if (!texture->HasAlpha()) {
         return subMesh.alphaCutout ? 1 : 0;
@@ -1016,7 +1106,7 @@ void SceneRenderer::DrawShadowMesh(RenderItem& item, const ShadowCamera& shadowC
             if (subMesh.hasEmbeddedTexture) {
                 subTexture = &subMesh.embeddedTexture;
             } else if (!subMesh.texturePath.empty()) {
-                subTexture = &GetTexture(subMesh.texturePath);
+                subTexture = &GetModelTexture(subMesh.texturePath);
             }
             ID3D11ShaderResourceView* view = subTexture->GetView();
             context->PSSetShaderResources(0, 1, &view);
@@ -1134,7 +1224,7 @@ void SceneRenderer::DrawSelectionOutline(const std::vector<RenderItem*>& items,
                 if (subMesh.hasEmbeddedTexture) {
                     subTexture = &subMesh.embeddedTexture;
                 } else if (!subMesh.texturePath.empty()) {
-                    subTexture = &GetTexture(subMesh.texturePath);
+                    subTexture = &GetModelTexture(subMesh.texturePath);
                 }
                 ID3D11ShaderResourceView* view = subTexture->GetView();
                 context->PSSetShaderResources(0, 1, &view);
@@ -1190,7 +1280,8 @@ void SceneRenderer::DrawMesh(Mesh& mesh, const Core::Mat4& world, const Core::Ma
                              Graphics::Texture& texture, const Core::Color& tint, float uvRepeat,
                              D3D11_PRIMITIVE_TOPOLOGY topology, bool useSubMeshTextures,
                              bool transparentPass, const SkinningData* skinning,
-                             bool receiveShadow) {
+                             bool receiveShadow, float materialRoughness,
+                             float materialMetallic) {
     ID3D11DeviceContext* context = m_graphics->GetContext();
 
     SceneConstants constants;
@@ -1210,8 +1301,51 @@ void SceneRenderer::DrawMesh(Mesh& mesh, const Core::Mat4& world, const Core::Ma
     constants.lightDirection = m_lightDirection;
     constants.lightColor = m_lightColor;
     constants.shadowParams = receiveShadow ? m_shadowParams : Core::Color{0.0f, 0.0f, 0.0f, 0.0f};
+    constants.cameraPosition = {m_cameraPosition.x, m_cameraPosition.y, m_cameraPosition.z, 0.0f};
+    constants.ambientParams = {m_ambientStrength, 0.35f, 0.0f, 0.0f};
     BindSkinning(mesh, skinning, constants);
-    m_constantBuffer.Update(context, &constants, sizeof(constants));
+
+    // マテリアル用テクスチャ（法線・粗さ・金属感）をバインドする。
+    // 未設定の場合は平坦な法線・白テクスチャを使い、値だけで質感が決まる。
+    const auto bindMaterialTextures = [this, context](Mesh::SubMesh* subMesh) {
+        ID3D11ShaderResourceView* normalView = m_flatNormalTexture.GetView();
+        ID3D11ShaderResourceView* roughnessView = m_whiteTexture.GetView();
+        ID3D11ShaderResourceView* metallicView = m_whiteTexture.GetView();
+        if (subMesh != nullptr) {
+            if (subMesh->hasEmbeddedNormalTexture) {
+                normalView = subMesh->embeddedNormalTexture.GetView();
+            } else if (!subMesh->normalTexturePath.empty()) {
+                normalView = GetTexture(subMesh->normalTexturePath).GetView();
+            }
+            if (subMesh->hasEmbeddedRoughnessTexture) {
+                roughnessView = subMesh->embeddedRoughnessTexture.GetView();
+            } else if (!subMesh->roughnessTexturePath.empty()) {
+                roughnessView = GetTexture(subMesh->roughnessTexturePath).GetView();
+            }
+            if (subMesh->hasEmbeddedMetallicTexture) {
+                metallicView = subMesh->embeddedMetallicTexture.GetView();
+            } else if (!subMesh->metallicTexturePath.empty()) {
+                metallicView = GetTexture(subMesh->metallicTexturePath).GetView();
+            }
+        }
+        context->PSSetShaderResources(6, 1, &normalView);
+        context->PSSetShaderResources(7, 1, &roughnessView);
+        context->PSSetShaderResources(8, 1, &metallicView);
+    };
+    const auto materialParamsOf = [materialRoughness, materialMetallic](Mesh::SubMesh* subMesh) {
+        const float roughness =
+            materialRoughness >= 0.0f ? materialRoughness
+                                      : (subMesh != nullptr ? subMesh->roughness : 0.5f);
+        const float metallic =
+            materialMetallic >= 0.0f ? materialMetallic
+                                     : (subMesh != nullptr ? subMesh->metallic : 0.0f);
+        const bool hasNormalMap =
+            subMesh != nullptr && (subMesh->hasEmbeddedNormalTexture ||
+                                   !subMesh->normalTexturePath.empty());
+        return Core::Color{roughness, metallic,
+                           subMesh != nullptr ? subMesh->normalScale : 1.0f,
+                           hasNormalMap ? 1.0f : 0.0f};
+    };
 
     mesh.vertexBuffer.Bind(context);
     mesh.indexBuffer.Bind(context);
@@ -1228,10 +1362,12 @@ void SceneRenderer::DrawMesh(Mesh& mesh, const Core::Mat4& world, const Core::Ma
             if (subMesh.hasEmbeddedTexture) {
                 subTexture = &subMesh.embeddedTexture;
             } else if (!subMesh.texturePath.empty()) {
-                subTexture = &GetTexture(subMesh.texturePath);
+                subTexture = &GetModelTexture(subMesh.texturePath);
             }
             ID3D11ShaderResourceView* view = subTexture->GetView();
             context->PSSetShaderResources(0, 1, &view);
+            bindMaterialTextures(&subMesh);
+            constants.materialParams = materialParamsOf(&subMesh);
             // 切り抜きはdiscard、半透明はブレンド。どちらも両面描画する。
             constants.alphaCutout = alphaMode == 1 ? 1.0f : 0.0f;
             m_constantBuffer.Update(context, &constants, sizeof(constants));
@@ -1244,6 +1380,9 @@ void SceneRenderer::DrawMesh(Mesh& mesh, const Core::Mat4& world, const Core::Ma
     if (transparentPass) {
         return; // サブメッシュを持たないメッシュは不透明パスでのみ描く
     }
+    bindMaterialTextures(nullptr);
+    constants.materialParams = materialParamsOf(nullptr);
+    m_constantBuffer.Update(context, &constants, sizeof(constants));
     ID3D11ShaderResourceView* view = texture.GetView();
     context->PSSetShaderResources(0, 1, &view);
     context->DrawIndexed(mesh.indexBuffer.GetCount(), 0, 0);
@@ -1504,9 +1643,16 @@ void SceneRenderer::Render(const Scene& scene, const Core::Mat4& view,
         }
         m_lightDirection = {-forward.x, -forward.y, -forward.z, light->light->intensity};
         m_lightColor = light->light->color;
+        m_ambientStrength = light->light->ambientStrength;
     } else {
         m_lightDirection = {0.4f, 0.8f, -0.3f, 1.0f};
         m_lightColor = kWhite;
+        m_ambientStrength = 1.0f;
+    }
+    {
+        // 鏡面反射の視線方向に使うカメラ位置をビュー行列から求める。
+        const Core::Mat4 inverseView = Core::Mat4Inverse(view);
+        m_cameraPosition = {inverseView.m[3][0], inverseView.m[3][1], inverseView.m[3][2]};
     }
 
     // メッシュエンティティの描画情報を先に作る。スキニング入力はここで1回だけ
@@ -1529,7 +1675,7 @@ void SceneRenderer::Render(const Scene& scene, const Core::Mat4& view,
         if (entity.meshRenderer->checkerTexture) {
             item.texture = &m_checkerTexture;
         } else if (!entity.meshRenderer->texturePath.empty()) {
-            item.texture = &GetTexture(entity.meshRenderer->texturePath);
+            item.texture = &GetModelTexture(entity.meshRenderer->texturePath);
         } else {
             // テクスチャ未指定時はモデル側のサブメッシュ毎テクスチャを使う。
             item.useSubMeshTextures = true;
@@ -1538,6 +1684,8 @@ void SceneRenderer::Render(const Scene& scene, const Core::Mat4& view,
         item.world = scene.GetWorldMatrix(entity);
         item.tint = entity.meshRenderer->color;
         item.uvRepeat = entity.meshRenderer->uvRepeat;
+        item.materialRoughness = entity.meshRenderer->materialRoughness;
+        item.materialMetallic = entity.meshRenderer->materialMetallic;
         item.hasSkinning = PrepareSkinning(entity, *item.mesh, item.world, animation,
                                            item.skinning, &scene);
         renderItems.push_back(std::move(item));
@@ -1596,7 +1744,8 @@ void SceneRenderer::Render(const Scene& scene, const Core::Mat4& view,
         DrawMesh(*item.mesh, item.world, viewProjection, *item.texture, item.tint,
                  item.uvRepeat, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
                  item.useSubMeshTextures, false,
-                 item.hasSkinning ? &item.skinning : nullptr);
+                 item.hasSkinning ? &item.skinning : nullptr, true, item.materialRoughness,
+                 item.materialMetallic);
         if (item.hasTransparentSubMesh) {
             transparentItems.push_back(&item);
         }
@@ -1621,7 +1770,8 @@ void SceneRenderer::Render(const Scene& scene, const Core::Mat4& view,
             DrawMesh(*item->mesh, item->world, viewProjection, *item->texture, item->tint,
                      item->uvRepeat, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
                      item->useSubMeshTextures, true,
-                     item->hasSkinning ? &item->skinning : nullptr);
+                     item->hasSkinning ? &item->skinning : nullptr, true,
+                     item->materialRoughness, item->materialMetallic);
         }
         context->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
         context->OMSetDepthStencilState(nullptr, 0);
@@ -1782,6 +1932,26 @@ Graphics::Texture& SceneRenderer::GetTexture(const std::string& relativePath) {
     return m_textureCache.emplace(relativePath, std::move(texture)).first->second;
 }
 
+// モデル用テクスチャはsRGBとして読み、サンプル時にリニアへ変換される。
+// スプライト等の2Dテクスチャ（GetTexture）は従来どおりリニア形式で読む。
+Graphics::Texture& SceneRenderer::GetModelTexture(const std::string& relativePath) {
+    const auto it = m_modelTextureCache.find(relativePath);
+    if (it != m_modelTextureCache.end()) {
+        return it->second;
+    }
+    if (m_failedAssets.count(relativePath) > 0) {
+        return m_whiteTexture;
+    }
+    Graphics::Texture texture;
+    if (!texture.LoadFromFile(m_graphics->GetDevice(), ResolveAssetPath(relativePath), true)) {
+        Core::LogError("Model texture load failed: " + relativePath);
+        m_failedAssets.insert(relativePath);
+        return m_whiteTexture;
+    }
+    Core::LogInfo("Model texture loaded: " + relativePath);
+    return m_modelTextureCache.emplace(relativePath, std::move(texture)).first->second;
+}
+
 const ModelSkeleton* SceneRenderer::GetModelSkeleton(const Entity& entity) {
     if (!entity.meshRenderer || entity.meshRenderer->mesh != MeshType::Custom) {
         return nullptr;
@@ -1822,6 +1992,8 @@ SceneRenderer::Mesh& SceneRenderer::GetModelMesh(const std::string& relativePath
         vertex.normal = v.normal;
         vertex.uv = v.uv;
         vertex.color = v.color;
+        vertex.tangent = v.tangent;
+        vertex.tangentSign = v.tangentSign;
         for (int b = 0; b < 4; ++b) {
             vertex.boneIndices[b] = v.boneIndices[b];
             vertex.boneWeights[b] = v.boneWeights[b];
@@ -1887,34 +2059,53 @@ SceneRenderer::Mesh& SceneRenderer::GetModelMesh(const std::string& relativePath
         }
     }
     // サブメッシュごとにテクスチャを解決する（埋め込み優先、次にモデルと同じフォルダのファイル）。
+    // 拡散テクスチャはsRGB、法線・粗さ・金属感はリニアで読む。
+    const auto resolveTexture = [this, &relativePath](const ModelTextureInfo& info, bool srgb,
+                                                      Graphics::Texture& embeddedTexture,
+                                                      bool& hasEmbeddedTexture,
+                                                      std::string& outPath) {
+        hasEmbeddedTexture = false;
+        outPath.clear();
+        if (!info.embedded.empty()) {
+            if (embeddedTexture.LoadFromMemory(m_graphics->GetDevice(), info.embedded.data(),
+                                               info.embedded.size(), srgb)) {
+                hasEmbeddedTexture = true;
+                return;
+            }
+        }
+        if (info.fileName.empty()) {
+            return;
+        }
+        std::string normalized = info.fileName;
+        std::replace(normalized.begin(), normalized.end(), '\\', '/');
+        const std::filesystem::path modelDir = std::filesystem::path(relativePath).parent_path();
+        const std::string candidate = (modelDir / normalized).generic_string();
+        const std::string candidateByName =
+            (modelDir / std::filesystem::path(normalized).filename()).generic_string();
+        if (std::filesystem::exists(ResolveAssetPath(candidate))) {
+            outPath = candidate;
+        } else if (std::filesystem::exists(ResolveAssetPath(candidateByName))) {
+            outPath = candidateByName;
+        } else {
+            Core::LogInfo("Model texture not found: " + info.fileName);
+        }
+    };
     for (const ModelSubMesh& modelSubMesh : modelSubMeshes) {
         Mesh::SubMesh subMesh;
         subMesh.indexOffset = modelSubMesh.indexOffset;
         subMesh.indexCount = modelSubMesh.indexCount;
         subMesh.alphaCutout = modelSubMesh.alphaCutout;
-        if (!modelSubMesh.texture.embedded.empty()) {
-            if (subMesh.embeddedTexture.LoadFromMemory(m_graphics->GetDevice(),
-                                                       modelSubMesh.texture.embedded.data(),
-                                                       modelSubMesh.texture.embedded.size())) {
-                subMesh.hasEmbeddedTexture = true;
-            }
-        }
-        if (!subMesh.hasEmbeddedTexture && !modelSubMesh.texture.fileName.empty()) {
-            std::string normalized = modelSubMesh.texture.fileName;
-            std::replace(normalized.begin(), normalized.end(), '\\', '/');
-            const std::filesystem::path modelDir =
-                std::filesystem::path(relativePath).parent_path();
-            const std::string candidate = (modelDir / normalized).generic_string();
-            const std::string candidateByName =
-                (modelDir / std::filesystem::path(normalized).filename()).generic_string();
-            if (std::filesystem::exists(ResolveAssetPath(candidate))) {
-                subMesh.texturePath = candidate;
-            } else if (std::filesystem::exists(ResolveAssetPath(candidateByName))) {
-                subMesh.texturePath = candidateByName;
-            } else {
-                Core::LogInfo("Model texture not found: " + modelSubMesh.texture.fileName);
-            }
-        }
+        subMesh.roughness = modelSubMesh.roughness;
+        subMesh.metallic = modelSubMesh.metallic;
+        subMesh.normalScale = modelSubMesh.normalScale;
+        resolveTexture(modelSubMesh.texture, true, subMesh.embeddedTexture,
+                       subMesh.hasEmbeddedTexture, subMesh.texturePath);
+        resolveTexture(modelSubMesh.normalTexture, false, subMesh.embeddedNormalTexture,
+                       subMesh.hasEmbeddedNormalTexture, subMesh.normalTexturePath);
+        resolveTexture(modelSubMesh.roughnessTexture, false, subMesh.embeddedRoughnessTexture,
+                       subMesh.hasEmbeddedRoughnessTexture, subMesh.roughnessTexturePath);
+        resolveTexture(modelSubMesh.metallicTexture, false, subMesh.embeddedMetallicTexture,
+                       subMesh.hasEmbeddedMetallicTexture, subMesh.metallicTexturePath);
         mesh.subMeshes.push_back(std::move(subMesh));
     }
     return m_modelCache.emplace(relativePath, std::move(mesh)).first->second;

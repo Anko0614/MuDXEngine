@@ -11,11 +11,14 @@ namespace MuDX::Graphics {
 // 2Dテクスチャ。ファイル読み込み（PNG/JPEGなど）とピクセル配列からの生成に対応する。
 class Texture {
 public:
-    bool LoadFromFile(ID3D11Device* device, const std::wstring& path);
+    // srgb が true の場合はsRGBテクスチャとして作成し、サンプル時にリニアへ変換される
+    // （拡散テクスチャ用）。法線・粗さ等のデータテクスチャは false（リニア）で読む。
+    bool LoadFromFile(ID3D11Device* device, const std::wstring& path, bool srgb = false);
     // メモリ上の画像データ（PNG/JPEGなど）から読み込む。FBX埋め込みテクスチャ用。
-    bool LoadFromMemory(ID3D11Device* device, const std::uint8_t* data, std::size_t size);
+    bool LoadFromMemory(ID3D11Device* device, const std::uint8_t* data, std::size_t size,
+                        bool srgb = false);
     bool CreateFromPixels(ID3D11Device* device, const std::uint8_t* rgbaPixels,
-                          std::uint32_t width, std::uint32_t height);
+                          std::uint32_t width, std::uint32_t height, bool srgb = false);
 
     ID3D11ShaderResourceView* GetView() const { return m_view.Get(); }
     std::uint32_t GetWidth() const { return m_width; }
