@@ -118,6 +118,7 @@ enum class DialogKind {
     Project,
     Font,
     Audio,
+    Motion,
 };
 
 std::wstring ShowFileDialog(HWND owner, bool saveDialog, DialogKind kind,
@@ -178,6 +179,12 @@ std::wstring ShowFileDialog(HWND owner, bool saveDialog, DialogKind kind,
     } else if (kind == DialogKind::Font) {
         const COMDLG_FILTERSPEC filters[] = {
             {L"Fonts (*.ttf;*.ttc;*.otf)", L"*.ttf;*.ttc;*.otf"},
+            {L"All Files (*.*)", L"*.*"},
+        };
+        dialog->SetFileTypes(static_cast<UINT>(std::size(filters)), filters);
+    } else if (kind == DialogKind::Motion) {
+        const COMDLG_FILTERSPEC filters[] = {
+            {L"Motion FBX (*.fbx)", L"*.fbx"},
             {L"All Files (*.*)", L"*.*"},
         };
         dialog->SetFileTypes(static_cast<UINT>(std::size(filters)), filters);
@@ -927,6 +934,9 @@ void EditorScene::BuildGame() {
             if (entity.audioSource && !entity.audioSource->clipPath.empty()) {
                 assetPaths.insert(entity.audioSource->clipPath);
             }
+            if (entity.animator && !entity.animator->motionPath.empty()) {
+                assetPaths.insert(entity.animator->motionPath);
+            }
             if (entity.particleEmitter && !entity.particleEmitter->texturePath.empty()) {
                 assetPaths.insert(entity.particleEmitter->texturePath);
             }
@@ -1128,6 +1138,7 @@ std::wstring EditorScene::GetProjectDirectory() const {
 void EditorScene::RefreshAssetBaseDirectory() {
     m_sceneRenderer.SetAssetBaseDirectory(GetProjectDirectory());
     m_scriptSystem.SetAssetBaseDirectory(GetProjectDirectory());
+    m_animationSystem.SetAssetBaseDirectory(GetProjectDirectory());
     m_engine->GetAudio().SetAssetBaseDirectory(GetProjectDirectory());
     m_scriptSystem.SetAudioSystem(&m_engine->GetAudio());
     m_scriptSystem.SetParticleSystem(&m_particleSystem);
@@ -2170,6 +2181,67 @@ void EditorScene::DrawInspectorPanel() {
             ImGui::Checkbox("Idle (Breathing / Head Sway)", &animator.idleEnabled);
             ImGui::Checkbox("Blink (eye_close)", &animator.blinkEnabled);
             ImGui::DragFloat("Speed", &animator.speed, 0.02f, 0.0f, 10.0f);
+            {
+                const std::string motionLabel = animator.motionPath.empty()
+                                                    ? "(Drop .fbx / Click to select)"
+                                                    : animator.motionPath;
+                if (ImGui::Button(motionLabel.c_str())) {
+                    const std::wstring path = ShowFileDialog(
+                        m_engine->GetWindow().GetHandle(), false, DialogKind::Motion, L"");
+                    if (!path.empty()) {
+                        const std::string relative = ImportAssetFile(path);
+                        if (!relative.empty()) {
+                            animator.motionPath = relative;
+                            animator.clipName.clear();
+                            m_animationSystem.PlayAnimation(entity->id, "");
+                        }
+                    }
+                }
+                if (ImGui::BeginDragDropTarget()) {
+                    if (const ImGuiPayload* payload = ImGui::AcceptDragDropPayload("MUDX_ASSET")) {
+                        const std::string dropped(static_cast<const char*>(payload->Data),
+                                                  static_cast<std::size_t>(payload->DataSize - 1));
+                        if (IsModelPath(dropped)) {
+                            animator.motionPath = dropped;
+                            animator.clipName.clear();
+                            m_animationSystem.PlayAnimation(entity->id, "");
+                        }
+                    }
+                    ImGui::EndDragDropTarget();
+                }
+                ImGui::SameLine();
+                ImGui::TextUnformatted("Motion");
+            }
+            if (!animator.motionPath.empty()) {
+                const std::vector<std::string> clipNames =
+                    m_animationSystem.GetMotionClipNames(animator.motionPath);
+                const std::string currentClip =
+                    animator.clipName.empty() && !clipNames.empty() ? clipNames[0]
+                                                                    : animator.clipName;
+                if (ImGui::BeginCombo("Clip", currentClip.c_str())) {
+                    for (const std::string& clipName : clipNames) {
+                        if (ImGui::Selectable(clipName.c_str(), clipName == currentClip)) {
+                            animator.clipName = clipName;
+                            m_animationSystem.PlayAnimation(entity->id, clipName);
+                        }
+                    }
+                    ImGui::EndCombo();
+                }
+                ImGui::Checkbox("Loop", &animator.loop);
+                ImGui::Checkbox("Play On Start", &animator.playing);
+                ImGui::Checkbox("Idle With Clip", &animator.idleWithClip);
+                if (ImGui::Button("Play")) {
+                    m_animationSystem.PlayAnimation(entity->id, animator.clipName);
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("Stop")) {
+                    m_animationSystem.StopAnimation(entity->id);
+                }
+                ImGui::SameLine();
+                ImGui::TextUnformatted(m_animationSystem.IsAnimationPlaying(entity->id)
+                                           ? "Playing"
+                                           : "Stopped");
+            }
             ImGui::TextUnformatted("Blend shapes: Entity.SetBlendShape from C#");
             if (ImGui::Button("Remove Animator")) {
                 entity->animator.reset();

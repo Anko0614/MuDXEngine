@@ -50,6 +50,9 @@ internal unsafe struct NativeApiTable
     public delegate* unmanaged[Cdecl]<uint, int, void> SetParticleEmission;
     public delegate* unmanaged[Cdecl]<uint, byte*, float, void> SetBlendShape;
     public delegate* unmanaged[Cdecl]<uint, byte*, float> GetBlendShape;
+    public delegate* unmanaged[Cdecl]<uint, byte*, void> PlayAnimation;
+    public delegate* unmanaged[Cdecl]<uint, void> StopAnimation;
+    public delegate* unmanaged[Cdecl]<uint, int> IsAnimationPlaying;
 }
 
 /// <summary>ネイティブAPIへのアクセス口。Host.Initialize でテーブルを受け取る。</summary>
@@ -209,6 +212,28 @@ internal static unsafe class Native
         {
             _api->SetBlendShape(id, p, weight);
         }
+    }
+
+    public static void PlayAnimation(uint id, string clipName)
+    {
+        if (_api == null) return;
+        byte[] buffer = Encoding.UTF8.GetBytes((clipName ?? "") + "\0");
+        fixed (byte* p = buffer)
+        {
+            _api->PlayAnimation(id, p);
+        }
+    }
+
+    public static void StopAnimation(uint id)
+    {
+        if (_api == null) return;
+        _api->StopAnimation(id);
+    }
+
+    public static bool IsAnimationPlaying(uint id)
+    {
+        if (_api == null) return false;
+        return _api->IsAnimationPlaying(id) != 0;
     }
 
     public static float GetBlendShape(uint id, string name)

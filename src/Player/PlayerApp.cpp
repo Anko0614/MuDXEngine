@@ -45,6 +45,7 @@ bool PlayerApp::Initialize(Engine::Engine& engine, const std::wstring& baseDirec
     // アセットの相対パスはプロジェクトフォルダを基準に解決する。
     m_sceneRenderer.SetAssetBaseDirectory(baseDirectory);
     m_scriptSystem.SetAssetBaseDirectory(baseDirectory);
+    m_animationSystem.SetAssetBaseDirectory(baseDirectory);
     engine.GetAudio().SetAssetBaseDirectory(baseDirectory);
     m_scriptSystem.SetAudioSystem(&engine.GetAudio());
     m_scriptSystem.SetParticleSystem(&m_particleSystem);

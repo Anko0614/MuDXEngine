@@ -54,6 +54,9 @@
     <ClCompile Include="src\Engine\ParticleSystem.cpp">
       <Filter>Engine</Filter>
     </ClCompile>
+    <ClCompile Include="src\Engine\AnimationClip.cpp">
+      <Filter>Engine</Filter>
+    </ClCompile>
     <ClCompile Include="src\Engine\AnimationSystem.cpp">
       <Filter>Engine</Filter>
     </ClCompile>
@@ -120,6 +123,9 @@
       <Filter>Engine</Filter>
     </ClInclude>
     <ClInclude Include="src\Engine\ParticleSystem.h">
+      <Filter>Engine</Filter>
+    </ClInclude>
+    <ClInclude Include="src\Engine\AnimationClip.h">
       <Filter>Engine</Filter>
     </ClInclude>
     <ClInclude Include="src\Engine\AnimationSystem.h">

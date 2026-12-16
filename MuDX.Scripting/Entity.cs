@@ -79,6 +79,15 @@ public sealed class Entity : IEquatable<Entity>
     /// <summary>ブレンドシェイプのウェイトを取得する（未設定は0。eye_closeは瞬きの値も反映する）。</summary>
     public float GetBlendShape(string name) => Native.GetBlendShape(Id, name);
 
+    /// <summary>モーションクリップを再生する（名前が空ならAnimatorのクリップ）。</summary>
+    public void PlayAnimation(string clipName = "") => Native.PlayAnimation(Id, clipName);
+
+    /// <summary>モーションクリップの再生を止める。</summary>
+    public void StopAnimation() => Native.StopAnimation(Id);
+
+    /// <summary>モーションクリップを再生中かどうか。</summary>
+    public bool IsAnimationPlaying => Native.IsAnimationPlaying(Id);
+
     /// <summary>テキスト表示の文字列（TextRenderer）。コンポーネントが無ければ追加される。</summary>
     public string Text
     {
