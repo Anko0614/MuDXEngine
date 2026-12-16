@@ -58,10 +58,18 @@ private:
                   Graphics::Texture& texture, const Core::Color& tint, float uvRepeat,
                   D3D11_PRIMITIVE_TOPOLOGY topology, bool useSubMeshTextures = false,
                   bool transparentPass = false);
+    // 選択輪郭の描画対象1件（選択エンティティとその子孫のメッシュ）。
+    struct OutlineItem {
+        Mesh* mesh = nullptr;
+        Core::Mat4 world;
+        Graphics::Texture* texture = nullptr;
+        bool useSubMeshTextures = false;
+    };
     // ステンシル方式で選択輪郭を描く（本体の内側には描かれない）。
-    void DrawSelectionOutline(Mesh& mesh, const Core::Mat4& world,
-                              const Core::Mat4& viewProjection, Graphics::Texture& texture,
-                              bool useSubMeshTextures, const Core::Color& color);
+    // 全対象のシルエットをステンシルに書き、画面上で少しずらして描くことで
+    // シルエットに沿った一定の太さの輪郭を作る。
+    void DrawSelectionOutline(const std::vector<OutlineItem>& items,
+                              const Core::Mat4& viewProjection, const Core::Color& color);
     // サブメッシュのアルファ描画方式をテクスチャのアルファ統計から決める。
     // 0: 不透明、1: 切り抜き、2: 半透明ブレンド。
     int SubMeshAlphaMode(Mesh::SubMesh& subMesh, Graphics::Texture& fallbackTexture);
