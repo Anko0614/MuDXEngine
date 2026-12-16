@@ -16,6 +16,11 @@ public class GameManager : ScriptBehaviour
 
     public static void AddCrystal()
     {
+        // 総数を超えて数えない（表示が「6 / 5」になるのを防ぐ）。
+        if (CrystalsCollected >= TotalCrystals)
+        {
+            return;
+        }
         CrystalsCollected++;
         UpdateScoreText();
         if (IsComplete)

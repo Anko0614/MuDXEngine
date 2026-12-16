@@ -77,6 +77,11 @@ public:
     // 固定タイムステップが1回終わるたびにエンジンが呼ぶ。
     // ステップ用エッジを消費し、2回目以降のステップでは見えなくする。
     void ConsumeStepEdges();
+    // ステップ用エッジとステップ用マウス移動量を破棄する。
+    // Play開始・シーン遷移の直前に呼び、開始前の入力（Playボタンを押すまでの
+    // マウス移動や、前シーンで押されたキー）が新しいシーンへ混入しないようにする。
+    // 押されている状態（IsKeyDown）は保持する。
+    void ClearStepState();
 
     bool IsKeyDown(Key key) const;
     bool IsKeyPressed(Key key) const;

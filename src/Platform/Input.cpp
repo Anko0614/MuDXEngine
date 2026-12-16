@@ -116,6 +116,19 @@ void Input::ConsumeStepEdges() {
     m_stepMouseDelta = {};
 }
 
+void Input::ClearStepState() {
+    // 確定済みのステップ用状態と、次フレームへ渡す前の蓄積をどちらも捨てる。
+    // 押されている状態（m_down）は実際のキー状態なので残す。
+    std::memset(m_stepPressed, 0, sizeof(m_stepPressed));
+    std::memset(m_stepReleased, 0, sizeof(m_stepReleased));
+    m_stepMouseDelta = {};
+    std::memset(m_pendingPressed, 0, sizeof(m_pendingPressed));
+    std::memset(m_pendingReleased, 0, sizeof(m_pendingReleased));
+    m_pendingMouseDelta = {};
+    m_pendingRawDelta = {};
+    m_rawSeen = false;
+}
+
 int Input::KeyToVirtualKey(Key key) {
     switch (key) {
     case Key::Left: return VK_LEFT;
@@ -263,6 +276,11 @@ void Input::ClearAllState() {
             m_pendingReleased[vk] = true;
         }
     }
+    // フォーカスを失う前に確定したステップ用エッジ・マウス移動量も捨てる。
+    // 残すと、復帰後の最初のステップで古いフリックやキー押下が適用されてしまう。
+    std::memset(m_stepPressed, 0, sizeof(m_stepPressed));
+    std::memset(m_stepReleased, 0, sizeof(m_stepReleased));
+    m_stepMouseDelta = {};
     m_pendingMouseDelta = {};
     m_pendingRawDelta = {};
     m_rawSeen = false;

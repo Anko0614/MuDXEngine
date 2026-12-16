@@ -10,14 +10,20 @@ public class PlayerController : ScriptBehaviour
     private const float DashSpeed = 1.35f;
     private const float JumpVelocity = 3.2f;
     private const float TurnSpeed = 540.0f; // 度/秒
+    private const float JumpBufferTime = 0.12f; // 着地直前のジャンプ入力を受け付ける時間（秒）
+    private const float CoyoteTime = 0.1f;      // 段差を踏み外した直後でもジャンプできる時間（秒）
 
     private Vector3 _startPosition;
     private float _facingYaw; // 度。モデルの正面は-Z。
+    private float _jumpBufferTimer;
+    private float _coyoteTimer;
 
     public override void OnStart()
     {
         _startPosition = Entity.Position;
         _facingYaw = 180.0f; // +Z（フィールドの奥）を向く
+        _jumpBufferTimer = 0.0f;
+        _coyoteTimer = 0.0f;
         Entity.SetAnimatorFloat("Speed", 0.0f);
     }
 
@@ -58,26 +64,72 @@ public class PlayerController : ScriptBehaviour
         }
         Entity.Rotation = new Vector3(0, _facingYaw, 0);
 
-        // 接地判定: 足元から下へ短いレイを飛ばす。
-        bool grounded = Physics.TryRaycast(
-            Entity.Position + new Vector3(0, 0.1f, 0),
-            new Vector3(0, -1, 0), 0.2f, out _, Entity);
-        if (grounded && Input.GetKeyDown(KeyCode.Space))
+        // 接地判定: 足元から下へ短いレイを飛ばす。中心の1本だけでは段差の縁で
+        // 判定が外れるため、四隅寄りにも飛ばしてどれか当たれば接地とする。
+        // 上昇中は、ジャンプ直後の検出範囲内でも再ジャンプできないよう接地扱いにしない。
+        bool grounded = velocity.Y <= 0.05f && IsGrounded();
+        if (grounded)
+        {
+            _coyoteTimer = CoyoteTime;
+        }
+        else
+        {
+            _coyoteTimer = Math.Max(0.0f, _coyoteTimer - deltaTime);
+        }
+        if (Input.GetKeyDown(KeyCode.Space))
+        {
+            _jumpBufferTimer = JumpBufferTime;
+        }
+        else
+        {
+            _jumpBufferTimer = Math.Max(0.0f, _jumpBufferTimer - deltaTime);
+        }
+        if (_jumpBufferTimer > 0.0f && (grounded || _coyoteTimer > 0.0f))
         {
             Audio.Play("assets/jump.wav");
             velocity.Y = JumpVelocity;
+            _jumpBufferTimer = 0.0f;
+            _coyoteTimer = 0.0f;
         }
         Entity.Velocity = velocity;
 
         // アニメーションの速度パラメータへ反映する。
         Entity.SetAnimatorFloat("Speed", horizontalSpeed);
 
-        // 場外へ落ちたらスタート地点へ戻す。
+        // 場外へ落ちたらスタート地点へ戻す（向きと入力の猶予も初期化する）。
         if (Entity.Position.Y < -3.0f)
         {
             Entity.Position = _startPosition;
             Entity.Velocity = Vector3.Zero;
+            _facingYaw = 180.0f;
+            Entity.Rotation = new Vector3(0, _facingYaw, 0);
+            _jumpBufferTimer = 0.0f;
+            _coyoteTimer = 0.0f;
+            Entity.SetAnimatorFloat("Speed", 0.0f);
         }
+    }
+
+    // 足元の5点（中心と四隅寄り）から下向きレイを飛ばし、どれか当たれば接地。
+    private bool IsGrounded()
+    {
+        Vector3 position = Entity.Position;
+        Span<Vector3> offsets = stackalloc Vector3[]
+        {
+            new Vector3(0, 0, 0),
+            new Vector3(0.09f, 0, 0.09f),
+            new Vector3(-0.09f, 0, 0.09f),
+            new Vector3(0.09f, 0, -0.09f),
+            new Vector3(-0.09f, 0, -0.09f),
+        };
+        foreach (Vector3 offset in offsets)
+        {
+            if (Physics.TryRaycast(position + offset + new Vector3(0, 0.1f, 0),
+                    new Vector3(0, -1, 0), 0.2f, out _, Entity))
+            {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static float WrapAngle(float degrees)

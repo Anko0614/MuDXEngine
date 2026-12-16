@@ -48,13 +48,25 @@ public static class Input
     /// <summary>マウスボタンが押されている間 true。</summary>
     public static bool GetMouseButton(MouseButton button) => Native.IsMouseDown((int)button);
 
-    /// <summary>このステップのマウス移動量X（ピクセル、右が正）。ステップごとに消費される。</summary>
+    /// <summary>
+    /// このステップのマウス移動量X（ピクセル、右が正）。
+    /// 移動量はステップが走るまで蓄積され、最初のステップでのみ見える
+    /// （同じステップ内では何度読んでも同じ値で、2ステップ目以降は0）。
+    /// </summary>
     public static float MouseDeltaX => Native.GetMouseDeltaX();
 
-    /// <summary>このステップのマウス移動量Y（ピクセル、下が正）。ステップごとに消費される。</summary>
+    /// <summary>
+    /// このステップのマウス移動量Y（ピクセル、下が正）。
+    /// 移動量はステップが走るまで蓄積され、最初のステップでのみ見える
+    /// （同じステップ内では何度読んでも同じ値で、2ステップ目以降は0）。
+    /// </summary>
     public static float MouseDeltaY => Native.GetMouseDeltaY();
 
-    /// <summary>このステップのマウス移動量（ピクセル）。ステップごとに消費される。</summary>
+    /// <summary>
+    /// このステップのマウス移動量（ピクセル）。
+    /// 移動量はステップが走るまで蓄積され、最初のステップでのみ見える
+    /// （同じステップ内では何度読んでも同じ値で、2ステップ目以降は0）。
+    /// </summary>
     public static System.Numerics.Vector2 MouseDelta =>
         new System.Numerics.Vector2(Native.GetMouseDeltaX(), Native.GetMouseDeltaY());
 }

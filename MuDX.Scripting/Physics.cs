@@ -7,7 +7,11 @@ public static class Physics
 {
     /// <summary>
     /// レイを飛ばし、コライダ（トリガーを除く）との交点までの距離を返す。
-    /// 当たらなければ -1。exclude に指定したエンティティとその子孫は除外される。
+    /// 当たらなければ -1。exclude に指定したエンティティとその子孫・祖先は除外される。
+    /// direction は正規化しなくてよい（大きさは問わない）。ゼロベクトルや
+    /// NaN を含む origin / direction、NaN・負値の maxDistance はヒットなしになる。
+    /// maxDistance に float.PositiveInfinity を渡すと無制限になる。
+    /// 始点がコライダ内部にある場合、そのコライダにはヒットしない。
     /// </summary>
     public static float Raycast(Vector3 origin, Vector3 direction, float maxDistance,
         Entity? exclude = null)
