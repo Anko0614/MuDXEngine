@@ -43,6 +43,15 @@ float FloatFromJson(const Json& json, const char* key, float fallback) {
     return std::isfinite(value) ? value : fallback;
 }
 
+// 整数値を型確認付きで読む（型違いの手書きJSONでシーン全体を落とさない）。
+int IntFromJson(const Json& json, const char* key, int fallback) {
+    const auto it = json.find(key);
+    if (it == json.end() || !it->is_number()) {
+        return fallback;
+    }
+    return it->get<int>();
+}
+
 bool BoolFromJson(const Json& json, const char* key, bool fallback) {
     if (!json.is_object() || !json.contains(key) || !json[key].is_boolean()) {
         return fallback;
@@ -1443,7 +1452,7 @@ bool Scene::Deserialize(const std::string& jsonText) {
                             }
                             state.loop = stateJson.value("loop", true);
                             state.rootMotionMode = std::clamp(
-                                stateJson.value("rootMotionMode", -1), -1, 2);
+                                IntFromJson(stateJson, "rootMotionMode", -1), -1, 2);
                             animator.states.push_back(std::move(state));
                         }
                     }
@@ -1575,9 +1584,10 @@ bool Scene::Deserialize(const std::string& jsonText) {
                         FloatFromJson(animatorJson, "footPlantHeight", 0.15f), 0.0f, 2.0f);
                     animator.footPlantSpeed = std::clamp(
                         FloatFromJson(animatorJson, "footPlantSpeed", 0.5f), 0.0f, 20.0f);
-                    animator.rootMotionMode = static_cast<RootMotionMode>(
-                        static_cast<int>(std::clamp(
-                            FloatFromJson(animatorJson, "rootMotionMode", 0.0f), 0.0f, 2.0f)));
+                    // ルートモーションモードも型確認付きで読む
+                    // （型違いの手書きJSONでシーン全体を落とさない）。
+                    animator.rootMotionMode = static_cast<RootMotionMode>(std::clamp(
+                        IntFromJson(animatorJson, "rootMotionMode", 0), 0, 2));
                     animator.rootMotionKeepY =
                         BoolFromJson(animatorJson, "rootMotionKeepY", true);
                     if (animatorJson.contains("ikChains") &&

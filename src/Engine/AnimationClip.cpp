@@ -392,7 +392,9 @@ RetargetMap BuildRetargetMap(const ModelSkeleton& model, const MotionSkeleton& m
     if (motionHips >= 0 && modelHips >= 0) {
         const float modelHeight = model.bones[modelHips].bindWorld.m[3][1];
         const float motionHeight = motion.bones[motionHips].restWorld.m[3][1];
-        if (motionHeight > 0.01f && modelHeight > 0.01f) {
+        // 非有限の高さ比でルート変位全体が壊れないよう検証する。
+        if (std::isfinite(modelHeight) && std::isfinite(motionHeight) &&
+            motionHeight > 0.01f && modelHeight > 0.01f) {
             result.rootHeightRatio = modelHeight / motionHeight;
         }
     }
@@ -511,6 +513,10 @@ bool EvaluateRootPosition(const ModelSkeleton& model, const MotionData& motion,
     }
     outModelBone = rootEntry->modelBone;
     const int motionBone = rootEntry->motionBones.back();
+    if (motionBone < 0 || motionBone >= static_cast<int>(motion.skeleton.bones.size())) {
+        outModelBone = -1;
+        return false;
+    }
     const MotionSkeleton::Bone& motionBoneData = motion.skeleton.bones[motionBone];
     Core::Mat4 motionWorld = motionBoneData.restWorld;
     for (const AnimationBoneTrack& track : clip.tracks) {
@@ -529,6 +535,13 @@ bool EvaluateRootPosition(const ModelSkeleton& model, const MotionData& motion,
     const Core::Mat4 world =
         Core::Mat4Multiply(model.bones[outModelBone].bindWorld, scaledDelta);
     outPosition = {world.m[3][0], world.m[3][1], world.m[3][2]};
+    // 非有限のルート位置はルートモーション無効として扱う
+    // （NaNがポーズやエンティティ位置へ伝播するのを防ぐ）。
+    if (!std::isfinite(outPosition.x) || !std::isfinite(outPosition.y) ||
+        !std::isfinite(outPosition.z) || !std::isfinite(map.rootHeightRatio)) {
+        outModelBone = -1;
+        return false;
+    }
     return true;
 }
 

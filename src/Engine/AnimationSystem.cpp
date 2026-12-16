@@ -596,6 +596,8 @@ void AnimationSystem::InitializeStateMachine(State& state, const AnimatorCompone
     // ルートモーションの変位基準を取り直す（開始直後の跳ねを防ぐ）。
     state.rootOffsetValid = false;
     state.pendingRootDelta = {};
+    state.rootWrapCount = 0;
+    state.rootCreditFromClipStart = true; // クリップは先頭から始まる
 }
 
 bool AnimationSystem::CaptureBlendedPose(State& state, const AnimatorComponent& animator,
@@ -735,30 +737,48 @@ bool AnimationSystem::CaptureBlendedPose(State& state, const AnimatorComponent& 
             referenceCurrent = bindRootPosition;
         }
         // 捕捉ポーズへ実際に適用されていた差し引き量を再現する。
-        // ApplyRootMotion はフェード中に subtractFrom と
-        // 「ブレンドポーズのルート位置−ブレンド基準」を行き来するため、
-        // 捕捉時点の実効値をそのまま新しい遷移元の差し引きとして保持する。
-        std::vector<Core::Mat4> worlds;
-        ComputeBoneWorlds(skeleton, outPose, worlds);
+        // ApplyRootMotion はボーン側の担い分（ルート変位−差し引き）を
+        // smoothstep で移すため、捕捉時点の担い分を求め、
+        // 差し引き量 = ブレンド変位 − 担い分 として保持する。
+        // これにより割り込み直後のルート位置が捕捉時の見た目と一致する。
         const Core::Vec3 referenceBlended =
             referenceFrom + (referenceCurrent - referenceFrom) * weight;
-        Core::Vec3 subtractToBlended{};
-        if (currentMode != RootMotionMode::BoneRoot) {
-            subtractToBlended = Mat4TranslationOf(worlds[rootBone]) - referenceBlended;
-            if (currentMode == RootMotionMode::ApplyToEntity ||
-                animator.rootMotionKeepY) {
-                subtractToBlended.y = 0.0f;
-            }
+        const auto smoothstep = [](float t) {
+            t = std::clamp(t, 0.0f, 1.0f);
+            return t * t * t * (t * (t * 6.0f - 15.0f) + 10.0f);
+        };
+        const Core::Vec3 subtractToCurrent = subtractFor(currentMode, offsetCurrent);
+        const Core::Vec3 carriedFromC{offsetFrom.x - subtractFrom.x, 0.0f,
+                                      offsetFrom.z - subtractFrom.z};
+        const Core::Vec3 carriedToC{offsetCurrent.x - subtractToCurrent.x, 0.0f,
+                                    offsetCurrent.z - subtractToCurrent.z};
+        Core::Vec3 carriedCapture =
+            carriedFromC + (carriedToC - carriedFromC) * smoothstep(weight);
+        if (state.carriedBlendActive) {
+            // モード切替ブレンド中の担い分も再現する（ApplyRootMotion と同じ式）。
+            constexpr float kCarriedBlendDuration = 0.4f;
+            const float blendWeight = smoothstep(
+                (state.carriedBlendElapsed + state.lastDeltaTime) /
+                kCarriedBlendDuration);
+            carriedCapture = carriedCapture -
+                             (state.carriedBlendDesiredFrom - state.carriedBlendFrom) *
+                                 (1.0f - blendWeight);
         }
         state.fadeFromRootOffset = offsetFrom + (offsetCurrent - offsetFrom) * weight;
         state.fadeFromRootReference = referenceBlended;
-        state.fadeFromSubtract =
-            subtractFrom + (subtractToBlended - subtractFrom) * weight;
+        state.fadeFromSubtract = {
+            state.fadeFromRootOffset.x - carriedCapture.x,
+            subtractFrom.y + (subtractToCurrent.y - subtractFrom.y) * weight,
+            state.fadeFromRootOffset.z - carriedCapture.z};
         state.fadeFromAppliedOffset =
             appliedFrom + (offsetCurrent - appliedFrom) * weight;
+        // 捕捉直前の見た目の速度を引き継ぐ（割り込み後のフェードで
+        // 見た目の移動速度が跳ばないようにするため）。
+        state.fadeFromVisualVelocity = state.prevRootVisualVelocity;
         state.fadeFromRootValid = true;
     } else {
         state.fadeFromRootValid = false;
+        state.fadeFromVisualVelocity = {};
     }
     return true;
 }
@@ -801,6 +821,8 @@ void AnimationSystem::EnterState(State& state, const AnimatorComponent& animator
     // 遷移直後はルート変位の基準を取り直す（遷移先クリップの開始位置が基準）。
     // フェード中は遷移元モードの差し引きから滑らかに移すため、元のモードを保持する。
     state.rootOffsetValid = false;
+    state.rootWrapCount = 0;
+    state.rootCreditFromClipStart = true; // 遷移先クリップは先頭から始まる
     state.fadeFromRootMotionMode =
         state.rootMotionModeOverride >= 0
             ? static_cast<RootMotionMode>(state.rootMotionModeOverride)
@@ -894,14 +916,29 @@ void AnimationSystem::UpdateStateMachine(const AnimatorComponent& animator, Stat
         state.clipTime += std::isfinite(advance) ? advance : 0.0f;
         if (!std::isfinite(state.clipTime)) {
             state.clipTime = 0.0f;
+            state.rootOffsetValid = false; // ルート変位の基準を取り直す
+            state.rootWrapCount = 0;
         }
         if (duration > 0.0f && state.clipTime >= duration) {
             if (current->loop) {
-                state.clipTime = std::fmod(state.clipTime, duration);
+                // 1フレームで複数回巻き戻る場合も回数を数える
+                // （ルートモーションの移動量を落とさないため）。
+                const float wraps = std::floor(state.clipTime / duration);
+                state.rootWrapCount += static_cast<int>(wraps);
+                state.clipTime -= wraps * duration;
                 wrapped = true;
             } else {
                 state.clipTime = duration;
                 state.clipFinished = true;
+            }
+        } else if (duration > 0.0f && state.clipTime < 0.0f) {
+            // 負の速度では時刻を負へ進ませない（ルート変位の暴走防止）。
+            if (current->loop) {
+                const float wraps = std::ceil(-state.clipTime / duration);
+                state.rootWrapCount -= static_cast<int>(wraps);
+                state.clipTime += wraps * duration;
+            } else {
+                state.clipTime = 0.0f;
             }
         }
     }
@@ -964,6 +1001,7 @@ void AnimationSystem::Update(Scene& scene, float deltaTime) {
         state.motionPath = entity.animator->motionPath;
         state.animator = *entity.animator;
         state.hasAnimator = true;
+        state.lastDeltaTime = dt; // ルートモーションのフェード積分に使う
         const float timeAdvance = dt * entity.animator->speed;
         state.time += std::isfinite(timeAdvance) ? timeAdvance : 0.0f;
         if (!std::isfinite(state.time)) {
@@ -1001,6 +1039,8 @@ void AnimationSystem::Update(Scene& scene, float deltaTime) {
             state.clipTime += std::isfinite(clipAdvance) ? clipAdvance : 0.0f;
             if (!std::isfinite(state.clipTime)) {
                 state.clipTime = 0.0f;
+                state.rootOffsetValid = false; // ルート変位の基準を取り直す
+                state.rootWrapCount = 0;
             }
             if (const MotionData* motion = GetMotion(entity.animator->motionPath)) {
                 const std::string clipName =
@@ -1008,10 +1048,25 @@ void AnimationSystem::Update(Scene& scene, float deltaTime) {
                 if (const AnimationClipData* clip = motion->FindClip(clipName)) {
                     if (clip->duration > 0.0f && state.clipTime >= clip->duration) {
                         if (entity.animator->loop) {
-                            state.clipTime = std::fmod(state.clipTime, clip->duration);
+                            // 1フレームで複数回巻き戻る場合も回数を数える
+                            // （ルートモーションの移動量を落とさないため）。
+                            const float wraps =
+                                std::floor(state.clipTime / clip->duration);
+                            state.rootWrapCount += static_cast<int>(wraps);
+                            state.clipTime -= wraps * clip->duration;
                         } else {
                             state.clipTime = clip->duration;
                             state.clipFinished = true;
+                        }
+                    } else if (clip->duration > 0.0f && state.clipTime < 0.0f) {
+                        // 負の速度では時刻を負へ進ませない（ルート変位の暴走防止）。
+                        if (entity.animator->loop) {
+                            const float wraps =
+                                std::ceil(-state.clipTime / clip->duration);
+                            state.rootWrapCount -= static_cast<int>(wraps);
+                            state.clipTime += wraps * clip->duration;
+                        } else {
+                            state.clipTime = 0.0f;
                         }
                     }
                 }
@@ -1095,6 +1150,8 @@ void AnimationSystem::PlayAnimation(std::uint32_t entityId, const std::string& c
     state.clipTime = 0.0f;
     state.fadeFromRootMotionMode = GetRootMotionMode(entityId);
     state.rootOffsetValid = false; // 再生開始時はルート変位の基準を取り直す
+    state.rootWrapCount = 0;
+    state.rootCreditFromClipStart = true;
     if (!clipName.empty()) {
         state.clipName = clipName;
     }
@@ -1125,6 +1182,8 @@ void AnimationSystem::StopAnimation(std::uint32_t entityId) {
     state.clipFinished = false;
     state.fadeFromRootMotionMode = GetRootMotionMode(entityId);
     state.rootOffsetValid = false; // 停止時はルート変位の基準を取り直す
+    state.rootWrapCount = 0;
+    state.rootCreditFromClipStart = false;
 }
 
 bool AnimationSystem::IsAnimationPlaying(std::uint32_t entityId) const {
@@ -1410,6 +1469,22 @@ void AnimationSystem::ApplyRootMotion(State& state, const AnimatorComponent& ani
                                       const std::string& motionPath,
                                       const std::string& clipName, bool playing,
                                       bool fading, std::vector<BonePose>& pose) const {
+    // 骨格が差し替わったら変位の基準を取り直す（別骨格の前回値で跳ねないため）。
+    const std::uint64_t fingerprint = SkeletonFingerprint(skeleton);
+    if (!state.rootSkeletonSeen || state.rootSkeletonFingerprint != fingerprint) {
+        const bool swapped = state.rootSkeletonSeen;
+        state.rootSkeletonSeen = true;
+        state.rootSkeletonFingerprint = fingerprint;
+        state.rootOffsetValid = false;
+        if (swapped) {
+            // 実際の差し替え時のみ巻き戻し回数と開始分クレジットを捨てる
+            // （初回フレームで数えた巻き戻しを消さないため）。
+            state.rootWrapCount = 0;
+            state.rootCreditFromClipStart = false; // クリップは途中から続く
+        }
+        state.carriedBlendActive = false;
+    }
+
     // 実効モード（C#上書き＞現在ステート＞Animator設定）。
     const AnimationState* currentStateDef =
         animator.HasStateMachine() && state.stateMachineStarted
@@ -1447,7 +1522,7 @@ void AnimationSystem::ApplyRootMotion(State& state, const AnimatorComponent& ani
                                      positionEnd, boneNow)) {
                 offsetAtDuration = positionEnd - positionStart;
             }
-            hasRootTo = true;
+            hasRootTo = IsFiniteVec3(offsetTo) && IsFiniteVec3(offsetAtDuration);
         }
     }
 
@@ -1455,10 +1530,11 @@ void AnimationSystem::ApplyRootMotion(State& state, const AnimatorComponent& ani
     Core::Vec3 referenceFrom{};
     Core::Vec3 offsetFrom{};
     bool hasRootFrom = false;
+    const MotionData* fromMotion = nullptr;
+    const AnimationClipData* fromClip = nullptr;
     if (fading && state.fadeFromPlaying) {
-        const MotionData* fromMotion = GetMotion(state.fadeFromMotionPath);
-        const AnimationClipData* fromClip =
-            fromMotion ? fromMotion->FindClip(state.fadeFromClipName) : nullptr;
+        fromMotion = GetMotion(state.fadeFromMotionPath);
+        fromClip = fromMotion ? fromMotion->FindClip(state.fadeFromClipName) : nullptr;
         if (fromMotion && fromClip) {
             const RetargetMap& fromMap =
                 GetRetargetMap(state, state.fadeFromMotionPath, skeleton, *fromMotion);
@@ -1474,7 +1550,7 @@ void AnimationSystem::ApplyRootMotion(State& state, const AnimatorComponent& ani
                 }
                 referenceFrom = positionStart;
                 offsetFrom = positionNow - positionStart;
-                hasRootFrom = true;
+                hasRootFrom = IsFiniteVec3(offsetFrom);
             }
         }
     }
@@ -1490,8 +1566,9 @@ void AnimationSystem::ApplyRootMotion(State& state, const AnimatorComponent& ani
         pose.size() != skeleton.bones.size()) {
         // ルートの対応付けが無いモデルではルートモーションは働かない。
         state.rootOffset = {};
-        state.prevAppliedOffset = {};
         state.rootOffsetValid = false;
+        state.rootWrapCount = 0;
+        state.prevRootVisualVelocity = {};
         return;
     }
     // クリップが無い側（レスト）の基準はバインド位置、変位はゼロとする。
@@ -1515,9 +1592,12 @@ void AnimationSystem::ApplyRootMotion(State& state, const AnimatorComponent& ani
         fading ? state.fadeFromRootMotionMode : mode;
     std::vector<Core::Mat4> worlds;
     ComputeBoneWorlds(skeleton, pose, worlds);
+    const Core::Vec3 rootWorldPos = Mat4TranslationOf(worlds[rootBone]);
+    // 差し引き分はクリップ変位から求める（ブレンド済みポーズのルート位置から
+    // 求めると、フェード中に担い分が膨らんで見た目が前後に揺れるため）。
     Core::Vec3 subtractTo{};
     if (mode != RootMotionMode::BoneRoot) {
-        subtractTo = Mat4TranslationOf(worlds[rootBone]) - reference;
+        subtractTo = offsetTo;
         if (mode == RootMotionMode::ApplyToEntity || animator.rootMotionKeepY) {
             subtractTo.y = 0.0f; // 上下動はボーン側に残す
         }
@@ -1531,8 +1611,56 @@ void AnimationSystem::ApplyRootMotion(State& state, const AnimatorComponent& ani
             subtractFrom.y = 0.0f;
         }
     }
-    const Core::Vec3 subtract =
+    const Core::Vec3 desiredSubtract =
         fading ? subtractFrom + (subtractTo - subtractFrom) * fadeWeight : subtractTo;
+
+    // ボーン側が運ぶ水平変位（担い分）。見た目のルート移動は
+    // 「エンティティ移動＋担い分」で決まる。フェード中は担い分自体を
+    // 滑らかに（smoothstep）移し、モード切替時も担い分を時間をかけて
+    // 移すことで、エンティティ適用の1フレーム遅れでも跳ねないようにする。
+    // 両端で加速度もゼロになる滑らかな補間（担い分の速度が跳ねない）。
+    const auto smoothstep = [](float t) {
+        t = std::clamp(t, 0.0f, 1.0f);
+        return t * t * t * (t * (t * 6.0f - 15.0f) + 10.0f);
+    };
+    const Core::Vec3 carriedFrom{offsetFrom.x - subtractFrom.x, 0.0f,
+                                 offsetFrom.z - subtractFrom.z};
+    const Core::Vec3 carriedTo{offsetTo.x - subtractTo.x, 0.0f,
+                               offsetTo.z - subtractTo.z};
+    Core::Vec3 carriedTarget =
+        fading ? carriedFrom + (carriedTo - carriedFrom) * smoothstep(fadeWeight)
+               : carriedTo;
+    const bool sameFrameAsPrevious =
+        state.rootOffsetValid && state.clipTime == state.prevRootClipTime &&
+        state.fadeElapsed == state.prevRootFadeElapsed;
+    if (state.rootOffsetValid && state.prevRootMode >= 0 &&
+        static_cast<int>(mode) != state.prevRootMode) {
+        // モードが切り替わった。担い分の目標が跳ぶためブレンドを開始する。
+        state.carriedBlendActive = true;
+        state.carriedBlendElapsed = 0.0f;
+        state.carriedBlendFrom = state.prevCarriedRoot;
+        state.carriedBlendDesiredFrom = carriedTarget;
+    }
+    if (state.carriedBlendActive) {
+        if (!sameFrameAsPrevious) {
+            state.carriedBlendElapsed += state.lastDeltaTime;
+        }
+        constexpr float kCarriedBlendDuration = 0.4f;
+        const float blendWeight =
+            smoothstep(state.carriedBlendElapsed / kCarriedBlendDuration);
+        carriedTarget = carriedTarget - (state.carriedBlendDesiredFrom -
+                                         state.carriedBlendFrom) *
+                                            (1.0f - blendWeight);
+        if (state.carriedBlendElapsed >= kCarriedBlendDuration) {
+            state.carriedBlendActive = false;
+        }
+    }
+    Core::Vec3 subtract{rootWorldPos.x - reference.x - carriedTarget.x,
+                        desiredSubtract.y,
+                        rootWorldPos.z - reference.z - carriedTarget.z};
+    if (!IsFiniteVec3(subtract)) {
+        subtract = {}; // 非有限の差し引きでポーズを壊さない
+    }
     if (subtract.x != 0.0f || subtract.y != 0.0f || subtract.z != 0.0f) {
         Core::Mat4 rootWorld = worlds[rootBone];
         rootWorld.m[3][0] -= subtract.x;
@@ -1543,42 +1671,138 @@ void AnimationSystem::ApplyRootMotion(State& state, const AnimatorComponent& ani
             parent >= 0 ? Core::Mat4Multiply(rootWorld, Core::Mat4Inverse(worlds[parent]))
                         : rootWorld;
     }
+    const Core::Vec3 carried = carriedTarget;
 
-    // エンティティ移動量: 適用変位の変化分を積む（適用は Update）。
-    // 適用変位は、フェード中は遷移元で適用されていた分から遷移先クリップの
-    // 変位へブレンドする（遷移元がエンティティ適用でなければゼロから始める）。
-    const Core::Vec3 appliedFrom =
-        capturedRoot ? state.fadeFromAppliedOffset
-                     : (fromMode == RootMotionMode::ApplyToEntity ? offsetFrom
-                                                                   : Core::Vec3{});
-    const Core::Vec3 appliedOffset =
-        fading ? appliedFrom + (offsetTo - appliedFrom) * fadeWeight : offsetTo;
-    Core::Vec3 delta{};
-    if (state.rootOffsetValid) {
-        delta = appliedOffset - state.prevAppliedOffset;
-        // ループで巻き戻ったフレームは、末尾までの移動分を補って連続させる。
-        if (playing && clip && clip->duration > 0.0f &&
-            state.clipTime < state.prevRootClipTime) {
-            delta = delta + offsetAtDuration * fadeWeight;
+    // フェード元クリップのルート速度（有限差分）。フェード中は見た目の
+    // 移動速度を遷移元の速度から遷移先の速度へ滑らかに移すために使う。
+    // その場再生だった遷移元は見た目が動いていないため速度ゼロとする。
+    // 割り込みで捕捉したポーズの場合は、捕捉直前の見た目の速度を使う
+    // （捕捉ポーズは単一クリップの速度では表せないため）。
+    Core::Vec3 fadeFromVelocity{};
+    if (capturedRoot) {
+        fadeFromVelocity = state.fadeFromVisualVelocity;
+    } else if (fading && state.fadeFromPlaying && hasRootFrom && fromMotion && fromClip &&
+               fromMode != RootMotionMode::InPlace && fromClip->duration > 0.0f) {
+        const RetargetMap& fromMap =
+            GetRetargetMap(state, state.fadeFromMotionPath, skeleton, *fromMotion);
+        const float eps = 1.0f / 30.0f;
+        const float t = state.fadeFromClipTime;
+        Core::Vec3 pA;
+        Core::Vec3 pB;
+        int boneTmp = -1;
+        bool ok = false;
+        if (t + eps <= fromClip->duration) {
+            ok = EvaluateRootPosition(skeleton, *fromMotion, fromMap, *fromClip, t, pA,
+                                      boneTmp) &&
+                 EvaluateRootPosition(skeleton, *fromMotion, fromMap, *fromClip, t + eps,
+                                      pB, boneTmp);
+        } else if (t - eps >= 0.0f) {
+            ok = EvaluateRootPosition(skeleton, *fromMotion, fromMap, *fromClip, t - eps,
+                                      pA, boneTmp) &&
+                 EvaluateRootPosition(skeleton, *fromMotion, fromMap, *fromClip, t, pB,
+                                      boneTmp);
         }
-        // 遷移先にルート移動が無い（レスト等）場合はエンティティを動かさない。
-        // 進んだ分は保持され、ボーン側の戻りで吸収される。
-        if (!playing || !hasRootTo) {
-            delta = {};
+        if (ok) {
+            fadeFromVelocity = (pB - pA) * (1.0f / eps);
+            fadeFromVelocity.y = 0.0f;
+            if (!IsFiniteVec3(fadeFromVelocity)) {
+                fadeFromVelocity = {};
+            }
         }
     }
-    if (mode == RootMotionMode::ApplyToEntity && m_applyRootMotionToEntities) {
+
+    // エンティティ移動量: 見た目に欲しい移動増分から、ボーン側の
+    // 担い分の増分を引いた分を積む（適用は Update）。モード切替や
+    // クロスフェードでボーン側の担い分が変わっても、エンティティが
+    // その差を補うため見た目の位置と速度が連続する。
+    // 同一フレームの2回目の計算（輪郭線描画等）では増分を二重に積まない。
+    Core::Vec3 delta{};
+    bool keepValid = true;
+    if (!sameFrameAsPrevious) {
+        // 遷移先クリップの変位増分（ループ巻き戻し分を補う）。
+        // 基準を取り直したフレームでクリップが先頭から始まる場合は、
+        // 開始位置からの移動を数える（初回フレームの移動を落とさない）。
+        Core::Vec3 toIncrement{};
+        if (playing && hasRootTo && state.rootOffsetValid && state.prevHasRootTo) {
+            toIncrement = offsetTo - state.prevOffsetTo +
+                          offsetAtDuration * static_cast<float>(state.rootWrapCount);
+        } else if (playing && hasRootTo && !state.rootOffsetValid &&
+                   state.rootCreditFromClipStart) {
+            toIncrement = offsetTo +
+                          offsetAtDuration * static_cast<float>(state.rootWrapCount);
+        }
+        Core::Vec3 visualIncrement{};
+        if (fading) {
+            const Core::Vec3 toDesired =
+                mode == RootMotionMode::InPlace ? Core::Vec3{} : toIncrement;
+            visualIncrement = fadeFromVelocity * state.lastDeltaTime *
+                                  (1.0f - fadeWeight) +
+                              toDesired * fadeWeight;
+            if (mode == RootMotionMode::BoneRoot) {
+                // 遷移先がボーン担いの場合は、担い分の位置ブレンドに
+                // 見た目を追随させる（フェード後に中心がずれないように）。
+                const float smoothWeight = smoothstep(fadeWeight);
+                const float smoothDelta =
+                    state.rootOffsetValid
+                        ? smoothWeight - state.prevFadeSmoothWeight
+                        : 0.0f;
+                visualIncrement = visualIncrement +
+                                  (carriedTo - carriedFrom) * smoothDelta;
+            }
+        } else if (playing && hasRootTo && mode != RootMotionMode::InPlace) {
+            visualIncrement = toIncrement;
+        }
+        // 担い分はクリップ変位由来のためループ巻き戻しで跳ぶ。巻き戻し分を
+        // 補正しないと、BoneRootでもエンティティが巻き戻し分だけ動いてしまう。
+        const float carriedWrapWeight =
+            mode == RootMotionMode::BoneRoot
+                ? (fading ? smoothstep(fadeWeight) : 1.0f)
+                : 0.0f;
+        Core::Vec3 carriedDelta{};
+        if (state.rootOffsetValid) {
+            carriedDelta = carried - state.prevCarriedRoot +
+                           offsetAtDuration * (static_cast<float>(state.rootWrapCount) *
+                                               carriedWrapWeight);
+        } else if (playing && hasRootTo && state.rootCreditFromClipStart && !fading) {
+            // クリップ開始時点の担い分はゼロ。BoneRootでは初回フレームの
+            // 移動もボーン側が担うため、エンティティは動かない。
+            carriedDelta = carried + offsetAtDuration *
+                                         (static_cast<float>(state.rootWrapCount) *
+                                          carriedWrapWeight);
+        }
+        delta = visualIncrement - carriedDelta;
+        if (!std::isfinite(delta.x) || !std::isfinite(delta.z)) {
+            delta = {};
+            keepValid = false; // 次フレームで基準を取り直す
+            state.rootCreditFromClipStart = false;
+        }
+        // 割り込み捕捉時に見た目の速度を引き継げるよう保持する。
+        state.prevRootVisualVelocity =
+            keepValid && state.lastDeltaTime > 0.0f
+                ? visualIncrement * (1.0f / state.lastDeltaTime)
+                : Core::Vec3{};
+        state.prevRootVisualVelocity.y = 0.0f;
+    }
+    state.rootWrapCount = 0;
+    if (m_applyRootMotionToEntities) {
         state.pendingRootDelta.x += delta.x;
         state.pendingRootDelta.z += delta.z;
     }
     state.rootOffset = offset;
-    state.prevAppliedOffset = appliedOffset;
+    state.prevCarriedRoot = carried;
+    state.prevOffsetTo = offsetTo;
+    state.prevHasRootTo = hasRootTo;
     state.prevRootClipTime = state.clipTime;
-    state.rootOffsetValid = true;
+    state.prevRootFadeElapsed = state.fadeElapsed;
+    state.prevRootMode = static_cast<int>(mode);
+    state.prevFadeSmoothWeight = fading ? smoothstep(fadeWeight) : 0.0f;
+    state.rootOffsetValid = keepValid;
 }
 
 void AnimationSystem::SetRootMotionMode(std::uint32_t entityId, RootMotionMode mode) {
-    m_states[entityId].rootMotionModeOverride = static_cast<int>(mode);
+    // 範囲外の値（C#側の不正なキャスト等）をそのまま保持しない。
+    m_states[entityId].rootMotionModeOverride =
+        std::clamp(static_cast<int>(mode), 0, 2);
 }
 
 RootMotionMode AnimationSystem::GetRootMotionMode(std::uint32_t entityId) const {
