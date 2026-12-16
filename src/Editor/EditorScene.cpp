@@ -570,6 +570,9 @@ void EditorScene::PickEntityAtMouse() {
 
 void EditorScene::FrameUpdate(float deltaTime) {
     m_particleSystem.Update(m_scene, deltaTime);
+    // ルートモーションのエンティティ移動はPlay中のみ適用する
+    // （編集プレビューではその場再生として見せ、シーンを書き換えない）。
+    m_animationSystem.SetApplyRootMotionToEntities(m_playing);
     m_animationSystem.Update(m_scene, deltaTime);
     if (!m_initialized) {
         return;
@@ -2262,6 +2265,24 @@ void EditorScene::DrawInspectorPanel() {
                                            ? "Playing"
                                            : "Stopped");
             }
+            {
+                // ルートモーション（腰の移動）の扱い。
+                static const char* kRootMotionLabels[] = {
+                    "Bone Root (Default)", "In Place", "Apply To Entity"};
+                int rootMotionIndex = static_cast<int>(animator.rootMotionMode);
+                if (ImGui::BeginCombo("Root Motion", kRootMotionLabels[rootMotionIndex])) {
+                    for (int i = 0; i < 3; ++i) {
+                        if (ImGui::Selectable(kRootMotionLabels[i], i == rootMotionIndex)) {
+                            animator.rootMotionMode =
+                                static_cast<Engine::RootMotionMode>(i);
+                        }
+                    }
+                    ImGui::EndCombo();
+                }
+                if (animator.rootMotionMode == Engine::RootMotionMode::InPlace) {
+                    ImGui::Checkbox("Keep Vertical Motion", &animator.rootMotionKeepY);
+                }
+            }
             ImGui::Separator();
             ImGui::TextUnformatted("State Machine");
             if (animator.HasStateMachine()) {
@@ -2445,6 +2466,22 @@ void EditorScene::DrawInspectorPanel() {
                 }
                 ImGui::DragFloat("State Speed", &state.speed, 0.02f, 0.0f, 10.0f);
                 ImGui::Checkbox("State Loop", &state.loop);
+                {
+                    // ステートごとのルートモーション上書き（既定はAnimator設定）。
+                    static const char* kStateRootMotionLabels[] = {
+                        "Inherit", "Bone Root", "In Place", "Apply To Entity"};
+                    const int stateRootMotionIndex = state.rootMotionMode + 1;
+                    if (ImGui::BeginCombo("State Root Motion",
+                                          kStateRootMotionLabels[stateRootMotionIndex])) {
+                        for (int i = 0; i < 4; ++i) {
+                            if (ImGui::Selectable(kStateRootMotionLabels[i],
+                                                  i == stateRootMotionIndex)) {
+                                state.rootMotionMode = i - 1;
+                            }
+                        }
+                        ImGui::EndCombo();
+                    }
+                }
                 ImGui::Separator();
                 ImGui::PopID();
             }

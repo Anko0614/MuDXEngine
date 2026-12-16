@@ -71,6 +71,8 @@ internal unsafe struct NativeApiTable
     public delegate* unmanaged[Cdecl]<uint, int> GetFootIkEnabled;
     public delegate* unmanaged[Cdecl]<uint, byte*, float, void> SetIkChainWeight;
     public delegate* unmanaged[Cdecl]<uint, byte*, float> GetIkChainWeight;
+    public delegate* unmanaged[Cdecl]<uint, int, void> SetRootMotionMode;
+    public delegate* unmanaged[Cdecl]<uint, int> GetRootMotionMode;
 }
 
 /// <summary>ネイティブAPIへのアクセス口。Host.Initialize でテーブルを受け取る。</summary>
@@ -389,6 +391,18 @@ internal static unsafe class Native
         {
             return _api->GetIkChainWeight(id, p);
         }
+    }
+
+    public static void SetRootMotionMode(uint id, int mode)
+    {
+        if (_api == null) return;
+        _api->SetRootMotionMode(id, mode);
+    }
+
+    public static int GetRootMotionMode(uint id)
+    {
+        if (_api == null) return 0;
+        return _api->GetRootMotionMode(id);
     }
 
     public static float GetBlendShape(uint id, string name)

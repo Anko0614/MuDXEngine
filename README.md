@@ -127,6 +127,7 @@ SampleProject/（3シーン構成のサンプルプロジェクト）。
 モーションは `python samples/download_sample_motion.py` でサンプル（Samba Dancing）を取得できます。MixamoからダウンロードしたモーションFBXも Animator の Motion に指定して再生できます（ボーン名で自動対応付け）。
 Animator の State Machine でステート（クリップ）と遷移（Float/Bool/Trigger条件、終了時刻）を組むと、条件で自動的にクリップを切り替えられます。C#からは `Entity.SetAnimatorFloat` / `SetAnimatorTrigger` / `PlayAnimationState` などで操作できます（サンプル: `samples/AnimatorStateMachine.cs`）。
 Animator の IK では、視線追従（対象エンティティへ胸・首・頭を向ける）、足IK（段差や斜面へ足を接地し骨盤を調整）、汎用2ボーンIK（腕で物を持つ等）が使えます。C#からは `Entity.SetLookAtTarget` / `Entity.LookAtWeight` / `Entity.FootIkEnabled` / `Entity.SetIkChainWeight` で操作できます（サンプル: `samples/IkLookAt.cs`）。
+Animator の Root Motion では、モーションの腰の移動の扱いを選べます。In Place はその場再生（前に進むモーションでもその場で再生、上下動は残せます）、Apply To Entity は移動をエンティティへ適用してモーションに合わせて進みます。ステートごとに上書きもできます。C#からは `Entity.RootMotionMode` で切り替えられます（サンプル: `samples/RootMotion.cs`）。
 Projectパネルの「Import Asset...」から取り込んで試せます。
 
 ## 今後の候補

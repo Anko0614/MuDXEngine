@@ -533,6 +533,9 @@ void AnimationSystem::InitializeStateMachine(State& state, const AnimatorCompone
     state.fadeFromPose.clear();
     state.fadeSkeleton = nullptr;
     state.stateMachineStarted = true;
+    // ルートモーションの変位基準を取り直す（開始直後の跳ねを防ぐ）。
+    state.rootOffsetValid = false;
+    state.pendingRootDelta = {};
 }
 
 void AnimationSystem::EnterState(State& state, const AnimatorComponent& animator,
@@ -554,6 +557,13 @@ void AnimationSystem::EnterState(State& state, const AnimatorComponent& animator
     state.stateNormalizedTime = 0.0f;
     state.playing = true;
     state.stateMachineStarted = true;
+    // 遷移直後はルート変位の基準を取り直す（遷移先クリップの開始位置が基準）。
+    // フェード中は遷移元モードの差し引きから滑らかに移すため、元のモードを保持する。
+    state.rootOffsetValid = false;
+    state.fadeFromRootMotionMode =
+        state.rootMotionModeOverride >= 0
+            ? static_cast<RootMotionMode>(state.rootMotionModeOverride)
+            : animator.RootMotionModeFor(fromDef);
 }
 
 bool AnimationSystem::ConditionHolds(const State& state, const AnimatorComponent& animator,
@@ -701,9 +711,9 @@ void AnimationSystem::Reset() {
     m_states.clear();
 }
 
-void AnimationSystem::Update(const Scene& scene, float deltaTime) {
+void AnimationSystem::Update(Scene& scene, float deltaTime) {
     const float dt = std::clamp(deltaTime, 0.0f, 0.25f);
-    for (const Entity& entity : scene.GetEntities()) {
+    for (Entity& entity : scene.GetEntities()) {
         if (!entity.animator) {
             continue;
         }
@@ -721,6 +731,21 @@ void AnimationSystem::Update(const Scene& scene, float deltaTime) {
         state.spring.accumulator = std::min(state.spring.accumulator + dt, 0.25f);
         if (state.fadeElapsed < state.fadeDuration) {
             state.fadeElapsed += dt;
+        }
+        // ルートモーションの移動を適用する（前フレームの描画で積まれた分）。
+        // 物理ステップの後に位置を直接動かす方式のため、めり込みは
+        // 次の物理ステップで押し戻される。
+        if (m_applyRootMotionToEntities) {
+            const Core::Vec3 pending = state.pendingRootDelta;
+            state.pendingRootDelta = {};
+            if (pending.x != 0.0f || pending.z != 0.0f) {
+                // モデル空間の水平移動をエンティティの回転・スケールで
+                // ワールド空間へ変換する。
+                const Core::Vec3 worldDelta =
+                    Core::Mat4TransformDirection(scene.GetWorldMatrix(entity), pending);
+                scene.SetWorldPosition(entity,
+                                       scene.GetWorldPosition(entity) + worldDelta);
+            }
         }
         if (entity.animator->HasStateMachine()) {
             UpdateStateMachine(*entity.animator, state, dt);
@@ -821,6 +846,8 @@ void AnimationSystem::PlayAnimation(std::uint32_t entityId, const std::string& c
     state.playing = true;
     state.clipFinished = false;
     state.clipTime = 0.0f;
+    state.fadeFromRootMotionMode = GetRootMotionMode(entityId);
+    state.rootOffsetValid = false; // 再生開始時はルート変位の基準を取り直す
     if (!clipName.empty()) {
         state.clipName = clipName;
     }
@@ -847,6 +874,8 @@ void AnimationSystem::StopAnimation(std::uint32_t entityId) {
     state.fadeElapsed = 0.0f;
     state.playing = false;
     state.clipFinished = false;
+    state.fadeFromRootMotionMode = GetRootMotionMode(entityId);
+    state.rootOffsetValid = false; // 停止時はルート変位の基準を取り直す
 }
 
 bool AnimationSystem::IsAnimationPlaying(std::uint32_t entityId) const {
@@ -1101,6 +1130,9 @@ void AnimationSystem::ComputePalettes(const Entity& entity, const ModelSkeleton&
         }
     }
 
+    // ルートモーションを適用する（IK・スプリングはその後のポーズに対して働く）。
+    ApplyRootMotion(state, animator, skeleton, currentMotionPath, currentClipName,
+                    currentPlaying, fading, pose);
     if (animator.idleEnabled && (!clipActive || animator.idleWithClip)) {
         ApplyIdle(skeleton, state.time, pose);
     }
@@ -1110,6 +1142,199 @@ void AnimationSystem::ComputePalettes(const Entity& entity, const ModelSkeleton&
     ComputeBoneWorlds(skeleton, pose, state.lastBoneWorlds);
     state.lastSkeleton = &skeleton;
     PalettesFromWorlds(skeleton, state.lastBoneWorlds, outPalettes, outNormalPalettes);
+}
+
+void AnimationSystem::ApplyRootMotion(State& state, const AnimatorComponent& animator,
+                                      const ModelSkeleton& skeleton,
+                                      const std::string& motionPath,
+                                      const std::string& clipName, bool playing,
+                                      bool fading, std::vector<BonePose>& pose) const {
+    // 実効モード（C#上書き＞現在ステート＞Animator設定）。
+    const AnimationState* currentStateDef =
+        animator.HasStateMachine() && state.stateMachineStarted
+            ? animator.FindState(state.currentStateName)
+            : nullptr;
+    const RootMotionMode mode =
+        state.rootMotionModeOverride >= 0
+            ? static_cast<RootMotionMode>(state.rootMotionModeOverride)
+            : animator.RootMotionModeFor(currentStateDef);
+    const float fadeWeight =
+        fading ? std::clamp(state.fadeElapsed / state.fadeDuration, 0.0f, 1.0f) : 1.0f;
+
+    // 現在のクリップのルート変位（クリップ開始位置が基準）と基準位置。
+    int rootBone = -1;
+    Core::Vec3 referenceTo{};
+    Core::Vec3 offsetTo{};
+    Core::Vec3 offsetAtDuration{}; // ループ末尾の変位（巻き戻し補正用）
+    bool hasRootTo = false;
+    const MotionData* motion = GetMotion(motionPath);
+    const AnimationClipData* clip = motion ? motion->FindClip(clipName) : nullptr;
+    if (playing && motion && clip) {
+        const RetargetMap& map = GetRetargetMap(state, motionPath, skeleton, *motion);
+        Core::Vec3 positionNow;
+        Core::Vec3 positionStart;
+        Core::Vec3 positionEnd;
+        int boneNow = -1;
+        if (EvaluateRootPosition(skeleton, *motion, map, *clip, state.clipTime,
+                                 positionNow, boneNow) &&
+            EvaluateRootPosition(skeleton, *motion, map, *clip, 0.0f, positionStart,
+                                 boneNow)) {
+            rootBone = boneNow;
+            referenceTo = positionStart;
+            offsetTo = positionNow - positionStart;
+            if (EvaluateRootPosition(skeleton, *motion, map, *clip, clip->duration,
+                                     positionEnd, boneNow)) {
+                offsetAtDuration = positionEnd - positionStart;
+            }
+            hasRootTo = true;
+        }
+    }
+
+    // フェード元のルート変位と基準位置（遷移元ポーズは開始時点で凍結されている）。
+    Core::Vec3 referenceFrom{};
+    Core::Vec3 offsetFrom{};
+    bool hasRootFrom = false;
+    if (fading && state.fadeFromPlaying) {
+        const MotionData* fromMotion = GetMotion(state.fadeFromMotionPath);
+        const AnimationClipData* fromClip =
+            fromMotion ? fromMotion->FindClip(state.fadeFromClipName) : nullptr;
+        if (fromMotion && fromClip) {
+            const RetargetMap& fromMap =
+                GetRetargetMap(state, state.fadeFromMotionPath, skeleton, *fromMotion);
+            Core::Vec3 positionNow;
+            Core::Vec3 positionStart;
+            int boneFrom = -1;
+            if (EvaluateRootPosition(skeleton, *fromMotion, fromMap, *fromClip,
+                                     state.fadeFromClipTime, positionNow, boneFrom) &&
+                EvaluateRootPosition(skeleton, *fromMotion, fromMap, *fromClip, 0.0f,
+                                     positionStart, boneFrom)) {
+                if (rootBone < 0) {
+                    rootBone = boneFrom;
+                }
+                referenceFrom = positionStart;
+                offsetFrom = positionNow - positionStart;
+                hasRootFrom = true;
+            }
+        }
+    }
+
+    if (rootBone < 0 || rootBone >= static_cast<int>(skeleton.bones.size()) ||
+        pose.size() != skeleton.bones.size()) {
+        // ルートの対応付けが無いモデルではルートモーションは働かない。
+        state.rootOffset = {};
+        state.prevAppliedOffset = {};
+        state.rootOffsetValid = false;
+        return;
+    }
+    // クリップが無い側（レスト）の基準はバインド位置、変位はゼロとする。
+    const Core::Vec3 bindRootPosition =
+        Mat4TranslationOf(skeleton.bones[rootBone].bindWorld);
+    if (!hasRootTo) {
+        referenceTo = bindRootPosition;
+    }
+    if (!hasRootFrom) {
+        referenceFrom = bindRootPosition;
+    }
+    const Core::Vec3 reference =
+        fading ? referenceFrom + (referenceTo - referenceFrom) * fadeWeight : referenceTo;
+    const Core::Vec3 offset =
+        fading ? offsetFrom + (offsetTo - offsetFrom) * fadeWeight : offsetTo;
+
+    // ボーン側: ルートの水平位置を基準へ固定する（上下動は設定で残す）。
+    // フェード中は遷移元モードの差し引きから遷移先モードの差し引きへ
+    // ブレンドし、モードが変わる遷移でも跳ねないようにする。
+    const RootMotionMode fromMode =
+        fading ? state.fadeFromRootMotionMode : mode;
+    std::vector<Core::Mat4> worlds;
+    ComputeBoneWorlds(skeleton, pose, worlds);
+    Core::Vec3 subtractTo{};
+    if (mode != RootMotionMode::BoneRoot) {
+        subtractTo = Mat4TranslationOf(worlds[rootBone]) - reference;
+        if (mode == RootMotionMode::ApplyToEntity || animator.rootMotionKeepY) {
+            subtractTo.y = 0.0f; // 上下動はボーン側に残す
+        }
+    }
+    Core::Vec3 subtractFrom{};
+    if (fromMode != RootMotionMode::BoneRoot) {
+        subtractFrom = offsetFrom;
+        if (fromMode == RootMotionMode::ApplyToEntity || animator.rootMotionKeepY) {
+            subtractFrom.y = 0.0f;
+        }
+    }
+    const Core::Vec3 subtract =
+        fading ? subtractFrom + (subtractTo - subtractFrom) * fadeWeight : subtractTo;
+    if (subtract.x != 0.0f || subtract.y != 0.0f || subtract.z != 0.0f) {
+        Core::Mat4 rootWorld = worlds[rootBone];
+        rootWorld.m[3][0] -= subtract.x;
+        rootWorld.m[3][1] -= subtract.y;
+        rootWorld.m[3][2] -= subtract.z;
+        const int parent = skeleton.bones[rootBone].parent;
+        pose[rootBone].local =
+            parent >= 0 ? Core::Mat4Multiply(rootWorld, Core::Mat4Inverse(worlds[parent]))
+                        : rootWorld;
+    }
+
+    // エンティティ移動量: 適用変位の変化分を積む（適用は Update）。
+    // 適用変位は、フェード中は遷移元で適用されていた分から遷移先クリップの
+    // 変位へブレンドする（遷移元がエンティティ適用でなければゼロから始める）。
+    const Core::Vec3 appliedFrom =
+        fromMode == RootMotionMode::ApplyToEntity ? offsetFrom : Core::Vec3{};
+    const Core::Vec3 appliedOffset =
+        fading ? appliedFrom + (offsetTo - appliedFrom) * fadeWeight : offsetTo;
+    Core::Vec3 delta{};
+    if (state.rootOffsetValid) {
+        delta = appliedOffset - state.prevAppliedOffset;
+        // ループで巻き戻ったフレームは、末尾までの移動分を補って連続させる。
+        if (playing && clip && clip->duration > 0.0f &&
+            state.clipTime < state.prevRootClipTime) {
+            delta = delta + offsetAtDuration * fadeWeight;
+        }
+        // 遷移先にルート移動が無い（レスト等）場合はエンティティを動かさない。
+        // 進んだ分は保持され、ボーン側の戻りで吸収される。
+        if (!playing || !hasRootTo) {
+            delta = {};
+        }
+    }
+    if (mode == RootMotionMode::ApplyToEntity && m_applyRootMotionToEntities) {
+        state.pendingRootDelta.x += delta.x;
+        state.pendingRootDelta.z += delta.z;
+    }
+    state.rootOffset = offset;
+    state.prevAppliedOffset = appliedOffset;
+    state.prevRootClipTime = state.clipTime;
+    state.rootOffsetValid = true;
+}
+
+void AnimationSystem::SetRootMotionMode(std::uint32_t entityId, RootMotionMode mode) {
+    m_states[entityId].rootMotionModeOverride = static_cast<int>(mode);
+}
+
+RootMotionMode AnimationSystem::GetRootMotionMode(std::uint32_t entityId) const {
+    const auto it = m_states.find(entityId);
+    if (it == m_states.end()) {
+        return RootMotionMode::BoneRoot;
+    }
+    const State& state = it->second;
+    if (state.rootMotionModeOverride >= 0) {
+        return static_cast<RootMotionMode>(state.rootMotionModeOverride);
+    }
+    if (!state.hasAnimator) {
+        return RootMotionMode::BoneRoot;
+    }
+    const AnimationState* current =
+        state.animator.HasStateMachine() && state.stateMachineStarted
+            ? state.animator.FindState(state.currentStateName)
+            : nullptr;
+    return state.animator.RootMotionModeFor(current);
+}
+
+bool AnimationSystem::GetRootOffset(std::uint32_t entityId, Core::Vec3& outOffset) const {
+    const auto it = m_states.find(entityId);
+    if (it == m_states.end()) {
+        return false;
+    }
+    outOffset = it->second.rootOffset;
+    return true;
 }
 
 void AnimationSystem::SetSpringEnabled(std::uint32_t entityId, bool enabled) {
