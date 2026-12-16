@@ -201,6 +201,27 @@ void PalettesFromPose(const ModelSkeleton& skeleton, const std::vector<BonePose>
 
 // ---- IK用ヘルパー ----
 
+// 滑らかな階段関数（0〜1）。edge0 未満で0、edge1 以上で1。
+float SmoothStep(float edge0, float edge1, float x) {
+    if (edge1 <= edge0) {
+        return x >= edge1 ? 1.0f : 0.0f;
+    }
+    const float t = std::clamp((x - edge0) / (edge1 - edge0), 0.0f, 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+}
+
+// 指数平滑化の係数（フレームレート非依存）。smoothTime は応答時間（秒）で、
+// 0以下なら即時（係数1）。dt が0のときは変化なし（係数0）。
+float ExpSmoothingAlpha(float dt, float smoothTime) {
+    if (smoothTime <= 0.0f) {
+        return 1.0f;
+    }
+    if (dt <= 0.0f) {
+        return 0.0f;
+    }
+    return 1.0f - std::exp(-dt / smoothTime);
+}
+
 // 2方向のなす角（ラジアン、0〜π）。長さ0の場合は0。
 float AngleBetween(Core::Vec3 a, Core::Vec3 b) {
     const float la = a.Length();
@@ -350,13 +371,19 @@ bool IsBoneAncestor(const ModelSkeleton& skeleton, int bone, int ancestor) {
     return false;
 }
 
+bool IsFiniteVec3(Core::Vec3 v) {
+    return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
+}
+
 // 解析的2ボーンIK。root→mid→end の end が target（モデル空間）へ届くよう
 // root と mid を回す。poleDirection は mid（膝・肘）が膨らむ向き（モデル空間）。
 // weight は回転のブレンド率（1で目標へ正確に届く）。
 void SolveTwoBoneIk(const ModelSkeleton& skeleton, std::vector<BonePose>& pose,
                     std::vector<Core::Mat4>& worlds, int root, int mid, int end,
                     Core::Vec3 target, Core::Vec3 poleDirection, float weight) {
-    if (weight <= 0.0f || root < 0 || mid < 0 || end < 0) {
+    // 非有限のウェイト・目標でパレットへNaNを伝播させない。
+    if (!std::isfinite(weight) || weight <= 0.0f || root < 0 || mid < 0 || end < 0 ||
+        !IsFiniteVec3(target) || !IsFiniteVec3(poleDirection)) {
         return;
     }
     weight = std::clamp(weight, 0.0f, 1.0f);
@@ -365,12 +392,12 @@ void SolveTwoBoneIk(const ModelSkeleton& skeleton, std::vector<BonePose>& pose,
     const Core::Vec3 c = Mat4TranslationOf(worlds[end]);
     const float l1 = (b - a).Length();
     const float l2 = (c - b).Length();
-    if (l1 <= 1e-6f || l2 <= 1e-6f) {
+    if (l1 <= 1e-6f || l2 <= 1e-6f || !std::isfinite(l1) || !std::isfinite(l2)) {
         return;
     }
     Core::Vec3 toTarget = target - a;
     const float distance = toTarget.Length();
-    if (distance <= 1e-6f) {
+    if (distance <= 1e-6f || !std::isfinite(distance)) {
         return;
     }
     const Core::Vec3 dirAT = toTarget * (1.0f / distance);
@@ -410,6 +437,37 @@ void SolveTwoBoneIk(const ModelSkeleton& skeleton, std::vector<BonePose>& pose,
     const Core::Quat midSwing =
         Core::QuatSlerp(Core::Quat{}, QuatFromTo(c2 - b2, endTarget - b2), weight);
     ApplyModelSwing(skeleton, pose, worlds, mid, midSwing);
+}
+
+// 骨格の指紋（ボーン名と親子関係のFNV-1aハッシュ）。IKキャッシュの
+// 有効判定に使う（ポインタの再利用で古いボーン番号を使わないため）。
+std::uint64_t SkeletonFingerprint(const ModelSkeleton& skeleton) {
+    std::uint64_t hash = 1469598103934665603ull;
+    const auto mix = [&hash](std::uint64_t value) {
+        hash ^= value;
+        hash *= 1099511628211ull;
+    };
+    mix(skeleton.bones.size());
+    for (const ModelBone& bone : skeleton.bones) {
+        for (const char ch : bone.name) {
+            mix(static_cast<unsigned char>(ch));
+        }
+        mix(static_cast<std::uint64_t>(bone.parent + 2));
+    }
+    return hash;
+}
+
+// IK対象エンティティを名前で解決する。自分自身は対象にしない
+// （同名エンティティが複数あり、自分が先に一致する場合に
+// 視線IKが黙って無効化されるのを防ぐ）。
+const Entity* FindIkTarget(const Scene& scene, const std::string& name,
+                           std::uint32_t selfId) {
+    for (const Entity& entity : scene.GetEntities()) {
+        if (entity.id != selfId && entity.name == name) {
+            return &entity;
+        }
+    }
+    return nullptr;
 }
 
 // ボーン名の正規化（小文字化＋区切り除去。左右判定用に区切りを残した版も返す）。
@@ -532,23 +590,206 @@ void AnimationSystem::InitializeStateMachine(State& state, const AnimatorCompone
     state.fadeElapsed = 1e9f;
     state.fadeFromPose.clear();
     state.fadeSkeleton = nullptr;
+    state.fadeFromCaptured = false;
+    state.fadeFromRootValid = false;
     state.stateMachineStarted = true;
     // ルートモーションの変位基準を取り直す（開始直後の跳ねを防ぐ）。
     state.rootOffsetValid = false;
     state.pendingRootDelta = {};
 }
 
+bool AnimationSystem::CaptureBlendedPose(State& state, const AnimatorComponent& animator,
+                                         const ModelSkeleton& skeleton,
+                                         std::vector<BonePose>& outPose) {
+    if (skeleton.bones.empty() || state.fadeDuration <= 0.0f) {
+        return false;
+    }
+    const float weight =
+        std::clamp(state.fadeElapsed / state.fadeDuration, 0.0f, 1.0f);
+
+    // 遷移元ポーズ（捕捉済みならそれを、無ければ遷移元クリップから評価する）。
+    std::vector<BonePose> fromPose;
+    if (state.fadeFromCaptured && state.fadeSkeleton == &skeleton &&
+        state.fadeFromPose.size() == skeleton.bones.size()) {
+        fromPose = state.fadeFromPose;
+    } else {
+        const MotionData* fromMotion = GetMotion(state.fadeFromMotionPath);
+        const AnimationClipData* fromClip =
+            fromMotion ? fromMotion->FindClip(state.fadeFromClipName) : nullptr;
+        if (state.fadeFromPlaying && fromMotion && fromClip) {
+            const RetargetMap& fromMap =
+                GetRetargetMap(state, state.fadeFromMotionPath, skeleton, *fromMotion);
+            EvaluateRetargetedPose(skeleton, *fromMotion, fromMap, *fromClip,
+                                   state.fadeFromClipTime, fromPose);
+        } else {
+            EvaluateRestPose(skeleton, fromPose);
+        }
+    }
+
+    // 現在ステート（割り込まれる側）のポーズ。
+    const AnimationState* currentDef = animator.FindState(state.currentStateName);
+    const std::string currentMotionPath =
+        currentDef && !currentDef->motionPath.empty() ? currentDef->motionPath
+                                                      : animator.motionPath;
+    const std::string currentClipName = currentDef ? currentDef->clipName : state.clipName;
+    std::vector<BonePose> currentPose;
+    const MotionData* currentMotion = GetMotion(currentMotionPath);
+    const AnimationClipData* currentClip =
+        currentMotion ? currentMotion->FindClip(currentClipName) : nullptr;
+    if (state.playing && currentMotion && currentClip) {
+        const RetargetMap& map =
+            GetRetargetMap(state, currentMotionPath, skeleton, *currentMotion);
+        EvaluateRetargetedPose(skeleton, *currentMotion, map, *currentClip,
+                               state.clipTime, currentPose);
+    } else {
+        EvaluateRestPose(skeleton, currentPose);
+    }
+    if (fromPose.size() != skeleton.bones.size() ||
+        currentPose.size() != skeleton.bones.size()) {
+        return false;
+    }
+    BlendPoses(fromPose, currentPose, weight, outPose);
+
+    // ルートモーション情報も同じ割合でブレンドして保持する。
+    // どちらかの側でルートを評価できない場合は無効化し、
+    // ApplyRootMotion のクリップ評価へフォールバックさせる。
+    const auto subtractFor = [&animator](RootMotionMode mode, Core::Vec3 offset) {
+        if (mode == RootMotionMode::BoneRoot) {
+            return Core::Vec3{};
+        }
+        if (mode == RootMotionMode::ApplyToEntity || animator.rootMotionKeepY) {
+            offset.y = 0.0f; // 上下動はボーン側に残す
+        }
+        return offset;
+    };
+    const auto evaluateRoot = [&](const std::string& motionPath,
+                                  const std::string& clipName, float clipTime,
+                                  Core::Vec3& outOffset, Core::Vec3& outReference,
+                                  int& outBone) {
+        const MotionData* motion = GetMotion(motionPath);
+        const AnimationClipData* clip = motion ? motion->FindClip(clipName) : nullptr;
+        if (!motion || !clip) {
+            return false;
+        }
+        const RetargetMap& map = GetRetargetMap(state, motionPath, skeleton, *motion);
+        Core::Vec3 positionNow;
+        Core::Vec3 positionStart;
+        int bone = -1;
+        if (!EvaluateRootPosition(skeleton, *motion, map, *clip, clipTime, positionNow,
+                                  bone) ||
+            !EvaluateRootPosition(skeleton, *motion, map, *clip, 0.0f, positionStart,
+                                  bone)) {
+            return false;
+        }
+        outBone = bone;
+        outReference = positionStart;
+        outOffset = positionNow - positionStart;
+        return true;
+    };
+
+    Core::Vec3 offsetFrom{};
+    Core::Vec3 referenceFrom{};
+    Core::Vec3 subtractFrom{};
+    Core::Vec3 appliedFrom{};
+    bool fromEvaluated = false;
+    int rootBone = -1;
+    if (state.fadeFromCaptured && state.fadeFromRootValid) {
+        offsetFrom = state.fadeFromRootOffset;
+        referenceFrom = state.fadeFromRootReference;
+        subtractFrom = state.fadeFromSubtract;
+        appliedFrom = state.fadeFromAppliedOffset;
+        fromEvaluated = true;
+    } else if (state.fadeFromPlaying) {
+        fromEvaluated = evaluateRoot(state.fadeFromMotionPath, state.fadeFromClipName,
+                                     state.fadeFromClipTime, offsetFrom, referenceFrom,
+                                     rootBone);
+        if (fromEvaluated) {
+            subtractFrom = subtractFor(state.fadeFromRootMotionMode, offsetFrom);
+            appliedFrom = state.fadeFromRootMotionMode == RootMotionMode::ApplyToEntity
+                              ? offsetFrom
+                              : Core::Vec3{};
+        }
+    }
+
+    const RootMotionMode currentMode =
+        state.rootMotionModeOverride >= 0
+            ? static_cast<RootMotionMode>(state.rootMotionModeOverride)
+            : animator.RootMotionModeFor(currentDef);
+    Core::Vec3 offsetCurrent{};
+    Core::Vec3 referenceCurrent{};
+    bool currentEvaluated = false;
+    if (state.playing) {
+        currentEvaluated = evaluateRoot(currentMotionPath, currentClipName,
+                                        state.clipTime, offsetCurrent, referenceCurrent,
+                                        rootBone);
+    }
+    if (rootBone >= 0 && rootBone < static_cast<int>(skeleton.bones.size())) {
+        // クリップが無い側（レスト）の基準はバインド位置、変位はゼロとする
+        // （ApplyRootMotion と同じ扱い）。
+        const Core::Vec3 bindRootPosition =
+            Mat4TranslationOf(skeleton.bones[rootBone].bindWorld);
+        if (!fromEvaluated) {
+            referenceFrom = bindRootPosition;
+        }
+        if (!currentEvaluated) {
+            referenceCurrent = bindRootPosition;
+        }
+        // 捕捉ポーズへ実際に適用されていた差し引き量を再現する。
+        // ApplyRootMotion はフェード中に subtractFrom と
+        // 「ブレンドポーズのルート位置−ブレンド基準」を行き来するため、
+        // 捕捉時点の実効値をそのまま新しい遷移元の差し引きとして保持する。
+        std::vector<Core::Mat4> worlds;
+        ComputeBoneWorlds(skeleton, outPose, worlds);
+        const Core::Vec3 referenceBlended =
+            referenceFrom + (referenceCurrent - referenceFrom) * weight;
+        Core::Vec3 subtractToBlended{};
+        if (currentMode != RootMotionMode::BoneRoot) {
+            subtractToBlended = Mat4TranslationOf(worlds[rootBone]) - referenceBlended;
+            if (currentMode == RootMotionMode::ApplyToEntity ||
+                animator.rootMotionKeepY) {
+                subtractToBlended.y = 0.0f;
+            }
+        }
+        state.fadeFromRootOffset = offsetFrom + (offsetCurrent - offsetFrom) * weight;
+        state.fadeFromRootReference = referenceBlended;
+        state.fadeFromSubtract =
+            subtractFrom + (subtractToBlended - subtractFrom) * weight;
+        state.fadeFromAppliedOffset =
+            appliedFrom + (offsetCurrent - appliedFrom) * weight;
+        state.fadeFromRootValid = true;
+    } else {
+        state.fadeFromRootValid = false;
+    }
+    return true;
+}
+
 void AnimationSystem::EnterState(State& state, const AnimatorComponent& animator,
                                  const std::string& stateName, float fadeDuration) {
     // 遷移元ポーズの情報を保持する（実評価は ComputePalettes で行う）。
     const AnimationState* fromDef = animator.FindState(state.currentStateName);
+    // 割り込み（クロスフェード中の遷移）では、現在のブレンド中ポーズを
+    // 新しい遷移元として捕捉し、ポーズが跳ばないようにする。
+    // 骨格が未確定（まだ一度も描画されていない）場合は捕捉せず、
+    // 割り込まれる側のクリップポーズを遷移元として扱う。
+    std::vector<BonePose> capturedPose;
+    const bool captured = state.fadeElapsed < state.fadeDuration && state.lastSkeleton &&
+                          CaptureBlendedPose(state, animator, *state.lastSkeleton,
+                                             capturedPose);
     state.fadeFromPlaying = state.stateMachineStarted;
     state.fadeFromMotionPath =
         fromDef && !fromDef->motionPath.empty() ? fromDef->motionPath : animator.motionPath;
     state.fadeFromClipName = fromDef ? fromDef->clipName : state.clipName;
     state.fadeFromClipTime = state.clipTime;
-    state.fadeFromPose.clear();
-    state.fadeSkeleton = nullptr;
+    if (captured) {
+        state.fadeFromPose = std::move(capturedPose);
+        state.fadeSkeleton = state.lastSkeleton;
+        state.fadeFromCaptured = true;
+    } else {
+        state.fadeFromPose.clear();
+        state.fadeSkeleton = nullptr;
+        state.fadeFromCaptured = false;
+        state.fadeFromRootValid = false;
+    }
     state.fadeDuration = std::max(fadeDuration, 0.0f);
     state.fadeElapsed = state.fadeDuration > 0.0f ? 0.0f : 1e9f;
     state.currentStateName = stateName;
@@ -669,12 +910,14 @@ void AnimationSystem::UpdateStateMachine(const AnimatorComponent& animator, Stat
     // ループで巻き戻ったフレームは終了時刻に到達したものとして扱う。
     const float exitNormalized = wrapped ? 1.0f : state.stateNormalizedTime;
 
-    // 遷移中（クロスフェード中）は新たな遷移を評価しない。
-    if (state.fadeElapsed < state.fadeDuration) {
-        return;
-    }
+    // 遷移中（クロスフェード中）は canInterrupt の遷移だけを評価する。
+    // 割り込み時は EnterState が現在のブレンドポーズを遷移元として捕捉する。
+    const bool fading = state.fadeElapsed < state.fadeDuration;
     // 定義順に評価し、最初に成立した遷移で移る（1フレーム1遷移）。
     for (const AnimationTransition& transition : animator.transitions) {
+        if (fading && !transition.canInterrupt) {
+            continue;
+        }
         if (transition.fromState != "*" && transition.fromState != state.currentStateName) {
             continue;
         }
@@ -729,6 +972,8 @@ void AnimationSystem::Update(Scene& scene, float deltaTime) {
         state.blinkWeight = entity.animator->blinkEnabled ? ComputeBlinkWeight(state.time) : 0.0f;
         // スプリングボーンのシミュレーション時間を蓄積する（消費は ComputePalettes）。
         state.spring.accumulator = std::min(state.spring.accumulator + dt, 0.25f);
+        // IK（視線平滑化・遊脚判定）の時間も同様に蓄積する。
+        state.ikAccumulatedTime = std::min(state.ikAccumulatedTime + dt, 0.25f);
         if (state.fadeElapsed < state.fadeDuration) {
             state.fadeElapsed += dt;
         }
@@ -841,6 +1086,8 @@ void AnimationSystem::PlayAnimation(std::uint32_t entityId, const std::string& c
     state.fadeFromClipTime = state.clipTime;
     state.fadeFromPose.clear();
     state.fadeSkeleton = nullptr;
+    state.fadeFromCaptured = false;
+    state.fadeFromRootValid = false;
     state.fadeDuration = kFadeDuration;
     state.fadeElapsed = 0.0f;
     state.playing = true;
@@ -870,6 +1117,8 @@ void AnimationSystem::StopAnimation(std::uint32_t entityId) {
     state.fadeFromClipTime = state.clipTime;
     state.fadeFromPose.clear();
     state.fadeSkeleton = nullptr;
+    state.fadeFromCaptured = false;
+    state.fadeFromRootValid = false;
     state.fadeDuration = kFadeDuration;
     state.fadeElapsed = 0.0f;
     state.playing = false;
@@ -1082,7 +1331,13 @@ void AnimationSystem::ComputePalettes(const Entity& entity, const ModelSkeleton&
         }
         if (fading) {
             // フェード開始時点のポーズを1回だけ評価して保持する。
-            if (state.fadeSkeleton != &skeleton || state.fadeFromPose.size() != skeleton.bones.size()) {
+            // 割り込みで捕捉したポーズは確定済みなので再評価しない
+            // （骨格が変わった場合は遷移元クリップの評価へフォールバックする）。
+            const bool capturedUsable = state.fadeFromCaptured &&
+                                        state.fadeSkeleton == &skeleton &&
+                                        state.fadeFromPose.size() == skeleton.bones.size();
+            if (!capturedUsable &&
+                (state.fadeSkeleton != &skeleton || state.fadeFromPose.size() != skeleton.bones.size())) {
                 const MotionData* fromMotion = GetMotion(state.fadeFromMotionPath);
                 const AnimationClipData* fromClip =
                     fromMotion ? fromMotion->FindClip(state.fadeFromClipName) : nullptr;
@@ -1107,7 +1362,13 @@ void AnimationSystem::ComputePalettes(const Entity& entity, const ModelSkeleton&
         EvaluateRestPose(skeleton, pose);
         if (fading) {
             // 遷移先クリップが無い場合も、遷移元ポーズからレストへフェードする。
-            if (state.fadeSkeleton != &skeleton || state.fadeFromPose.size() != skeleton.bones.size()) {
+            // 割り込みで捕捉したポーズは確定済みなので再評価しない
+            // （骨格が変わった場合は遷移元クリップの評価へフォールバックする）。
+            const bool capturedUsable = state.fadeFromCaptured &&
+                                        state.fadeSkeleton == &skeleton &&
+                                        state.fadeFromPose.size() == skeleton.bones.size();
+            if (!capturedUsable &&
+                (state.fadeSkeleton != &skeleton || state.fadeFromPose.size() != skeleton.bones.size())) {
                 const MotionData* fromMotion = GetMotion(state.fadeFromMotionPath);
                 const AnimationClipData* fromClip =
                     fromMotion ? fromMotion->FindClip(state.fadeFromClipName) : nullptr;
@@ -1217,6 +1478,13 @@ void AnimationSystem::ApplyRootMotion(State& state, const AnimatorComponent& ani
             }
         }
     }
+    // 割り込みで捕捉したポーズの場合は、捕捉時にブレンドしたルート情報を使う。
+    const bool capturedRoot = fading && state.fadeFromCaptured && state.fadeFromRootValid;
+    if (capturedRoot) {
+        offsetFrom = state.fadeFromRootOffset;
+        referenceFrom = state.fadeFromRootReference;
+        hasRootFrom = true;
+    }
 
     if (rootBone < 0 || rootBone >= static_cast<int>(skeleton.bones.size()) ||
         pose.size() != skeleton.bones.size()) {
@@ -1255,7 +1523,9 @@ void AnimationSystem::ApplyRootMotion(State& state, const AnimatorComponent& ani
         }
     }
     Core::Vec3 subtractFrom{};
-    if (fromMode != RootMotionMode::BoneRoot) {
+    if (capturedRoot) {
+        subtractFrom = state.fadeFromSubtract;
+    } else if (fromMode != RootMotionMode::BoneRoot) {
         subtractFrom = offsetFrom;
         if (fromMode == RootMotionMode::ApplyToEntity || animator.rootMotionKeepY) {
             subtractFrom.y = 0.0f;
@@ -1278,7 +1548,9 @@ void AnimationSystem::ApplyRootMotion(State& state, const AnimatorComponent& ani
     // 適用変位は、フェード中は遷移元で適用されていた分から遷移先クリップの
     // 変位へブレンドする（遷移元がエンティティ適用でなければゼロから始める）。
     const Core::Vec3 appliedFrom =
-        fromMode == RootMotionMode::ApplyToEntity ? offsetFrom : Core::Vec3{};
+        capturedRoot ? state.fadeFromAppliedOffset
+                     : (fromMode == RootMotionMode::ApplyToEntity ? offsetFrom
+                                                                   : Core::Vec3{});
     const Core::Vec3 appliedOffset =
         fading ? appliedFrom + (offsetTo - appliedFrom) * fadeWeight : offsetTo;
     Core::Vec3 delta{};
@@ -1420,6 +1692,22 @@ float AnimationSystem::GetLookAtWeight(std::uint32_t entityId) const {
     return it->second.hasAnimator ? it->second.animator.lookAtWeight : 1.0f;
 }
 
+void AnimationSystem::SetLookAtSmoothTime(std::uint32_t entityId, float smoothTime) {
+    m_states[entityId].lookAtSmoothTimeOverride =
+        std::isfinite(smoothTime) ? std::clamp(smoothTime, 0.0f, 5.0f) : 0.15f;
+}
+
+float AnimationSystem::GetLookAtSmoothTime(std::uint32_t entityId) const {
+    const auto it = m_states.find(entityId);
+    if (it == m_states.end()) {
+        return 0.15f;
+    }
+    if (it->second.lookAtSmoothTimeOverride >= 0.0f) {
+        return it->second.lookAtSmoothTimeOverride;
+    }
+    return it->second.hasAnimator ? it->second.animator.lookAtSmoothTime : 0.15f;
+}
+
 void AnimationSystem::SetFootIkEnabled(std::uint32_t entityId, bool enabled) {
     m_states[entityId].footIkOverride = enabled ? 1 : 0;
 }
@@ -1479,6 +1767,11 @@ bool AnimationSystem::GetBoneWorldPosition(std::uint32_t entityId,
 void AnimationSystem::BuildIkCache(State& state, const ModelSkeleton& skeleton) const {
     State::IkCache& cache = state.ikCache;
     cache.skeleton = &skeleton;
+    cache.fingerprint = SkeletonFingerprint(skeleton);
+    // 骨格が変わったら視線平滑化も初期化する（モデル差し替え時に
+    // 旧モデルの平滑化位置から視線が振れないようにする）。
+    state.lookSmoothingInitialized = false;
+    state.smoothedLookWeight = 0.0f;
     cache.hipsBone = FindBoneByName(skeleton, "Hips");
     if (cache.hipsBone < 0) {
         cache.hipsBone = FindBoneByName(skeleton, "Pelvis");
@@ -1487,46 +1780,15 @@ void AnimationSystem::BuildIkCache(State& state, const ModelSkeleton& skeleton) 
     if (cache.chestBone < 0) {
         cache.chestBone = FindBoneByName(skeleton, "UpperChest");
     }
+    if (cache.chestBone < 0) {
+        // Mixamo命名（Spine1/Spine2）へのフォールバック。
+        cache.chestBone = FindBoneByName(skeleton, "Spine2");
+    }
+    if (cache.chestBone < 0) {
+        cache.chestBone = FindBoneByName(skeleton, "Spine1");
+    }
     cache.neckBone = FindBoneByName(skeleton, "Neck");
     cache.headBone = FindBoneByName(skeleton, "Head");
-
-    // 正面方向（バインド時のモデル空間）を骨格から推定する。
-    // 目の位置が最も確実で、次につま先、次に脚の左右から求める。
-    Core::Vec3 forward{};
-    const auto horizontal = [](Core::Vec3 v) {
-        v.y = 0.0f;
-        return v;
-    };
-    const int eyeL = FindBoneByName(skeleton, "Eye.L");
-    const int eyeR = FindBoneByName(skeleton, "Eye.R");
-    if (cache.headBone >= 0 && eyeL >= 0 && eyeR >= 0) {
-        const Core::Vec3 eyeMid =
-            (Mat4TranslationOf(skeleton.bones[eyeL].bindWorld) +
-             Mat4TranslationOf(skeleton.bones[eyeR].bindWorld)) *
-            0.5f;
-        forward = horizontal(eyeMid - Mat4TranslationOf(skeleton.bones[cache.headBone].bindWorld));
-    }
-    if (forward.Length() <= 1e-4f) {
-        const int footL = FindBoneByName(skeleton, "Foot.L");
-        const int toeL = FindBoneByName(skeleton, "Toe.L");
-        if (footL >= 0 && toeL >= 0) {
-            forward = horizontal(Mat4TranslationOf(skeleton.bones[toeL].bindWorld) -
-                                 Mat4TranslationOf(skeleton.bones[footL].bindWorld));
-        }
-    }
-    if (forward.Length() <= 1e-4f) {
-        const int legL = FindBoneByName(skeleton, "UpperLeg.L");
-        const int legR = FindBoneByName(skeleton, "UpperLeg.R");
-        if (legL >= 0 && legR >= 0) {
-            const Core::Vec3 leftDir =
-                (Mat4TranslationOf(skeleton.bones[legL].bindWorld) -
-                 Mat4TranslationOf(skeleton.bones[legR].bindWorld))
-                    .Normalized();
-            forward = horizontal(Core::Vec3Cross({0.0f, 1.0f, 0.0f}, leftDir));
-        }
-    }
-    cache.modelForward = forward.Length() > 1e-4f ? forward.Normalized()
-                                                  : Core::Vec3{0.0f, 0.0f, -1.0f};
 
     // 脚チェーンを名前パターンで検出する（左右ごと）。
     cache.legs.clear();
@@ -1626,6 +1888,94 @@ void AnimationSystem::BuildIkCache(State& state, const ModelSkeleton& skeleton) 
                 .Length();
         cache.legs.push_back(leg);
     }
+
+    // 正面方向（バインド時のモデル空間）を骨格から推定する。
+    // 目の位置が最も確実で、次につま先、次に脚の左右から求める。
+    // 名前は完全一致でなくパターンで探す（Mixamoの LeftToeBase や
+    // VRMの LeftEye のような命名でも推定できるようにするため）。
+    Core::Vec3 forward{};
+    const auto horizontal = [](Core::Vec3 v) {
+        v.y = 0.0f;
+        return v;
+    };
+    if (cache.headBone >= 0) {
+        int eyeL = -1;
+        int eyeR = -1;
+        for (std::size_t i = 0; i < boneCount; ++i) {
+            if (NormalizeBoneName(skeleton.bones[i].name, false).find("eye") ==
+                std::string::npos) {
+                continue;
+            }
+            const int side = BoneSide(skeleton.bones[i].name);
+            if (side > 0 && eyeL < 0) {
+                eyeL = static_cast<int>(i);
+            } else if (side < 0 && eyeR < 0) {
+                eyeR = static_cast<int>(i);
+            }
+        }
+        if (eyeL >= 0 && eyeR >= 0) {
+            const Core::Vec3 eyeMid =
+                (Mat4TranslationOf(skeleton.bones[eyeL].bindWorld) +
+                 Mat4TranslationOf(skeleton.bones[eyeR].bindWorld)) *
+                0.5f;
+            forward =
+                horizontal(eyeMid - Mat4TranslationOf(skeleton.bones[cache.headBone].bindWorld));
+        }
+    }
+    if (forward.Length() <= 1e-4f) {
+        // つま先: 検出した脚の先端（足）の子孫で "toe" を含むボーンへの方向。
+        for (const State::IkCache::LegChain& leg : cache.legs) {
+            std::vector<int> stack{leg.end};
+            std::set<int> visited;
+            int toe = -1;
+            while (!stack.empty() && toe < 0) {
+                const int bone = stack.back();
+                stack.pop_back();
+                if (visited.count(bone) > 0) {
+                    continue;
+                }
+                visited.insert(bone);
+                if (bone != leg.end &&
+                    NormalizeBoneName(skeleton.bones[bone].name, false).find("toe") !=
+                        std::string::npos) {
+                    toe = bone;
+                    break;
+                }
+                for (const int child : children[bone]) {
+                    stack.push_back(child);
+                }
+            }
+            if (toe >= 0) {
+                forward = horizontal(Mat4TranslationOf(skeleton.bones[toe].bindWorld) -
+                                     Mat4TranslationOf(skeleton.bones[leg.end].bindWorld));
+                if (forward.Length() > 1e-4f) {
+                    break;
+                }
+            }
+        }
+    }
+    if (forward.Length() <= 1e-4f && cache.legs.size() >= 2) {
+        // 脚の左右: 左脚の根から右脚の根への向きと上方向から正面を求める。
+        int legL = -1;
+        int legR = -1;
+        for (const State::IkCache::LegChain& leg : cache.legs) {
+            const int side = BoneSide(skeleton.bones[leg.root].name);
+            if (side > 0 && legL < 0) {
+                legL = leg.root;
+            } else if (side < 0 && legR < 0) {
+                legR = leg.root;
+            }
+        }
+        if (legL >= 0 && legR >= 0) {
+            const Core::Vec3 leftDir =
+                (Mat4TranslationOf(skeleton.bones[legL].bindWorld) -
+                 Mat4TranslationOf(skeleton.bones[legR].bindWorld))
+                    .Normalized();
+            forward = horizontal(Core::Vec3Cross({0.0f, 1.0f, 0.0f}, leftDir));
+        }
+    }
+    cache.modelForward = forward.Length() > 1e-4f ? forward.Normalized()
+                                                  : Core::Vec3{0.0f, 0.0f, -1.0f};
 }
 
 void AnimationSystem::ApplyIk(State& state, const AnimatorComponent& animator,
@@ -1654,13 +2004,31 @@ void AnimationSystem::ApplyIk(State& state, const AnimatorComponent& animator,
         }
     }
     const bool lookAtActive = lookAtEnabled && !lookAtTargetName.empty() && lookAtWeight > 0.0f;
-    if (!lookAtActive && !footIkEnabled && !hasChains) {
+    // 視線平滑化の途中（対象喪失後の正面復帰中）は、対象が無くても処理を続ける。
+    const bool lookAtFadingOut = state.lookSmoothingInitialized &&
+                                 state.smoothedLookWeight > 1e-4f;
+    if (!lookAtActive && !lookAtFadingOut && !footIkEnabled && !hasChains) {
+        state.ikAccumulatedTime = 0.0f;
         return;
     }
-    if (state.ikCache.skeleton != &skeleton) {
+    // Update で蓄積した時間を消費する（同一フレームの2回目以降は0）。
+    const float ikDt = state.ikAccumulatedTime;
+    state.ikAccumulatedTime = 0.0f;
+    if (state.ikCache.skeleton != &skeleton ||
+        state.ikCache.fingerprint != SkeletonFingerprint(skeleton)) {
         BuildIkCache(state, skeleton);
     }
     const State::IkCache& cache = state.ikCache;
+    if (!footIkEnabled) {
+        // 再有効化時に古い位置から速度を測らないよう、遊脚判定の状態を捨てる。
+        for (State::IkCache::LegChain& leg : state.ikCache.legs) {
+            leg.hasPrevFootPosition = false;
+            leg.plantWeightInitialized = false;
+        }
+        state.pelvisShiftInitialized = false;
+        state.pelvisShift = 0.0f;
+        state.hasPrevIkEntityPosition = false;
+    }
 
     std::vector<Core::Mat4> worlds;
     ComputeBoneWorlds(skeleton, pose, worlds);
@@ -1696,16 +2064,69 @@ void AnimationSystem::ApplyIk(State& state, const AnimatorComponent& animator,
             Core::Vec3 targetWorld{}; // 足ボーンの目標位置（ワールド）
             Core::Vec3 normal{0.0f, 1.0f, 0.0f};
             float delta = 0.0f; // アニメーション位置からの高さ変化
+            float heightAbove = 0.0f; // 目標接地面からの足の浮き（0以上）
+            float speedWeight = 1.0f; // 速度判定による接地度（0: 遊脚、1: 接地側）
+            float weight = 0.0f; // 接地ウェイト（0: 遊脚、1: 接地）
         };
         std::vector<FootTarget> targets(cache.legs.size());
         const float rayLength = std::max(animator.footRayLength, 0.0f);
+        // 閾値0でも「接地ちょうどで1」になるよう下限を設ける。
+        const float plantHeight =
+            std::max(animator.footPlantHeight, 0.0f) * entityScale + 1e-4f;
+        const float plantSpeed =
+            std::max(animator.footPlantSpeed, 0.0f) * entityScale + 1e-4f;
+        // エンティティの移動速度（足の速度から差し引いて、身体に対する
+        // 相対速度で遊脚判定する。InPlaceでもエンティティ移動でも同じ判定になる）。
+        const Core::Vec3 entityPosition = Mat4TranslationOf(entityWorld);
+        Core::Vec3 entityVelocity{};
+        if (state.hasPrevIkEntityPosition && ikDt > 0.0f) {
+            entityVelocity = (entityPosition - state.prevIkEntityPosition) * (1.0f / ikDt);
+        }
+        if (ikDt > 0.0f) {
+            state.prevIkEntityPosition = entityPosition;
+            state.hasPrevIkEntityPosition = true;
+        }
+        // キャラクターの正面（水平成分のみ）。接地中の足は身体に対して後ろへ、
+        // 遊脚は前へ動くため、前進速度が遊脚の強い手がかりになる。
+        Core::Vec3 entityForward =
+            Core::Mat4TransformDirection(entityWorld, {0.0f, 0.0f, -1.0f});
+        entityForward.y = 0.0f;
+        const bool hasForward = entityForward.Length() > 1e-4f;
+        if (hasForward) {
+            entityForward = entityForward.Normalized();
+        }
+        // 第1パス: 各足の相対速度と地面までの高さを測る。
         for (std::size_t i = 0; i < cache.legs.size(); ++i) {
-            const State::IkCache::LegChain& leg = cache.legs[i];
+            State::IkCache::LegChain& leg = state.ikCache.legs[i];
             const Core::Vec3 footPos = boneWorldPos(leg.end);
+            Core::Vec3 relativeVelocity{};
+            if (leg.hasPrevFootPosition && ikDt > 0.0f) {
+                relativeVelocity =
+                    (footPos - leg.prevFootPosition) * (1.0f / ikDt) - entityVelocity;
+                const float speedLimit = 20.0f * entityScale;
+                relativeVelocity.x = std::clamp(relativeVelocity.x, -speedLimit, speedLimit);
+                relativeVelocity.y = std::clamp(relativeVelocity.y, -speedLimit, speedLimit);
+                relativeVelocity.z = std::clamp(relativeVelocity.z, -speedLimit, speedLimit);
+            }
+            if (ikDt > 0.0f) {
+                leg.prevFootPosition = footPos;
+                leg.hasPrevFootPosition = true;
+            }
+            const float forwardSpeed =
+                hasForward ? Core::Vec3Dot(relativeVelocity, entityForward) : 0.0f;
+            const float upwardSpeed = Core::Vec3Dot(relativeVelocity, entityUp);
+            // 前へ速く動く足・速く上昇する足は遊脚。接地中の足は身体に対して
+            // 後ろへ動くため前進速度は負になり、静止した足はどちらも0になる。
+            const float swingScore =
+                std::max(SmoothStep(0.0f, plantSpeed, forwardSpeed),
+                         SmoothStep(plantSpeed * 0.3f, plantSpeed, upwardSpeed));
+            targets[i].speedWeight = 1.0f - swingScore;
             const Core::Vec3 origin = footPos + entityUp * (rayLength * 0.5f);
             RaycastHit hit;
-            if (!scene->Raycast(origin, entityUp * -1.0f, rayLength, entity.id, hit)) {
-                continue;
+            // 始点を足より上に置く分だけ長く飛ばし、足から rayLength だけ
+            // 下の地面まで届くようにする（footRayLength の意味と一致させる）。
+            if (!scene->Raycast(origin, entityUp * -1.0f, rayLength * 1.5f, entity.id, hit)) {
+                continue; // 地面が見つからない足は第3パスでウェイトを落とす
             }
             const float offset = animator.footHeightOffset > 0.0f
                                      ? animator.footHeightOffset
@@ -1713,48 +2134,115 @@ void AnimationSystem::ApplyIk(State& state, const AnimatorComponent& animator,
             targets[i].normal = hit.normal;
             targets[i].targetWorld = hit.point + entityUp * (offset * entityScale);
             targets[i].delta = Core::Vec3Dot(targets[i].targetWorld - footPos, entityUp);
-            // 足が地面から大きく浮いている間（ジャンプ・ダンスの足上げ等）は
-            // 接地していないものとしてIKを適用しない（骨盤が沈みすぎるのを防ぐ）。
-            const float liftThreshold = leg.legLength * entityScale * 0.5f;
-            targets[i].hasHit = targets[i].delta >= -liftThreshold;
+            targets[i].heightAbove = std::max(-targets[i].delta, 0.0f);
+            targets[i].hasHit = true;
         }
-        // 骨盤調整: 低い方の足に合わせて骨盤を下げる（上げはしない）。
+        // 両足とも地面から離れている間（ジャンプ・落下）は空中として扱い、
+        // 足を地面へ伸ばさない。
+        const float airborneHeight = std::max(plantHeight * 2.0f, 0.3f * entityScale);
+        bool airborne = true;
+        for (const FootTarget& target : targets) {
+            if (target.hasHit && target.heightAbove <= airborneHeight) {
+                airborne = false;
+                break;
+            }
+        }
+        // 骨盤調整: 遊脚でない足（速度判定で接地側）のうち低い方に合わせて
+        // 骨盤を下げる（上げはしない）。段差を下る静止した足は速度が0のため
+        // 骨盤を下げて接地し、歩行中の遊脚は骨盤を引きずらない。
+        // 調整量は時間平滑化し、接地足の切り替わりで跳ねないようにする。
+        float appliedShift = 0.0f;
         if (animator.footPelvisAdjust && cache.hipsBone >= 0) {
-            float shift = 0.0f;
-            bool anyHit = false;
-            for (const FootTarget& target : targets) {
-                if (target.hasHit) {
-                    shift = anyHit ? std::min(shift, target.delta) : target.delta;
-                    anyHit = true;
+            float targetShift = state.pelvisShift;
+            bool anyPlanted = false;
+            if (!airborne) {
+                for (std::size_t i = 0; i < targets.size(); ++i) {
+                    const FootTarget& target = targets[i];
+                    // 脚長の半分以上浮いた足は骨盤を下げない（従来の適用範囲）。
+                    const float reachLimit =
+                        cache.legs[i].legLength * entityScale * 0.5f;
+                    if (!target.hasHit || target.heightAbove > reachLimit) {
+                        continue;
+                    }
+                    // 接地判定の境界で骨盤目標が跳ばないよう、速度判定の
+                    // 確度に応じて寄与を滑らかに増減させる。
+                    const float contributorWeight =
+                        SmoothStep(0.4f, 0.8f, target.speedWeight);
+                    if (contributorWeight <= 0.0f) {
+                        continue;
+                    }
+                    const float candidate = target.delta * contributorWeight;
+                    targetShift = anyPlanted ? std::min(targetShift, candidate)
+                                             : candidate;
+                    anyPlanted = true;
+                }
+            } else {
+                targetShift = 0.0f;
+                anyPlanted = true;
+            }
+            if (anyPlanted) {
+                targetShift = std::clamp(targetShift, -rayLength, 0.0f);
+                if (!state.pelvisShiftInitialized) {
+                    state.pelvisShift = targetShift;
+                    state.pelvisShiftInitialized = true;
+                } else if (ikDt > 0.0f) {
+                    // 歩行周期の揺れを拾わないよう、骨盤はやや緩やかに追従する。
+                    const float alpha = ExpSmoothingAlpha(ikDt, 0.35f);
+                    state.pelvisShift += (targetShift - state.pelvisShift) * alpha;
                 }
             }
-            if (anyHit) {
-                shift = std::clamp(shift, -rayLength, 0.0f);
-                if (shift < -1e-6f) {
-                    const int hips = cache.hipsBone;
-                    const Core::Vec3 newHipsPos =
-                        boneWorldPos(hips) + entityUp * shift;
-                    Core::Mat4 desiredWorld = Mat4RotationOf(worlds[hips]);
-                    const Core::Vec3 modelPos = toModelPoint(newHipsPos);
-                    desiredWorld.m[3][0] = modelPos.x;
-                    desiredWorld.m[3][1] = modelPos.y;
-                    desiredWorld.m[3][2] = modelPos.z;
-                    const int parent = skeleton.bones[hips].parent;
-                    pose[hips].local =
-                        parent >= 0
-                            ? Core::Mat4Multiply(desiredWorld,
-                                                 Core::Mat4Inverse(worlds[parent]))
-                            : desiredWorld;
-                    ComputeBoneWorlds(skeleton, pose, worlds);
-                }
+            appliedShift = state.pelvisShift;
+            const float shift = state.pelvisShift;
+            if (shift < -1e-6f) {
+                const int hips = cache.hipsBone;
+                const Core::Vec3 newHipsPos = boneWorldPos(hips) + entityUp * shift;
+                Core::Mat4 desiredWorld = Mat4RotationOf(worlds[hips]);
+                const Core::Vec3 modelPos = toModelPoint(newHipsPos);
+                desiredWorld.m[3][0] = modelPos.x;
+                desiredWorld.m[3][1] = modelPos.y;
+                desiredWorld.m[3][2] = modelPos.z;
+                const int parent = skeleton.bones[hips].parent;
+                pose[hips].local =
+                    parent >= 0
+                        ? Core::Mat4Multiply(desiredWorld,
+                                             Core::Mat4Inverse(worlds[parent]))
+                        : desiredWorld;
+                ComputeBoneWorlds(skeleton, pose, worlds);
             }
         }
-        // 各脚を解く。
+        // 第3パス: 接地ウェイトを決める。高さは骨盤調整後の足の浮きで測るため、
+        // 段差を下る足は骨盤が下がった分だけ接地しやすくなる。
         for (std::size_t i = 0; i < cache.legs.size(); ++i) {
-            if (!targets[i].hasHit) {
+            State::IkCache::LegChain& leg = state.ikCache.legs[i];
+            float targetWeight = 0.0f;
+            if (targets[i].hasHit && !airborne) {
+                const float adjustedHeight =
+                    std::max(targets[i].heightAbove + appliedShift, 0.0f);
+                const float heightWeight =
+                    1.0f - SmoothStep(0.0f, plantHeight, adjustedHeight);
+                targetWeight = std::min(heightWeight, targets[i].speedWeight);
+            }
+            if (!leg.plantWeightInitialized) {
+                leg.plantWeight = targetWeight;
+                leg.plantWeightInitialized = true;
+            } else if (ikDt > 0.0f) {
+                // ウェイトは時間で滑らかに変化させる（急な切り替えを防ぐ）。
+                const float alpha = ExpSmoothingAlpha(ikDt, 0.07f);
+                leg.plantWeight += (targetWeight - leg.plantWeight) * alpha;
+            }
+            targets[i].weight = std::clamp(leg.plantWeight, 0.0f, 1.0f);
+        }
+        // 各脚を解く。目標位置はアニメーション位置と接地面位置を
+        // 接地ウェイトでブレンドし、遊脚はアニメーションどおりに浮かせる。
+        for (std::size_t i = 0; i < cache.legs.size(); ++i) {
+            if (!targets[i].hasHit || targets[i].weight <= 1e-3f) {
                 continue;
             }
             const State::IkCache::LegChain& leg = cache.legs[i];
+            const float weight = targets[i].weight;
+            const Core::Vec3 animatedFootPos = boneWorldPos(leg.end);
+            const Core::Vec3 blendedTarget =
+                animatedFootPos + (targets[i].targetWorld - animatedFootPos) * weight;
             // ポール方向: 骨盤の正面を基本に、現在の膝の膨らみを混ぜる。
             Core::Vec3 pole = cache.hipsBone >= 0
                                   ? BoneDirectionModel(skeleton, worlds, cache.hipsBone,
@@ -1774,13 +2262,14 @@ void AnimationSystem::ApplyIk(State& state, const AnimatorComponent& animator,
                 }
             }
             SolveTwoBoneIk(skeleton, pose, worlds, leg.root, leg.mid, leg.end,
-                           toModelPoint(targets[i].targetWorld), pole, 1.0f);
-            // 足首の向きを地面の法線に合わせる（足の上方向を法線へ回す）。
+                           toModelPoint(blendedTarget), pole, 1.0f);
+            // 足首の向きを地面の法線に合わせる（ウェイトで効き具合を調整する）。
             const Core::Vec3 footUpModel =
                 BoneDirectionModel(skeleton, worlds, leg.end, {0.0f, 1.0f, 0.0f});
             const Core::Vec3 normalModel = toModelDirection(targets[i].normal);
             float applied = 0.0f;
-            const Core::Quat align = SwingToward(footUpModel, normalModel, kPi, applied);
+            const Core::Quat align =
+                SwingToward(footUpModel, normalModel, kPi * weight, applied);
             if (applied > 1e-6f) {
                 ApplyModelSwing(skeleton, pose, worlds, leg.end, align);
             }
@@ -1788,23 +2277,71 @@ void AnimationSystem::ApplyIk(State& state, const AnimatorComponent& animator,
     }
 
     // ---- 視線IK（胸→首→頭の順に回転を配分する） ----
-    if (lookAtActive) {
-        const Entity* target = scene->FindEntityByName(lookAtTargetName);
-        if (target && target->id != entity.id) {
-            const Core::Vec3 targetWorld = scene->GetWorldPosition(*target);
+    // 対象位置と実効ウェイトを指数平滑化し、対象の移動・切替・喪失に
+    // 滑らかに追従する（smoothTime=0 で従来の即時追従）。
+    // 最大角クランプは平滑化後の方向に対して適用される。
+    // 対象解決は同名の自分自身を除外し、非有限の対象位置では正面へ戻す。
+    {
+        const float smoothTime = state.lookAtSmoothTimeOverride >= 0.0f
+                                     ? state.lookAtSmoothTimeOverride
+                                     : animator.lookAtSmoothTime;
+        const float alpha = ExpSmoothingAlpha(
+            ikDt, std::isfinite(smoothTime) ? std::clamp(smoothTime, 0.0f, 5.0f) : 0.15f);
+        const Entity* target =
+            lookAtActive ? FindIkTarget(*scene, lookAtTargetName, entity.id) : nullptr;
+        float desiredWeight = 0.0f;
+        bool acquiredNow = false;
+        if (target) {
+            const Core::Vec3 targetPosition = scene->GetWorldPosition(*target);
+            if (IsFiniteVec3(targetPosition)) {
+                desiredWeight = std::isfinite(lookAtWeight)
+                                    ? std::clamp(lookAtWeight, 0.0f, 1.0f)
+                                    : 0.0f;
+                if (!state.lookSmoothingInitialized) {
+                    // 初回取得時は対象位置とウェイトへ即座に合わせる
+                    // （原点からの振れを防ぎ、開始直後から対象を見る）。
+                    state.smoothedLookTarget = targetPosition;
+                    state.lookSmoothingInitialized = true;
+                    acquiredNow = true;
+                } else {
+                    state.smoothedLookTarget =
+                        state.smoothedLookTarget +
+                        (targetPosition - state.smoothedLookTarget) * alpha;
+                }
+            }
+        }
+        if (acquiredNow) {
+            state.smoothedLookWeight = desiredWeight;
+        } else {
+            state.smoothedLookWeight += (desiredWeight - state.smoothedLookWeight) * alpha;
+        }
+        if (state.smoothedLookWeight <= 1e-4f) {
+            // 正面へ戻り切ったら次回取得時に即座に合わせ直す。
+            state.smoothedLookWeight = 0.0f;
+            state.lookSmoothingInitialized = false;
+        }
+    }
+    if (state.lookSmoothingInitialized && state.smoothedLookWeight > 1e-4f) {
+        {
+            const Core::Vec3 targetWorld = state.smoothedLookTarget;
+            const float effectiveLookWeight = state.smoothedLookWeight;
             struct LookBone {
                 int bone;
                 float share;
             };
             std::vector<LookBone> chain;
+            // 非有限の配分は0として扱う（NaNで予算計算が壊れないように）。
+            const auto shareOf = [](float weight) {
+                return std::isfinite(weight) ? std::max(weight, 0.0f) : 0.0f;
+            };
             if (cache.chestBone >= 0) {
-                chain.push_back({cache.chestBone, std::max(animator.lookAtChestWeight, 0.0f)});
+                chain.push_back({cache.chestBone, shareOf(animator.lookAtChestWeight)});
             }
             if (cache.neckBone >= 0) {
-                chain.push_back({cache.neckBone, std::max(animator.lookAtNeckWeight, 0.0f)});
+                chain.push_back({cache.neckBone, shareOf(animator.lookAtNeckWeight)});
             }
             if (cache.headBone >= 0) {
-                chain.push_back({cache.headBone, std::max(animator.lookAtHeadWeight, 0.0f)});
+                chain.push_back({cache.headBone, shareOf(animator.lookAtHeadWeight)});
             }
             if (!chain.empty()) {
                 float shareSum = 0.0f;
@@ -1832,11 +2369,15 @@ void AnimationSystem::ApplyIk(State& state, const AnimatorComponent& animator,
                 const Core::Vec3 headForward = forwardWorld(lastBone);
                 const Core::Vec3 desiredFromHead =
                     (targetWorld - boneWorldPos(lastBone)).Normalized();
+                // 非有限の最大角は既定値へ落とす（無制限に回らないように）。
+                const float maxAngleDeg = std::isfinite(animator.lookAtMaxAngle)
+                                              ? animator.lookAtMaxAngle
+                                              : 60.0f;
                 const float maxAngle =
-                    std::clamp(animator.lookAtMaxAngle, 0.0f, 180.0f) * (kPi / 180.0f);
+                    std::clamp(maxAngleDeg, 0.0f, 180.0f) * (kPi / 180.0f);
                 const float clampedAngle =
                     std::min(AngleBetween(headForward, desiredFromHead), maxAngle) *
-                    std::clamp(lookAtWeight, 0.0f, 1.0f);
+                    effectiveLookWeight;
                 float turned = 0.0f;
                 for (std::size_t i = 0; i < chain.size(); ++i) {
                     const int bone = chain[i].bone;
@@ -1873,7 +2414,7 @@ void AnimationSystem::ApplyIk(State& state, const AnimatorComponent& animator,
         if (overrideIt != state.ikChainWeightOverrides.end()) {
             weight = overrideIt->second;
         }
-        if (weight <= 0.0f) {
+        if (!std::isfinite(weight) || weight <= 0.0f) {
             continue;
         }
         const int root = FindBoneByName(skeleton, chain.rootBoneName);
@@ -1885,8 +2426,8 @@ void AnimationSystem::ApplyIk(State& state, const AnimatorComponent& animator,
         if (!IsBoneAncestor(skeleton, mid, root) || !IsBoneAncestor(skeleton, end, mid)) {
             continue; // 親子関係がチェーンになっていない
         }
-        const Entity* target = scene->FindEntityByName(chain.targetName);
-        if (!target || target->id == entity.id) {
+        const Entity* target = FindIkTarget(*scene, chain.targetName, entity.id);
+        if (!target || !IsFiniteVec3(scene->GetWorldPosition(*target))) {
             continue;
         }
         const Core::Vec3 targetModel = toModelPoint(scene->GetWorldPosition(*target));

@@ -201,6 +201,7 @@ struct AnimationTransition {
     bool hasExitTime = false; // クリップの終了時刻到達も条件にするか
     float exitTime = 1.0f;    // 終了時刻（0〜1の正規化時刻）
     float transitionDuration = 0.2f; // クロスフェード時間（秒）
+    bool canInterrupt = false; // クロスフェード中でもこの遷移を評価するか（割り込み）
 };
 
 // スプリングボーンのチェーン1件。rootBoneName のボーンを根として、
@@ -262,10 +263,13 @@ struct AnimatorComponent {
     float lookAtNeckWeight = 0.3f;  // 首への回転配分
     float lookAtHeadWeight = 0.5f;  // 頭への回転配分
     float lookAtMaxAngle = 60.0f;   // 合計回転角の上限（度）
+    float lookAtSmoothTime = 0.15f; // 視線追従の応答時間（秒、0で即時追従）
     bool footIkEnabled = false;     // 足IKの有効/無効
     float footRayLength = 1.0f;     // 地面探索レイの長さ（ワールド単位）
     float footHeightOffset = 0.0f;  // 足ボーンの地面からの高さ（0でバインド姿勢から自動）
     bool footPelvisAdjust = true;   // 両足に合わせて骨盤を下げるか
+    float footPlantHeight = 0.15f;  // 接地判定の高さ閾値（地面からこれ以上浮くと遊脚）
+    float footPlantSpeed = 0.5f;    // 接地判定の速度閾値（身体に対してこれより速く前進・上昇すると遊脚）
     std::vector<IkChain> ikChains;  // 汎用2ボーンIKチェーン
     // ルートモーション（腰の移動）の扱い。既定は従来動作。
     RootMotionMode rootMotionMode = RootMotionMode::BoneRoot;
@@ -353,6 +357,8 @@ public:
 
     Entity* FindEntity(std::uint32_t id);
     const Entity* FindEntity(std::uint32_t id) const;
+    // エンティティ名を変更し、名前参照のIK対象（視線・汎用チェーン）を追随させる。
+    void RenameEntity(std::uint32_t id, const std::string& newName);
     // 名前でエンティティを探す（最初に一致したもの。無ければ nullptr）。
     const Entity* FindEntityByName(const std::string& name) const;
     std::vector<Entity>& GetEntities() { return m_entities; }
@@ -376,7 +382,8 @@ public:
                                  Core::Mat4& outProjection) const;
 
     // レイとコライダ（Box AABB / Sphere）の交差判定。最も近い交点を返す。
-    // triggerコライダと excludeEntityId（その子孫を含む）は除外する。
+    // triggerコライダと excludeEntityId（その子孫・祖先を含む）は除外する。
+    // 始点が内部にあるコライダにはヒットしない。
     // direction は内部で正規化する。当たらなければ false。
     bool Raycast(Core::Vec3 origin, Core::Vec3 direction, float maxDistance,
                  std::uint32_t excludeEntityId, RaycastHit& outHit) const;
@@ -386,7 +393,7 @@ public:
     // 直近のUpdateで発生した衝突イベント（スクリプトへの通知用）。
     const std::vector<CollisionEvent>& GetCollisionEvents() const { return m_collisionEvents; }
 
-    // JSON形式で保存・読み込みする（形式バージョン12。旧バージョンも読める）。
+    // JSON形式で保存・読み込みする（形式バージョン14。旧バージョンも読める）。
     std::string Serialize() const;
     bool Deserialize(const std::string& jsonText);
 

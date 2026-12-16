@@ -85,6 +85,9 @@ public:
     void ClearLookAtTarget(std::uint32_t entityId);
     void SetLookAtWeight(std::uint32_t entityId, float weight);
     float GetLookAtWeight(std::uint32_t entityId) const;
+    // 視線追従の応答時間（秒。0で即時追従）。AnimatorComponent の設定より優先される。
+    void SetLookAtSmoothTime(std::uint32_t entityId, float smoothTime);
+    float GetLookAtSmoothTime(std::uint32_t entityId) const;
     void SetFootIkEnabled(std::uint32_t entityId, bool enabled);
     bool IsFootIkEnabled(std::uint32_t entityId) const;
     void SetIkChainWeight(std::uint32_t entityId, const std::string& rootBoneName,
@@ -137,6 +140,15 @@ private:
         float fadeFromClipTime = 0.0f;
         std::vector<BonePose> fadeFromPose;
         const ModelSkeleton* fadeSkeleton = nullptr;
+        // 割り込み遷移で捕捉したブレンド中ポーズが fadeFromPose に確定済みか。
+        // true の間は ComputePalettes で遷移元ポーズを再評価しない。
+        bool fadeFromCaptured = false;
+        // 捕捉ポーズのルートモーション情報（ブレンド済み。捕捉時のみ有効）。
+        bool fadeFromRootValid = false;
+        Core::Vec3 fadeFromRootOffset{};    // ルート変位
+        Core::Vec3 fadeFromRootReference{}; // ルート基準位置
+        Core::Vec3 fadeFromSubtract{};      // ボーン側の差し引き量
+        Core::Vec3 fadeFromAppliedOffset{}; // エンティティ適用変位
         // リターゲット対応付けキャッシュ（モーションごと）
         const ModelSkeleton* mappedSkeleton = nullptr;
         std::map<std::string, RetargetMap> retargetMaps;
@@ -179,11 +191,27 @@ private:
         bool lookAtOverrideEnabled = false;
         std::string lookAtTargetOverride;
         float lookAtWeightOverride = -1.0f; // 負なら上書きなし
+        float lookAtSmoothTimeOverride = -1.0f; // 負なら上書きなし
+        // 視線平滑化の実行時状態（平滑化後の対象位置と実効ウェイト）。
+        Core::Vec3 smoothedLookTarget{};
+        float smoothedLookWeight = 0.0f;
+        bool lookSmoothingInitialized = false;
+        // IKの時間進行（Updateで蓄積し、ComputePalettes の ApplyIk で消費する）。
+        float ikAccumulatedTime = 0.0f;
+        // 足IKの骨盤調整量（時間平滑化済み。接地足が無い間は保持する）。
+        float pelvisShift = 0.0f;
+        bool pelvisShiftInitialized = false;
+        // 足の相対速度を求めるための前フレームのエンティティ位置。
+        Core::Vec3 prevIkEntityPosition{};
+        bool hasPrevIkEntityPosition = false;
         int footIkOverride = -1;            // -1: Animator設定に従う、0: 無効、1: 有効
         std::map<std::string, float> ikChainWeightOverrides; // 根ボーン名→ウェイト
         // IK用の骨格キャッシュ（正面方向・主要ボーン・脚チェーン）。
         struct IkCache {
             const ModelSkeleton* skeleton = nullptr;
+            // 骨格の指紋（ボーン名と親子関係のハッシュ）。ポインタだけでは
+            // 解放済み骨格のアドレス再利用を検出できないため、内容でも判定する。
+            std::uint64_t fingerprint = 0;
             Core::Vec3 modelForward{0.0f, 0.0f, -1.0f}; // バインド時の正面（モデル空間）
             int hipsBone = -1;
             int chestBone = -1;
@@ -195,6 +223,11 @@ private:
                 int end = -1;  // Foot
                 float autoOffset = 0.0f; // バインド姿勢から求めた足の高さ
                 float legLength = 0.0f;  // 脚の全長（浮き判定に使う）
+                // 遊脚判定の実行時状態（歩行時の接地ウェイト）。
+                Core::Vec3 prevFootPosition{}; // 前フレームの足位置（ワールド、IK適用前）
+                bool hasPrevFootPosition = false;
+                float plantWeight = 1.0f; // 接地ウェイト（0: 遊脚、1: 接地）
+                bool plantWeightInitialized = false;
             };
             std::vector<LegChain> legs;
         };
@@ -223,6 +256,11 @@ private:
                                 bool resetParameters);
     void EnterState(State& state, const AnimatorComponent& animator,
                     const std::string& stateName, float fadeDuration);
+    // クロスフェード中の現在のブレンドポーズを捕捉する（割り込み遷移用）。
+    // ルートモーション情報もブレンドして State の fadeFromRoot* へ保持する。
+    bool CaptureBlendedPose(State& state, const AnimatorComponent& animator,
+                            const ModelSkeleton& skeleton,
+                            std::vector<BonePose>& outPose);
     static bool ConditionHolds(const State& state, const AnimatorComponent& animator,
                                const TransitionCondition& condition);
     void UpdateStateMachine(const AnimatorComponent& animator, State& state, float dt);

@@ -98,6 +98,8 @@ struct NativeApiTable {
     float (MUDX_CDECL* GetIkChainWeight)(std::uint32_t, const char*);
     void (MUDX_CDECL* SetRootMotionMode)(std::uint32_t, int);
     int (MUDX_CDECL* GetRootMotionMode)(std::uint32_t);
+    void (MUDX_CDECL* SetLookAtSmoothTime)(std::uint32_t, float);
+    float (MUDX_CDECL* GetLookAtSmoothTime)(std::uint32_t);
 };
 
 // ネイティブAPIが参照する実行中コンテキスト（単一スレッドのゲームループ前提）。
@@ -557,6 +559,24 @@ int MUDX_CDECL NativeGetRootMotionMode(std::uint32_t id) {
     return static_cast<int>(g_context.animation->GetRootMotionMode(id));
 }
 
+void MUDX_CDECL NativeSetLookAtSmoothTime(std::uint32_t id, float smoothTime) {
+    Entity* entity = ResolveEntity(id);
+    if (!entity || !g_context.animation) {
+        return;
+    }
+    if (!entity->animator) {
+        entity->animator = AnimatorComponent{};
+    }
+    g_context.animation->SetLookAtSmoothTime(id, smoothTime);
+}
+
+float MUDX_CDECL NativeGetLookAtSmoothTime(std::uint32_t id) {
+    if (!ResolveEntity(id) || !g_context.animation) {
+        return 0.15f;
+    }
+    return g_context.animation->GetLookAtSmoothTime(id);
+}
+
 void MUDX_CDECL NativeLoadScene(const char* path) {
     if (g_context.pendingSceneLoad && g_context.hasPendingSceneLoad) {
         *g_context.pendingSceneLoad = path ? path : "";
@@ -628,6 +648,8 @@ NativeApiTable MakeNativeApiTable() {
     table.GetIkChainWeight = &NativeGetIkChainWeight;
     table.SetRootMotionMode = &NativeSetRootMotionMode;
     table.GetRootMotionMode = &NativeGetRootMotionMode;
+    table.SetLookAtSmoothTime = &NativeSetLookAtSmoothTime;
+    table.GetLookAtSmoothTime = &NativeGetLookAtSmoothTime;
     return table;
 }
 

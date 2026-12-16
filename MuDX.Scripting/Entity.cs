@@ -142,6 +142,13 @@ public sealed class Entity : IEquatable<Entity>
         set => Native.SetLookAtWeight(Id, value);
     }
 
+    /// <summary>視線追従の応答時間（秒、0で即時追従）。</summary>
+    public float LookAtSmoothTime
+    {
+        get => Native.GetLookAtSmoothTime(Id);
+        set => Native.SetLookAtSmoothTime(Id, value);
+    }
+
     /// <summary>足IK（地面への接地）の有効/無効。</summary>
     public bool FootIkEnabled
     {
