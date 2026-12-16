@@ -149,6 +149,7 @@ private:
         Core::Vec3 fadeFromRootReference{}; // ルート基準位置
         Core::Vec3 fadeFromSubtract{};      // ボーン側の差し引き量
         Core::Vec3 fadeFromAppliedOffset{}; // エンティティ適用変位
+        Core::Vec3 fadeFromVisualVelocity{}; // 捕捉直前の見た目の移動速度（水平）
         // リターゲット対応付けキャッシュ（モーションごと）
         const ModelSkeleton* mappedSkeleton = nullptr;
         std::map<std::string, RetargetMap> retargetMaps;
@@ -223,11 +224,17 @@ private:
                 int end = -1;  // Foot
                 float autoOffset = 0.0f; // バインド姿勢から求めた足の高さ
                 float legLength = 0.0f;  // 脚の全長（浮き判定に使う）
+                int tipBone = -1;        // つま先（足の最深子孫、めり込み補正用）
+                Core::Vec3 tipOffsetLocal{}; // 足ボーン空間でのつま先位置（バインド時）
                 // 遊脚判定の実行時状態（歩行時の接地ウェイト）。
                 Core::Vec3 prevFootPosition{}; // 前フレームの足位置（ワールド、IK適用前）
                 bool hasPrevFootPosition = false;
                 float plantWeight = 1.0f; // 接地ウェイト（0: 遊脚、1: 接地）
                 bool plantWeightInitialized = false;
+                // フットロック（接地中の足を地面へ固定して滑りを抑える）。
+                bool lockActive = false;
+                Core::Vec3 lockPosition{}; // 固定先の足位置（ワールド）
+                float lockWeight = 0.0f;   // ロックの効き具合（0〜1、平滑化済み）
             };
             std::vector<LegChain> legs;
         };
@@ -239,10 +246,35 @@ private:
         int rootMotionModeOverride = -1; // -1: 設定に従う、0〜2: C#上書き
         RootMotionMode fadeFromRootMotionMode = RootMotionMode::BoneRoot; // フェード元のモード
         Core::Vec3 rootOffset{};         // 現在のルート変位
-        Core::Vec3 prevAppliedOffset{};  // 前回 ComputePalettes 時の適用変位
-        bool rootOffsetValid = false;    // prevAppliedOffset が有効か
-        float prevRootClipTime = 0.0f;   // 前回のクリップ時刻（ループ巻き戻し検出用）
+        // 前回 ComputePalettes 時の「ボーン側が運ぶ水平変位」
+        // （ルート位置−基準−差し引き分）。見た目の移動は
+        // エンティティ移動＋この値で決まるため、モード切替や
+        // クロスフェードで担い分が変わってもエンティティ側で補える。
+        Core::Vec3 prevCarriedRoot{};
+        Core::Vec3 prevOffsetTo{};       // 前回の遷移先クリップ変位（増分計算用）
+        bool prevHasRootTo = false;      // 前回ルート変位が取れたか
+        bool rootOffsetValid = false;    // 上記の前回値が有効か
+        float prevRootClipTime = 0.0f;   // 前回のクリップ時刻（二重計算の検出用）
+        float prevRootFadeElapsed = 0.0f; // 前回のフェード経過（二重計算の検出用）
+        int rootWrapCount = 0;           // 未消費のループ巻き戻し回数（Updateで数える）
+        float lastDeltaTime = 0.0f;      // 直近Updateのdt（フェード元速度の積分用）
+        std::uint64_t rootSkeletonFingerprint = 0; // 骨格の指紋（差し替え検出用）
+        bool rootSkeletonSeen = false;   // 指紋を一度でも記録したか
+        int prevRootMode = -1;           // 前回の実効モード（切替検出用）
+        bool carriedBlendActive = false; // モード切替時の担い分ブレンド中か
+        float carriedBlendElapsed = 0.0f;
+        Core::Vec3 carriedBlendFrom{};        // ブレンド開始時の担い分
+        Core::Vec3 carriedBlendDesiredFrom{}; // ブレンド開始時の目標担い分
+        bool rootCreditFromClipStart = true;  // 基準取り直し時にクリップ開始からの移動を数えるか
+        float prevFadeSmoothWeight = 0.0f;    // 前回のフェード重み（滑らか補間後）
+        // 前回 ComputePalettes 時の見た目の移動速度（水平）。
+        // 割り込み捕捉時にフェード元の速度として引き継ぐ。
+        Core::Vec3 prevRootVisualVelocity{};
         Core::Vec3 pendingRootDelta{};   // エンティティへ未適用の水平移動
+        // フットロックの地面スクロール速度計算用（ルート変位の前回値と増分）。
+        Core::Vec3 prevLockRootOffset{};
+        Core::Vec3 prevLockRootDelta{};
+        bool lockRootOffsetValid = false;
     };
     mutable std::map<std::uint32_t, State> m_states;
     bool m_applyRootMotionToEntities = false;

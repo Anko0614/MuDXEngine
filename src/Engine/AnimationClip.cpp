@@ -139,6 +139,12 @@ CanonicalName CanonicalizeBoneName(const std::string& name) {
         (proxima + 7 >= base.size() || base[proxima + 7] != 'l')) {
         base.replace(proxima, 7, "proximal");
     }
+    // Kipfelの人差し指付け根は "IndexInterProxima" と名付けられているため、
+    // 基節として扱えるよう "interproximal" を "proximal" へ寄せる。
+    const std::size_t interProximal = base.find("interproximal");
+    if (interProximal != std::string::npos) {
+        base.replace(interProximal, 13, "proximal");
+    }
     if (base.size() > 3 && base.compare(base.size() - 3, 3, "end") == 0) {
         result.mappable = false; // *_end 補助ボーン
     }
@@ -157,7 +163,8 @@ const std::map<std::string, std::string>& BoneAliases() {
         {"forearm", "lowerarm"},
         {"upleg", "upperleg"},
         {"leg", "lowerleg"},
-        {"foot", "toe"}, // Kipfelには足首ボーンが無く Toe が足の役割
+        // Foot は足首ボーン（foot/ankle）へ対応させる。足首ボーンが無い
+        // モデルでは BuildRetargetMap 側で Toe へ寄せるフォールバックがある。
         {"toebase", "toe"},
         {"handthumb1", "thumbproximal"},
         {"handthumb2", "thumbintermediate"},
@@ -174,6 +181,13 @@ const std::map<std::string, std::string>& BoneAliases() {
         {"handpinky1", "littleproximal"},
         {"handpinky2", "littleintermediate"},
         {"handpinky3", "littledistal"},
+        // Mixamoの指先（4番目）はモデル側の末節へまとめる
+        // （最深ボーンのデルタを使うため、指先の曲がりも末節に乗る）。
+        {"handthumb4", "thumbdistal"},
+        {"handindex4", "indexdistal"},
+        {"handmiddle4", "middledistal"},
+        {"handring4", "ringdistal"},
+        {"handpinky4", "littledistal"},
     };
     return aliases;
 }
@@ -363,6 +377,16 @@ RetargetMap BuildRetargetMap(const ModelSkeleton& model, const MotionSkeleton& m
         if (aliasIt != BoneAliases().end()) {
             canonical.base = aliasIt->second;
         }
+        // 足首（foot）とつま先（toe）は、モデル側にどちらかしか無い場合に
+        // もう一方へ寄せる（足首ボーンの無いモデルでは Foot が Toe の役割を担う）。
+        if ((canonical.base == "foot" || canonical.base == "toe") &&
+            modelByKey.find(CanonicalKey(canonical)) == modelByKey.end()) {
+            CanonicalName fallback = canonical;
+            fallback.base = canonical.base == "foot" ? "toe" : "foot";
+            if (modelByKey.find(CanonicalKey(fallback)) != modelByKey.end()) {
+                canonical = fallback;
+            }
+        }
         const auto modelIt = modelByKey.find(CanonicalKey(canonical));
         if (modelIt == modelByKey.end()) {
             continue;
@@ -392,7 +416,9 @@ RetargetMap BuildRetargetMap(const ModelSkeleton& model, const MotionSkeleton& m
     if (motionHips >= 0 && modelHips >= 0) {
         const float modelHeight = model.bones[modelHips].bindWorld.m[3][1];
         const float motionHeight = motion.bones[motionHips].restWorld.m[3][1];
-        if (motionHeight > 0.01f && modelHeight > 0.01f) {
+        // 非有限の高さ比でルート変位全体が壊れないよう検証する。
+        if (std::isfinite(modelHeight) && std::isfinite(motionHeight) &&
+            motionHeight > 0.01f && modelHeight > 0.01f) {
             result.rootHeightRatio = modelHeight / motionHeight;
         }
     }
@@ -418,16 +444,8 @@ void EvaluateRetargetedPose(const ModelSkeleton& model, const MotionData& motion
         trackOf[track.bone] = &track;
     }
 
-    // モデル側のワールド回転（レストとアニメーション後）を親→子の順に求める。
-    std::vector<Core::Quat> restWorldRotations(model.bones.size());
-    std::vector<Core::Quat> worldRotations(model.bones.size());
+    // モデル側のワールド行列を親→子の順に求める。
     std::vector<Core::Mat4> worlds(model.bones.size());
-    for (std::size_t i = 0; i < model.bones.size(); ++i) {
-        Core::Vec3 translation;
-        Core::Vec3 scale;
-        DecomposeMatrix(model.bones[i].bindWorld, translation, restWorldRotations[i], scale);
-        worldRotations[i] = restWorldRotations[i];
-    }
 
     for (std::size_t i = 0; i < model.bones.size(); ++i) {
         const ModelBone& bone = model.bones[i];
@@ -437,9 +455,6 @@ void EvaluateRetargetedPose(const ModelSkeleton& model, const MotionData& motion
             worlds[i] = bone.parent >= 0
                             ? Core::Mat4Multiply(bone.bindLocal, worlds[bone.parent])
                             : bone.bindLocal;
-            Core::Vec3 translation;
-            Core::Vec3 scale;
-            DecomposeMatrix(worlds[i], translation, worldRotations[i], scale);
             continue;
         }
 
@@ -455,10 +470,6 @@ void EvaluateRetargetedPose(const ModelSkeleton& model, const MotionData& motion
         // ワールドデルタ D = レストワールドの逆 × 現在のワールド。
         const Core::Mat4 delta =
             Core::Mat4Multiply(Core::Mat4Inverse(motionBoneData.restWorld), motionWorld);
-        Core::Vec3 deltaTranslation;
-        Core::Quat deltaRotation;
-        Core::Vec3 deltaScale;
-        DecomposeMatrix(delta, deltaTranslation, deltaRotation, deltaScale);
 
         if (entry->isRoot) {
             // ルートは平行移動も腰の高さ比でスケールして転送する。
@@ -471,26 +482,57 @@ void EvaluateRetargetedPose(const ModelSkeleton& model, const MotionData& motion
                 bone.parent >= 0
                     ? Core::Mat4Multiply(worlds[i], Core::Mat4Inverse(worlds[bone.parent]))
                     : worlds[i];
-            Core::Vec3 translation;
-            Core::Vec3 scale;
-            DecomposeMatrix(worlds[i], translation, worldRotations[i], scale);
             continue;
         }
 
         // 非ルートは回転デルタだけを転送し、原点は親チェーン（FK）で決める。
-        worldRotations[i] = Core::QuatMultiply(restWorldRotations[i], deltaRotation);
-        const Core::Quat parentWorldRotation =
-            bone.parent >= 0 ? worldRotations[bone.parent] : Core::Quat{};
-        const Core::Quat localRotation =
-            Core::QuatMultiply(worldRotations[i], Core::QuatInverse(parentWorldRotation));
-        Core::Vec3 bindTranslation;
-        Core::Quat bindRotation;
-        Core::Vec3 bindScale;
-        DecomposeMatrix(bone.bindLocal, bindTranslation, bindRotation, bindScale);
-        outPoses[i].local = ComposeMatrix(bindTranslation, localRotation, bindScale);
-        worlds[i] = bone.parent >= 0
-                        ? Core::Mat4Multiply(outPoses[i].local, worlds[bone.parent])
-                        : outPoses[i].local;
+        // 回転デルタはクォータニオンへ分解せず行列のまま適用する。
+        // 左手系変換で鏡像（行列式-1）を含むバインド行列では、鏡像を
+        // 拡大の符号へ吸収して取り出した回転同士を合成しても正しい
+        // ワールド回転にならず、肩のようにレスト回転の大きいボーンで
+        // デルタが大きく壊れるため（実測: 20°のデルタが176°になった）。
+        Core::Mat4 deltaRotation = delta;
+        deltaRotation.m[3][0] = deltaRotation.m[3][1] = deltaRotation.m[3][2] = 0.0f;
+        for (int row = 0; row < 3; ++row) {
+            const Core::Vec3 axis{deltaRotation.m[row][0], deltaRotation.m[row][1],
+                                  deltaRotation.m[row][2]};
+            const float length = axis.Length();
+            if (length > 1e-8f && std::isfinite(length)) {
+                deltaRotation.m[row][0] /= length;
+                deltaRotation.m[row][1] /= length;
+                deltaRotation.m[row][2] /= length;
+            }
+        }
+        // レストと現在の鏡像が一致しない等の理由でデルタに鏡像が残る場合は、
+        // X行を反転して真の回転にする（スケールは転送しない）。
+        {
+            const Core::Vec3 row0{deltaRotation.m[0][0], deltaRotation.m[0][1],
+                                  deltaRotation.m[0][2]};
+            const Core::Vec3 row1{deltaRotation.m[1][0], deltaRotation.m[1][1],
+                                  deltaRotation.m[1][2]};
+            const Core::Vec3 row2{deltaRotation.m[2][0], deltaRotation.m[2][1],
+                                  deltaRotation.m[2][2]};
+            if (Core::Vec3Dot(row0, Core::Vec3Cross(row1, row2)) < 0.0f) {
+                deltaRotation.m[0][0] = -deltaRotation.m[0][0];
+                deltaRotation.m[0][1] = -deltaRotation.m[0][1];
+                deltaRotation.m[0][2] = -deltaRotation.m[0][2];
+            }
+        }
+        Core::Mat4 desiredWorld = Core::Mat4Multiply(bone.bindWorld, deltaRotation);
+        const Core::Vec3 bindTranslation{bone.bindLocal.m[3][0], bone.bindLocal.m[3][1],
+                                         bone.bindLocal.m[3][2]};
+        const Core::Vec3 position =
+            bone.parent >= 0
+                ? Core::Mat4TransformPoint(worlds[bone.parent], bindTranslation)
+                : bindTranslation;
+        desiredWorld.m[3][0] = position.x;
+        desiredWorld.m[3][1] = position.y;
+        desiredWorld.m[3][2] = position.z;
+        worlds[i] = desiredWorld;
+        outPoses[i].local =
+            bone.parent >= 0
+                ? Core::Mat4Multiply(desiredWorld, Core::Mat4Inverse(worlds[bone.parent]))
+                : desiredWorld;
     }
 }
 
@@ -511,6 +553,10 @@ bool EvaluateRootPosition(const ModelSkeleton& model, const MotionData& motion,
     }
     outModelBone = rootEntry->modelBone;
     const int motionBone = rootEntry->motionBones.back();
+    if (motionBone < 0 || motionBone >= static_cast<int>(motion.skeleton.bones.size())) {
+        outModelBone = -1;
+        return false;
+    }
     const MotionSkeleton::Bone& motionBoneData = motion.skeleton.bones[motionBone];
     Core::Mat4 motionWorld = motionBoneData.restWorld;
     for (const AnimationBoneTrack& track : clip.tracks) {
@@ -529,6 +575,13 @@ bool EvaluateRootPosition(const ModelSkeleton& model, const MotionData& motion,
     const Core::Mat4 world =
         Core::Mat4Multiply(model.bones[outModelBone].bindWorld, scaledDelta);
     outPosition = {world.m[3][0], world.m[3][1], world.m[3][2]};
+    // 非有限のルート位置はルートモーション無効として扱う
+    // （NaNがポーズやエンティティ位置へ伝播するのを防ぐ）。
+    if (!std::isfinite(outPosition.x) || !std::isfinite(outPosition.y) ||
+        !std::isfinite(outPosition.z) || !std::isfinite(map.rootHeightRatio)) {
+        outModelBone = -1;
+        return false;
+    }
     return true;
 }
 
