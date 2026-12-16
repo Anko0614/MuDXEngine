@@ -79,6 +79,13 @@ struct NativeApiTable {
     void (MUDX_CDECL* PlayAnimation)(std::uint32_t, const char*);
     void (MUDX_CDECL* StopAnimation)(std::uint32_t);
     int (MUDX_CDECL* IsAnimationPlaying)(std::uint32_t);
+    void (MUDX_CDECL* SetAnimatorFloat)(std::uint32_t, const char*, float);
+    void (MUDX_CDECL* SetAnimatorBool)(std::uint32_t, const char*, int);
+    void (MUDX_CDECL* SetAnimatorTrigger)(std::uint32_t, const char*);
+    float (MUDX_CDECL* GetAnimatorFloat)(std::uint32_t, const char*);
+    int (MUDX_CDECL* GetAnimatorBool)(std::uint32_t, const char*);
+    int (MUDX_CDECL* GetCurrentAnimationState)(std::uint32_t, char*, int);
+    void (MUDX_CDECL* PlayAnimationState)(std::uint32_t, const char*);
 };
 
 // ネイティブAPIが参照する実行中コンテキスト（単一スレッドのゲームループ前提）。
@@ -355,6 +362,76 @@ int MUDX_CDECL NativeIsAnimationPlaying(std::uint32_t id) {
     return g_context.animation->IsAnimationPlaying(id) ? 1 : 0;
 }
 
+void MUDX_CDECL NativeSetAnimatorFloat(std::uint32_t id, const char* name, float value) {
+    Entity* entity = ResolveEntity(id);
+    if (!entity || !name || !g_context.animation) {
+        return;
+    }
+    if (!entity->animator) {
+        entity->animator = AnimatorComponent{};
+    }
+    g_context.animation->SetAnimatorFloat(id, name, value);
+}
+
+void MUDX_CDECL NativeSetAnimatorBool(std::uint32_t id, const char* name, int value) {
+    Entity* entity = ResolveEntity(id);
+    if (!entity || !name || !g_context.animation) {
+        return;
+    }
+    if (!entity->animator) {
+        entity->animator = AnimatorComponent{};
+    }
+    g_context.animation->SetAnimatorBool(id, name, value != 0);
+}
+
+void MUDX_CDECL NativeSetAnimatorTrigger(std::uint32_t id, const char* name) {
+    Entity* entity = ResolveEntity(id);
+    if (!entity || !name || !g_context.animation) {
+        return;
+    }
+    if (!entity->animator) {
+        entity->animator = AnimatorComponent{};
+    }
+    g_context.animation->SetAnimatorTrigger(id, name);
+}
+
+float MUDX_CDECL NativeGetAnimatorFloat(std::uint32_t id, const char* name) {
+    if (!name || !g_context.animation || !ResolveEntity(id)) {
+        return 0.0f;
+    }
+    return g_context.animation->GetAnimatorFloat(id, name);
+}
+
+int MUDX_CDECL NativeGetAnimatorBool(std::uint32_t id, const char* name) {
+    if (!name || !g_context.animation || !ResolveEntity(id)) {
+        return 0;
+    }
+    return g_context.animation->GetAnimatorBool(id, name) ? 1 : 0;
+}
+
+int MUDX_CDECL NativeGetCurrentAnimationState(std::uint32_t id, char* buffer, int capacity) {
+    if (!g_context.animation || !buffer || capacity <= 0 || !ResolveEntity(id)) {
+        return -1;
+    }
+    const std::string stateName = g_context.animation->GetCurrentStateName(id);
+    const std::size_t length =
+        std::min(stateName.size(), static_cast<std::size_t>(capacity - 1));
+    std::memcpy(buffer, stateName.data(), length);
+    buffer[length] = '\0';
+    return static_cast<int>(length);
+}
+
+void MUDX_CDECL NativePlayAnimationState(std::uint32_t id, const char* stateName) {
+    Entity* entity = ResolveEntity(id);
+    if (!entity || !stateName || !g_context.animation) {
+        return;
+    }
+    if (!entity->animator) {
+        entity->animator = AnimatorComponent{};
+    }
+    g_context.animation->PlayAnimationState(id, stateName);
+}
+
 void MUDX_CDECL NativeLoadScene(const char* path) {
     if (g_context.pendingSceneLoad && g_context.hasPendingSceneLoad) {
         *g_context.pendingSceneLoad = path ? path : "";
@@ -407,6 +484,13 @@ NativeApiTable MakeNativeApiTable() {
     table.PlayAnimation = &NativePlayAnimation;
     table.StopAnimation = &NativeStopAnimation;
     table.IsAnimationPlaying = &NativeIsAnimationPlaying;
+    table.SetAnimatorFloat = &NativeSetAnimatorFloat;
+    table.SetAnimatorBool = &NativeSetAnimatorBool;
+    table.SetAnimatorTrigger = &NativeSetAnimatorTrigger;
+    table.GetAnimatorFloat = &NativeGetAnimatorFloat;
+    table.GetAnimatorBool = &NativeGetAnimatorBool;
+    table.GetCurrentAnimationState = &NativeGetCurrentAnimationState;
+    table.PlayAnimationState = &NativePlayAnimationState;
     return table;
 }
 

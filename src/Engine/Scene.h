@@ -145,8 +145,60 @@ struct AudioSourceComponent {
     bool playOnStart = true;
 };
 
+// アニメーションステートマシンのパラメータ型。
+enum class AnimatorParameterType {
+    Float = 0,
+    Bool = 1,
+    Trigger = 2, // 一度だけ効くフラグ（遷移成立時に消費される）
+};
+
+// ステートマシンのパラメータ定義（現在値は実行時に AnimationSystem が保持する）。
+struct AnimatorParameter {
+    std::string name;
+    AnimatorParameterType type = AnimatorParameterType::Float;
+    float defaultFloat = 0.0f; // Float型の既定値
+    bool defaultBool = false;  // Bool型の既定値
+};
+
+// ステートマシンのステート1件（クリップ再生の単位）。
+struct AnimationState {
+    std::string name;
+    std::string motionPath; // モーションFBXの相対パス（空ならAnimatorComponentの値）
+    std::string clipName;   // 再生するクリップ名（空なら先頭クリップ）
+    float speed = 1.0f;     // 再生速度倍率（AnimatorComponentの速度に掛かる）
+    bool loop = true;       // クリップをループ再生するか
+};
+
+// 遷移条件の種類。
+enum class TransitionConditionKind {
+    FloatGreater = 0, // Floatパラメータが閾値より大きい
+    FloatLess = 1,    // Floatパラメータが閾値より小さい
+    BoolTrue = 2,     // Boolパラメータが真
+    BoolFalse = 3,    // Boolパラメータが偽
+    Trigger = 4,      // Triggerパラメータが立っている
+};
+
+// 遷移条件1件（遷移の条件リストは全て成立したときに遷移する）。
+struct TransitionCondition {
+    std::string parameter; // 対象パラメータ名
+    TransitionConditionKind kind = TransitionConditionKind::Trigger;
+    float threshold = 0.0f; // FloatGreater/FloatLess の閾値
+};
+
+// ステート間遷移1件。fromState が "*" なら全ステートから（Any State）。
+struct AnimationTransition {
+    std::string fromState;
+    std::string toState;
+    std::vector<TransitionCondition> conditions;
+    bool hasExitTime = false; // クリップの終了時刻到達も条件にするか
+    float exitTime = 1.0f;    // 終了時刻（0〜1の正規化時刻）
+    float transitionDuration = 0.2f; // クロスフェード時間（秒）
+};
+
 // ボーンアニメーション。スキン付きFBXモデルに対して手続き的アイドル
 // （呼吸・頭の揺れ・瞬き）を再生する。ブレンドシェイプはC#からも操作できる。
+// states が空でない場合はステートマシンで再生し、空の場合は従来の
+// 単一クリップ再生（motionPath/clipName）になる。
 struct AnimatorComponent {
     bool idleEnabled = true;  // 呼吸・頭の揺れを再生するか
     float speed = 1.0f;       // 再生速度
@@ -156,6 +208,29 @@ struct AnimatorComponent {
     bool loop = true;         // クリップをループ再生するか
     bool playing = true;      // シーン開始時にクリップを再生するか
     bool idleWithClip = false; // クリップ再生中も呼吸・揺れを加算するか（瞬きは常時）
+    // ステートマシン（states が空なら無効）。
+    std::string defaultState; // 開始ステート名（空なら先頭ステート）
+    std::vector<AnimatorParameter> parameters;
+    std::vector<AnimationState> states;
+    std::vector<AnimationTransition> transitions;
+
+    bool HasStateMachine() const { return !states.empty(); }
+    // 名前でステートを探す（見つからなければ nullptr）。
+    const AnimationState* FindState(const std::string& name) const {
+        for (const AnimationState& state : states) {
+            if (state.name == name) {
+                return &state;
+            }
+        }
+        return nullptr;
+    }
+    // 開始ステート（defaultState、無ければ先頭。ステートが無ければ nullptr）。
+    const AnimationState* DefaultState() const {
+        if (const AnimationState* state = FindState(defaultState)) {
+            return state;
+        }
+        return states.empty() ? nullptr : &states[0];
+    }
 };
 
 // C#スクリプト（Play時にコンパイルされ、Playerではコンパイル済みDLLが読み込まれる）。
@@ -227,7 +302,7 @@ public:
     // 直近のUpdateで発生した衝突イベント（スクリプトへの通知用）。
     const std::vector<CollisionEvent>& GetCollisionEvents() const { return m_collisionEvents; }
 
-    // JSON形式で保存・読み込みする（形式バージョン8。旧バージョンも読める）。
+    // JSON形式で保存・読み込みする（形式バージョン10。旧バージョンも読める）。
     std::string Serialize() const;
     bool Deserialize(const std::string& jsonText);
 

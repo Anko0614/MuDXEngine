@@ -88,6 +88,27 @@ public sealed class Entity : IEquatable<Entity>
     /// <summary>モーションクリップを再生中かどうか。</summary>
     public bool IsAnimationPlaying => Native.IsAnimationPlaying(Id);
 
+    /// <summary>ステートマシンのFloatパラメータを設定する（Animatorが無ければ追加される）。</summary>
+    public void SetAnimatorFloat(string name, float value) => Native.SetAnimatorFloat(Id, name, value);
+
+    /// <summary>ステートマシンのBoolパラメータを設定する（Animatorが無ければ追加される）。</summary>
+    public void SetAnimatorBool(string name, bool value) => Native.SetAnimatorBool(Id, name, value);
+
+    /// <summary>ステートマシンのトリガーを立てる（遷移成立時に消費される）。</summary>
+    public void SetAnimatorTrigger(string name) => Native.SetAnimatorTrigger(Id, name);
+
+    /// <summary>ステートマシンのFloatパラメータを取得する（未設定は既定値または0）。</summary>
+    public float GetAnimatorFloat(string name) => Native.GetAnimatorFloat(Id, name);
+
+    /// <summary>ステートマシンのBoolパラメータを取得する（未設定は既定値またはfalse）。</summary>
+    public bool GetAnimatorBool(string name) => Native.GetAnimatorBool(Id, name);
+
+    /// <summary>ステートマシンの現在のステート名（未使用時は空文字列）。</summary>
+    public string CurrentAnimationState => Native.GetCurrentAnimationState(Id);
+
+    /// <summary>指定ステートへ即時遷移する（クロスフェード付き）。</summary>
+    public void PlayAnimationState(string stateName) => Native.PlayAnimationState(Id, stateName);
+
     /// <summary>テキスト表示の文字列（TextRenderer）。コンポーネントが無ければ追加される。</summary>
     public string Text
     {

@@ -934,8 +934,15 @@ void EditorScene::BuildGame() {
             if (entity.audioSource && !entity.audioSource->clipPath.empty()) {
                 assetPaths.insert(entity.audioSource->clipPath);
             }
-            if (entity.animator && !entity.animator->motionPath.empty()) {
-                assetPaths.insert(entity.animator->motionPath);
+            if (entity.animator) {
+                if (!entity.animator->motionPath.empty()) {
+                    assetPaths.insert(entity.animator->motionPath);
+                }
+                for (const Engine::AnimationState& state : entity.animator->states) {
+                    if (!state.motionPath.empty()) {
+                        assetPaths.insert(state.motionPath);
+                    }
+                }
             }
             if (entity.particleEmitter && !entity.particleEmitter->texturePath.empty()) {
                 assetPaths.insert(entity.particleEmitter->texturePath);
@@ -2231,7 +2238,17 @@ void EditorScene::DrawInspectorPanel() {
                 ImGui::Checkbox("Play On Start", &animator.playing);
                 ImGui::Checkbox("Idle With Clip", &animator.idleWithClip);
                 if (ImGui::Button("Play")) {
-                    m_animationSystem.PlayAnimation(entity->id, animator.clipName);
+                    if (animator.HasStateMachine()) {
+                        const std::string current =
+                            m_animationSystem.GetCurrentStateName(entity->id);
+                        m_animationSystem.PlayAnimationState(
+                            entity->id,
+                            current.empty() && animator.DefaultState()
+                                ? animator.DefaultState()->name
+                                : current);
+                    } else {
+                        m_animationSystem.PlayAnimation(entity->id, animator.clipName);
+                    }
                 }
                 ImGui::SameLine();
                 if (ImGui::Button("Stop")) {
@@ -2241,6 +2258,267 @@ void EditorScene::DrawInspectorPanel() {
                 ImGui::TextUnformatted(m_animationSystem.IsAnimationPlaying(entity->id)
                                            ? "Playing"
                                            : "Stopped");
+            }
+            ImGui::Separator();
+            ImGui::TextUnformatted("State Machine");
+            if (animator.HasStateMachine()) {
+                const std::string currentState =
+                    m_animationSystem.GetCurrentStateName(entity->id);
+                ImGui::Text("Current State: %s (%.2f)",
+                            currentState.empty() ? "(none)" : currentState.c_str(),
+                            m_animationSystem.GetCurrentStateNormalizedTime(entity->id));
+                for (const Engine::AnimatorParameter& parameter : animator.parameters) {
+                    if (parameter.type == Engine::AnimatorParameterType::Float) {
+                        ImGui::Text("  %s = %.3f", parameter.name.c_str(),
+                                    m_animationSystem.GetAnimatorFloat(entity->id,
+                                                                       parameter.name));
+                    } else if (parameter.type == Engine::AnimatorParameterType::Bool) {
+                        ImGui::Text("  %s = %s", parameter.name.c_str(),
+                                    m_animationSystem.GetAnimatorBool(entity->id,
+                                                                      parameter.name)
+                                        ? "true"
+                                        : "false");
+                    } else {
+                        ImGui::Text("  %s = %s", parameter.name.c_str(),
+                                    m_animationSystem.IsAnimatorTriggerSet(entity->id,
+                                                                           parameter.name)
+                                        ? "(set)"
+                                        : "-");
+                    }
+                }
+                if (ImGui::Button("Restart State Machine")) {
+                    m_animationSystem.RestartStateMachine(entity->id);
+                }
+            }
+            // パラメータ一覧。
+            ImGui::TextUnformatted("Parameters");
+            int removeParameter = -1;
+            for (std::size_t i = 0; i < animator.parameters.size(); ++i) {
+                Engine::AnimatorParameter& parameter = animator.parameters[i];
+                ImGui::PushID(static_cast<int>(1000 + i));
+                char paramNameBuffer[128];
+                CopyUtf8Truncated(paramNameBuffer, sizeof(paramNameBuffer), parameter.name);
+                ImGui::SetNextItemWidth(120.0f);
+                if (ImGui::InputText("##ParamName", paramNameBuffer, sizeof(paramNameBuffer))) {
+                    parameter.name = paramNameBuffer;
+                }
+                ImGui::SameLine();
+                const char* typeNames[] = {"Float", "Bool", "Trigger"};
+                int typeIndex = static_cast<int>(parameter.type);
+                ImGui::SetNextItemWidth(90.0f);
+                if (ImGui::Combo("##ParamType", &typeIndex, typeNames, 3)) {
+                    parameter.type = static_cast<Engine::AnimatorParameterType>(typeIndex);
+                }
+                ImGui::SameLine();
+                if (parameter.type == Engine::AnimatorParameterType::Float) {
+                    ImGui::SetNextItemWidth(80.0f);
+                    ImGui::DragFloat("##ParamDefault", &parameter.defaultFloat, 0.05f);
+                } else if (parameter.type == Engine::AnimatorParameterType::Bool) {
+                    ImGui::Checkbox("##ParamDefault", &parameter.defaultBool);
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("X")) {
+                    removeParameter = static_cast<int>(i);
+                }
+                ImGui::PopID();
+            }
+            if (removeParameter >= 0) {
+                animator.parameters.erase(animator.parameters.begin() + removeParameter);
+            }
+            if (ImGui::Button("Add Parameter")) {
+                Engine::AnimatorParameter parameter;
+                parameter.name = "param" + std::to_string(animator.parameters.size() + 1);
+                animator.parameters.push_back(std::move(parameter));
+            }
+            // ステート一覧。
+            ImGui::TextUnformatted("States");
+            int removeState = -1;
+            for (std::size_t i = 0; i < animator.states.size(); ++i) {
+                Engine::AnimationState& state = animator.states[i];
+                ImGui::PushID(static_cast<int>(2000 + i));
+                char stateNameBuffer[128];
+                CopyUtf8Truncated(stateNameBuffer, sizeof(stateNameBuffer), state.name);
+                ImGui::SetNextItemWidth(120.0f);
+                if (ImGui::InputText("##StateName", stateNameBuffer, sizeof(stateNameBuffer))) {
+                    state.name = stateNameBuffer;
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("X")) {
+                    removeState = static_cast<int>(i);
+                }
+                const std::string stateMotionLabel =
+                    state.motionPath.empty() ? "(Animator Motion)" : state.motionPath;
+                if (ImGui::Button(stateMotionLabel.c_str())) {
+                    const std::wstring path = ShowFileDialog(
+                        m_engine->GetWindow().GetHandle(), false, DialogKind::Motion, L"");
+                    if (!path.empty()) {
+                        const std::string relative = ImportAssetFile(path);
+                        if (!relative.empty()) {
+                            state.motionPath = relative;
+                            state.clipName.clear();
+                        }
+                    }
+                }
+                if (ImGui::BeginDragDropTarget()) {
+                    if (const ImGuiPayload* payload = ImGui::AcceptDragDropPayload("MUDX_ASSET")) {
+                        const std::string dropped(static_cast<const char*>(payload->Data),
+                                                  static_cast<std::size_t>(payload->DataSize - 1));
+                        if (IsModelPath(dropped)) {
+                            state.motionPath = dropped;
+                            state.clipName.clear();
+                        }
+                    }
+                    ImGui::EndDragDropTarget();
+                }
+                ImGui::SameLine();
+                ImGui::TextUnformatted("Motion");
+                const std::string effectiveMotion =
+                    state.motionPath.empty() ? animator.motionPath : state.motionPath;
+                if (!effectiveMotion.empty()) {
+                    const std::vector<std::string> clipNames =
+                        m_animationSystem.GetMotionClipNames(effectiveMotion);
+                    const std::string currentClip =
+                        state.clipName.empty() && !clipNames.empty() ? clipNames[0]
+                                                                     : state.clipName;
+                    if (ImGui::BeginCombo("Clip", currentClip.c_str())) {
+                        for (const std::string& clipName : clipNames) {
+                            if (ImGui::Selectable(clipName.c_str(), clipName == currentClip)) {
+                                state.clipName = clipName;
+                            }
+                        }
+                        ImGui::EndCombo();
+                    }
+                }
+                ImGui::DragFloat("State Speed", &state.speed, 0.02f, 0.0f, 10.0f);
+                ImGui::Checkbox("State Loop", &state.loop);
+                ImGui::Separator();
+                ImGui::PopID();
+            }
+            if (removeState >= 0) {
+                animator.states.erase(animator.states.begin() + removeState);
+            }
+            if (ImGui::Button("Add State")) {
+                Engine::AnimationState state;
+                state.name = "State" + std::to_string(animator.states.size() + 1);
+                animator.states.push_back(std::move(state));
+            }
+            if (animator.HasStateMachine()) {
+                const std::string defaultLabel =
+                    animator.defaultState.empty() ? animator.states[0].name
+                                                 : animator.defaultState;
+                if (ImGui::BeginCombo("Default State", defaultLabel.c_str())) {
+                    for (const Engine::AnimationState& state : animator.states) {
+                        if (ImGui::Selectable(state.name.c_str(),
+                                              state.name == animator.defaultState)) {
+                            animator.defaultState = state.name;
+                        }
+                    }
+                    ImGui::EndCombo();
+                }
+            }
+            // 遷移一覧。
+            ImGui::TextUnformatted("Transitions");
+            int removeTransition = -1;
+            for (std::size_t i = 0; i < animator.transitions.size(); ++i) {
+                Engine::AnimationTransition& transition = animator.transitions[i];
+                ImGui::PushID(static_cast<int>(3000 + i));
+                const std::string fromLabel =
+                    transition.fromState == "*" ? "Any State" : transition.fromState;
+                ImGui::SetNextItemWidth(110.0f);
+                if (ImGui::BeginCombo("##From", fromLabel.c_str())) {
+                    if (ImGui::Selectable("Any State", transition.fromState == "*")) {
+                        transition.fromState = "*";
+                    }
+                    for (const Engine::AnimationState& state : animator.states) {
+                        if (ImGui::Selectable(state.name.c_str(),
+                                              state.name == transition.fromState)) {
+                            transition.fromState = state.name;
+                        }
+                    }
+                    ImGui::EndCombo();
+                }
+                ImGui::SameLine();
+                ImGui::TextUnformatted("->");
+                ImGui::SameLine();
+                ImGui::SetNextItemWidth(110.0f);
+                if (ImGui::BeginCombo("##To", transition.toState.c_str())) {
+                    for (const Engine::AnimationState& state : animator.states) {
+                        if (ImGui::Selectable(state.name.c_str(),
+                                              state.name == transition.toState)) {
+                            transition.toState = state.name;
+                        }
+                    }
+                    ImGui::EndCombo();
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("X")) {
+                    removeTransition = static_cast<int>(i);
+                }
+                ImGui::Checkbox("Has Exit Time", &transition.hasExitTime);
+                if (transition.hasExitTime) {
+                    ImGui::DragFloat("Exit Time", &transition.exitTime, 0.01f, 0.0f, 1.0f);
+                }
+                ImGui::DragFloat("Transition Duration", &transition.transitionDuration, 0.01f,
+                                 0.0f, 5.0f);
+                int removeCondition = -1;
+                for (std::size_t c = 0; c < transition.conditions.size(); ++c) {
+                    Engine::TransitionCondition& condition = transition.conditions[c];
+                    ImGui::PushID(static_cast<int>(c));
+                    ImGui::SetNextItemWidth(110.0f);
+                    if (ImGui::BeginCombo("##CondParam", condition.parameter.c_str())) {
+                        for (const Engine::AnimatorParameter& parameter : animator.parameters) {
+                            if (ImGui::Selectable(parameter.name.c_str(),
+                                                  parameter.name == condition.parameter)) {
+                                condition.parameter = parameter.name;
+                            }
+                        }
+                        ImGui::EndCombo();
+                    }
+                    ImGui::SameLine();
+                    const char* kindNames[] = {"Greater", "Less", "True", "False", "Trigger"};
+                    int kindIndex = static_cast<int>(condition.kind);
+                    ImGui::SetNextItemWidth(90.0f);
+                    if (ImGui::Combo("##CondKind", &kindIndex, kindNames, 5)) {
+                        condition.kind =
+                            static_cast<Engine::TransitionConditionKind>(kindIndex);
+                    }
+                    if (condition.kind == Engine::TransitionConditionKind::FloatGreater ||
+                        condition.kind == Engine::TransitionConditionKind::FloatLess) {
+                        ImGui::SameLine();
+                        ImGui::SetNextItemWidth(80.0f);
+                        ImGui::DragFloat("##CondThreshold", &condition.threshold, 0.05f);
+                    }
+                    ImGui::SameLine();
+                    if (ImGui::Button("X")) {
+                        removeCondition = static_cast<int>(c);
+                    }
+                    ImGui::PopID();
+                }
+                if (removeCondition >= 0) {
+                    transition.conditions.erase(transition.conditions.begin() + removeCondition);
+                }
+                if (ImGui::Button("Add Condition")) {
+                    Engine::TransitionCondition condition;
+                    if (!animator.parameters.empty()) {
+                        condition.parameter = animator.parameters[0].name;
+                    }
+                    transition.conditions.push_back(std::move(condition));
+                }
+                ImGui::Separator();
+                ImGui::PopID();
+            }
+            if (removeTransition >= 0) {
+                animator.transitions.erase(animator.transitions.begin() + removeTransition);
+            }
+            if (ImGui::Button("Add Transition")) {
+                Engine::AnimationTransition transition;
+                transition.fromState =
+                    animator.states.empty() ? "*" : animator.states[0].name;
+                transition.toState =
+                    animator.states.size() > 1 ? animator.states[1].name
+                    : animator.states.empty() ? std::string{}
+                                              : animator.states[0].name;
+                animator.transitions.push_back(std::move(transition));
             }
             ImGui::TextUnformatted("Blend shapes: Entity.SetBlendShape from C#");
             if (ImGui::Button("Remove Animator")) {
