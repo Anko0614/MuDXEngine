@@ -119,12 +119,17 @@ const MotionData* AnimationSystem::GetMotion(const std::string& motionPath) cons
 const RetargetMap& AnimationSystem::GetRetargetMap(State& state, const std::string& motionPath,
                                                    const ModelSkeleton& skeleton,
                                                    const MotionData& motion) const {
-    if (state.mappedSkeleton != &skeleton || state.mappedMotionPath != motionPath) {
-        state.retargetMap = BuildRetargetMap(skeleton, motion.skeleton);
+    if (state.mappedSkeleton != &skeleton) {
+        state.retargetMaps.clear();
         state.mappedSkeleton = &skeleton;
-        state.mappedMotionPath = motionPath;
     }
-    return state.retargetMap;
+    const auto it = state.retargetMaps.find(motionPath);
+    if (it != state.retargetMaps.end()) {
+        return it->second;
+    }
+    return state.retargetMaps
+        .emplace(motionPath, BuildRetargetMap(skeleton, motion.skeleton))
+        .first->second;
 }
 
 void AnimationSystem::StartScene(const Scene& scene) {
@@ -133,10 +138,170 @@ void AnimationSystem::StartScene(const Scene& scene) {
         if (entity.animator) {
             State state;
             state.motionPath = entity.animator->motionPath;
-            state.playing = entity.animator->playing && !entity.animator->motionPath.empty();
             state.clipName = entity.animator->clipName;
+            state.animator = *entity.animator;
+            state.hasAnimator = true;
+            if (entity.animator->HasStateMachine()) {
+                InitializeStateMachine(state, *entity.animator);
+                state.playing = entity.animator->playing;
+            } else {
+                state.playing =
+                    entity.animator->playing && !entity.animator->motionPath.empty();
+            }
             m_states[entity.id] = std::move(state);
         }
+    }
+}
+
+void AnimationSystem::InitializeStateMachine(State& state, const AnimatorComponent& animator) {
+    state.floatParameters.clear();
+    state.boolParameters.clear();
+    state.triggerParameters.clear();
+    for (const AnimatorParameter& parameter : animator.parameters) {
+        if (parameter.type == AnimatorParameterType::Float) {
+            state.floatParameters[parameter.name] = parameter.defaultFloat;
+        } else if (parameter.type == AnimatorParameterType::Bool) {
+            state.boolParameters[parameter.name] = parameter.defaultBool;
+        }
+    }
+    const AnimationState* defaultState = animator.DefaultState();
+    state.currentStateName = defaultState ? defaultState->name : std::string{};
+    state.clipTime = 0.0f;
+    state.clipFinished = false;
+    state.stateNormalizedTime = 0.0f;
+    state.fadeElapsed = 1e9f;
+    state.fadeFromPose.clear();
+    state.fadeSkeleton = nullptr;
+    state.stateMachineStarted = true;
+}
+
+void AnimationSystem::EnterState(State& state, const AnimatorComponent& animator,
+                                 const std::string& stateName, float fadeDuration) {
+    // 遷移元ポーズの情報を保持する（実評価は ComputePalettes で行う）。
+    const AnimationState* fromDef = animator.FindState(state.currentStateName);
+    state.fadeFromPlaying = state.stateMachineStarted;
+    state.fadeFromMotionPath =
+        fromDef && !fromDef->motionPath.empty() ? fromDef->motionPath : animator.motionPath;
+    state.fadeFromClipName = fromDef ? fromDef->clipName : state.clipName;
+    state.fadeFromClipTime = state.clipTime;
+    state.fadeFromPose.clear();
+    state.fadeSkeleton = nullptr;
+    state.fadeDuration = std::max(fadeDuration, 0.0f);
+    state.fadeElapsed = state.fadeDuration > 0.0f ? 0.0f : 1e9f;
+    state.currentStateName = stateName;
+    state.clipTime = 0.0f;
+    state.clipFinished = false;
+    state.stateNormalizedTime = 0.0f;
+    state.playing = true;
+    state.stateMachineStarted = true;
+}
+
+bool AnimationSystem::ConditionHolds(const State& state, const TransitionCondition& condition) {
+    switch (condition.kind) {
+    case TransitionConditionKind::FloatGreater: {
+        const auto it = state.floatParameters.find(condition.parameter);
+        return (it != state.floatParameters.end() ? it->second : 0.0f) > condition.threshold;
+    }
+    case TransitionConditionKind::FloatLess: {
+        const auto it = state.floatParameters.find(condition.parameter);
+        return (it != state.floatParameters.end() ? it->second : 0.0f) < condition.threshold;
+    }
+    case TransitionConditionKind::BoolTrue: {
+        const auto it = state.boolParameters.find(condition.parameter);
+        return it != state.boolParameters.end() && it->second;
+    }
+    case TransitionConditionKind::BoolFalse: {
+        const auto it = state.boolParameters.find(condition.parameter);
+        return it == state.boolParameters.end() || !it->second;
+    }
+    case TransitionConditionKind::Trigger:
+        return state.triggerParameters.count(condition.parameter) > 0;
+    }
+    return false;
+}
+
+void AnimationSystem::UpdateStateMachine(const AnimatorComponent& animator, State& state,
+                                         float dt) {
+    // パラメータ定義の既定値を未初期化ぶんだけ補う（エディタで追加された場合など）。
+    for (const AnimatorParameter& parameter : animator.parameters) {
+        if (parameter.type == AnimatorParameterType::Float &&
+            state.floatParameters.count(parameter.name) == 0) {
+            state.floatParameters[parameter.name] = parameter.defaultFloat;
+        } else if (parameter.type == AnimatorParameterType::Bool &&
+                   state.boolParameters.count(parameter.name) == 0) {
+            state.boolParameters[parameter.name] = parameter.defaultBool;
+        }
+    }
+    if (!state.stateMachineStarted || !animator.FindState(state.currentStateName)) {
+        InitializeStateMachine(state, animator);
+        state.playing = animator.playing;
+    }
+    if (!state.playing) {
+        return; // 停止中は時刻も遷移も進めない
+    }
+    const AnimationState* current = animator.FindState(state.currentStateName);
+    if (!current) {
+        return;
+    }
+    const std::string motionPath =
+        current->motionPath.empty() ? animator.motionPath : current->motionPath;
+    const MotionData* motion = GetMotion(motionPath);
+    const AnimationClipData* clip = motion ? motion->FindClip(current->clipName) : nullptr;
+    const float duration = clip ? clip->duration : 0.0f;
+
+    bool wrapped = false;
+    if (!state.clipFinished) {
+        state.clipTime += dt * animator.speed * current->speed;
+        if (duration > 0.0f && state.clipTime >= duration) {
+            if (current->loop) {
+                state.clipTime = std::fmod(state.clipTime, duration);
+                wrapped = true;
+            } else {
+                state.clipTime = duration;
+                state.clipFinished = true;
+            }
+        }
+    }
+    const float normalized = duration > 0.0f ? state.clipTime / duration : 1.0f;
+    state.stateNormalizedTime = std::clamp(normalized, 0.0f, 1.0f);
+    // ループで巻き戻ったフレームは終了時刻に到達したものとして扱う。
+    const float exitNormalized = wrapped ? 1.0f : state.stateNormalizedTime;
+
+    // 遷移中（クロスフェード中）は新たな遷移を評価しない。
+    if (state.fadeElapsed < state.fadeDuration) {
+        return;
+    }
+    // 定義順に評価し、最初に成立した遷移で移る（1フレーム1遷移）。
+    for (const AnimationTransition& transition : animator.transitions) {
+        if (transition.fromState != "*" && transition.fromState != state.currentStateName) {
+            continue;
+        }
+        if (transition.toState == state.currentStateName) {
+            continue; // 自己遷移は扱わない（Any Stateの即時再入防止）
+        }
+        if (!animator.FindState(transition.toState)) {
+            continue;
+        }
+        if (transition.hasExitTime && exitNormalized < transition.exitTime) {
+            continue;
+        }
+        bool allHold = true;
+        for (const TransitionCondition& condition : transition.conditions) {
+            if (!ConditionHolds(state, condition)) {
+                allHold = false;
+                break;
+            }
+        }
+        if (!allHold) {
+            continue;
+        }
+        for (const TransitionCondition& condition : transition.conditions) {
+            if (condition.kind == TransitionConditionKind::Trigger) {
+                state.triggerParameters.erase(condition.parameter);
+            }
+        }
+        EnterState(state, animator, transition.toState, transition.transitionDuration);
+        return;
     }
 }
 
@@ -152,10 +317,16 @@ void AnimationSystem::Update(const Scene& scene, float deltaTime) {
         }
         State& state = m_states[entity.id];
         state.motionPath = entity.animator->motionPath;
+        state.animator = *entity.animator;
+        state.hasAnimator = true;
         state.time += dt * entity.animator->speed;
         state.blinkWeight = entity.animator->blinkEnabled ? ComputeBlinkWeight(state.time) : 0.0f;
-        if (state.fadeElapsed < kFadeDuration) {
+        if (state.fadeElapsed < state.fadeDuration) {
             state.fadeElapsed += dt;
+        }
+        if (entity.animator->HasStateMachine()) {
+            UpdateStateMachine(*entity.animator, state, dt);
+            continue;
         }
         if (state.playing && !state.clipFinished) {
             state.clipTime += dt * entity.animator->speed;
@@ -221,11 +392,29 @@ const std::map<std::string, float>* AnimationSystem::GetBlendWeights(
 
 void AnimationSystem::PlayAnimation(std::uint32_t entityId, const std::string& clipName) {
     State& state = m_states[entityId];
+    if (state.hasAnimator && state.animator.HasStateMachine()) {
+        // ステートマシン使用時は、クリップ名（またはステート名）に一致する
+        // ステートへ遷移する。一致が無ければ何もしない。
+        for (const AnimationState& animationState : state.animator.states) {
+            if (animationState.name == clipName || animationState.clipName == clipName) {
+                PlayAnimationState(entityId, animationState.name);
+                return;
+            }
+        }
+        if (clipName.empty()) {
+            PlayAnimationState(entityId, state.currentStateName);
+            return;
+        }
+        Core::LogError("AnimationSystem: no state for clip: " + clipName);
+        return;
+    }
     state.fadeFromPlaying = state.playing && !state.clipFinished;
+    state.fadeFromMotionPath = state.motionPath;
     state.fadeFromClipName = state.clipName;
     state.fadeFromClipTime = state.clipTime;
     state.fadeFromPose.clear();
     state.fadeSkeleton = nullptr;
+    state.fadeDuration = kFadeDuration;
     state.fadeElapsed = 0.0f;
     state.playing = true;
     state.clipFinished = false;
@@ -237,11 +426,22 @@ void AnimationSystem::PlayAnimation(std::uint32_t entityId, const std::string& c
 
 void AnimationSystem::StopAnimation(std::uint32_t entityId) {
     State& state = m_states[entityId];
-    state.fadeFromPlaying = state.playing && !state.clipFinished;
-    state.fadeFromClipName = state.clipName;
+    if (state.hasAnimator && state.animator.HasStateMachine()) {
+        const AnimationState* current = state.animator.FindState(state.currentStateName);
+        state.fadeFromPlaying = state.playing;
+        state.fadeFromMotionPath =
+            current && !current->motionPath.empty() ? current->motionPath
+                                                    : state.animator.motionPath;
+        state.fadeFromClipName = current ? current->clipName : state.clipName;
+    } else {
+        state.fadeFromPlaying = state.playing && !state.clipFinished;
+        state.fadeFromMotionPath = state.motionPath;
+        state.fadeFromClipName = state.clipName;
+    }
     state.fadeFromClipTime = state.clipTime;
     state.fadeFromPose.clear();
     state.fadeSkeleton = nullptr;
+    state.fadeDuration = kFadeDuration;
     state.fadeElapsed = 0.0f;
     state.playing = false;
     state.clipFinished = false;
@@ -249,8 +449,120 @@ void AnimationSystem::StopAnimation(std::uint32_t entityId) {
 
 bool AnimationSystem::IsAnimationPlaying(std::uint32_t entityId) const {
     const auto it = m_states.find(entityId);
-    return it != m_states.end() && it->second.playing && !it->second.clipFinished &&
-           !it->second.motionPath.empty();
+    if (it == m_states.end() || !it->second.playing || it->second.clipFinished) {
+        return false;
+    }
+    if (it->second.hasAnimator && it->second.animator.HasStateMachine()) {
+        return it->second.stateMachineStarted;
+    }
+    return !it->second.motionPath.empty();
+}
+
+void AnimationSystem::SetAnimatorFloat(std::uint32_t entityId, const std::string& name,
+                                       float value) {
+    m_states[entityId].floatParameters[name] = value;
+}
+
+void AnimationSystem::SetAnimatorBool(std::uint32_t entityId, const std::string& name,
+                                      bool value) {
+    m_states[entityId].boolParameters[name] = value;
+}
+
+void AnimationSystem::SetAnimatorTrigger(std::uint32_t entityId, const std::string& name) {
+    m_states[entityId].triggerParameters.insert(name);
+}
+
+float AnimationSystem::GetAnimatorFloat(std::uint32_t entityId, const std::string& name) const {
+    const auto it = m_states.find(entityId);
+    if (it == m_states.end()) {
+        return 0.0f;
+    }
+    const auto paramIt = it->second.floatParameters.find(name);
+    if (paramIt != it->second.floatParameters.end()) {
+        return paramIt->second;
+    }
+    if (it->second.hasAnimator) {
+        for (const AnimatorParameter& parameter : it->second.animator.parameters) {
+            if (parameter.name == name && parameter.type == AnimatorParameterType::Float) {
+                return parameter.defaultFloat;
+            }
+        }
+    }
+    return 0.0f;
+}
+
+bool AnimationSystem::GetAnimatorBool(std::uint32_t entityId, const std::string& name) const {
+    const auto it = m_states.find(entityId);
+    if (it == m_states.end()) {
+        return false;
+    }
+    const auto paramIt = it->second.boolParameters.find(name);
+    if (paramIt != it->second.boolParameters.end()) {
+        return paramIt->second;
+    }
+    if (it->second.hasAnimator) {
+        for (const AnimatorParameter& parameter : it->second.animator.parameters) {
+            if (parameter.name == name && parameter.type == AnimatorParameterType::Bool) {
+                return parameter.defaultBool;
+            }
+        }
+    }
+    return false;
+}
+
+bool AnimationSystem::IsAnimatorTriggerSet(std::uint32_t entityId,
+                                          const std::string& name) const {
+    const auto it = m_states.find(entityId);
+    return it != m_states.end() && it->second.triggerParameters.count(name) > 0;
+}
+
+std::string AnimationSystem::GetCurrentStateName(std::uint32_t entityId) const {
+    const auto it = m_states.find(entityId);
+    if (it == m_states.end() || !it->second.stateMachineStarted) {
+        return {};
+    }
+    return it->second.currentStateName;
+}
+
+float AnimationSystem::GetCurrentStateNormalizedTime(std::uint32_t entityId) const {
+    const auto it = m_states.find(entityId);
+    return it != m_states.end() ? it->second.stateNormalizedTime : 0.0f;
+}
+
+void AnimationSystem::PlayAnimationState(std::uint32_t entityId, const std::string& stateName) {
+    State& state = m_states[entityId];
+    if (!state.hasAnimator || !state.animator.HasStateMachine()) {
+        Core::LogError("AnimationSystem: PlayAnimationState without state machine: " +
+                       stateName);
+        return;
+    }
+    if (!state.animator.FindState(stateName)) {
+        Core::LogError("AnimationSystem: animation state not found: " + stateName);
+        return;
+    }
+    if (!state.stateMachineStarted) {
+        InitializeStateMachine(state, state.animator);
+    }
+    // 対応する遷移定義があればそのクロスフェード時間を使う。
+    float fadeDuration = kFadeDuration;
+    for (const AnimationTransition& transition : state.animator.transitions) {
+        if (transition.toState == stateName &&
+            (transition.fromState == "*" ||
+             transition.fromState == state.currentStateName)) {
+            fadeDuration = transition.transitionDuration;
+            break;
+        }
+    }
+    EnterState(state, state.animator, stateName, fadeDuration);
+}
+
+void AnimationSystem::RestartStateMachine(std::uint32_t entityId) {
+    State& state = m_states[entityId];
+    if (!state.hasAnimator || !state.animator.HasStateMachine()) {
+        return;
+    }
+    InitializeStateMachine(state, state.animator);
+    state.playing = true;
 }
 
 std::vector<std::string> AnimationSystem::GetMotionClipNames(const std::string& motionPath) {
@@ -274,20 +586,32 @@ void AnimationSystem::ComputePalettes(const Entity& entity, const ModelSkeleton&
     }
     State& state = m_states[entity.id];
 
+    // 現在のクリップ（ステートマシン使用時は現在ステートのもの）を解決する。
+    std::string currentMotionPath = animator.motionPath;
+    std::string currentClipName =
+        state.clipName.empty() ? animator.clipName : state.clipName;
+    bool currentPlaying = state.playing;
+    if (animator.HasStateMachine()) {
+        currentPlaying = false;
+        if (state.stateMachineStarted) {
+            if (const AnimationState* current = animator.FindState(state.currentStateName)) {
+                currentMotionPath =
+                    current->motionPath.empty() ? animator.motionPath : current->motionPath;
+                currentClipName = current->clipName;
+                currentPlaying = state.playing;
+            }
+        }
+    }
+
     // 現在のポーズを求める（クリップ再生中はリターゲット、それ以外はレスト）。
     std::vector<BonePose> pose;
     bool clipActive = false;
-    const MotionData* motion = GetMotion(animator.motionPath);
-    const AnimationClipData* clip = nullptr;
-    if (motion) {
-        const std::string clipName =
-            state.clipName.empty() ? animator.clipName : state.clipName;
-        clip = motion->FindClip(clipName);
-    }
-    const bool fading = state.fadeElapsed < kFadeDuration;
-    if (motion && clip && (state.playing || fading)) {
-        const RetargetMap& map = GetRetargetMap(state, animator.motionPath, skeleton, *motion);
-        if (state.playing) {
+    const MotionData* motion = GetMotion(currentMotionPath);
+    const AnimationClipData* clip = motion ? motion->FindClip(currentClipName) : nullptr;
+    const bool fading = state.fadeElapsed < state.fadeDuration;
+    if (motion && clip && (currentPlaying || fading)) {
+        if (currentPlaying) {
+            const RetargetMap& map = GetRetargetMap(state, currentMotionPath, skeleton, *motion);
             EvaluateRetargetedPose(skeleton, *motion, map, *clip, state.clipTime, pose);
             clipActive = true;
         } else {
@@ -296,28 +620,51 @@ void AnimationSystem::ComputePalettes(const Entity& entity, const ModelSkeleton&
         if (fading) {
             // フェード開始時点のポーズを1回だけ評価して保持する。
             if (state.fadeSkeleton != &skeleton || state.fadeFromPose.size() != skeleton.bones.size()) {
-                if (state.fadeFromPlaying) {
-                    const AnimationClipData* fromClip = motion->FindClip(
-                        state.fadeFromClipName.empty() ? animator.clipName
-                                                      : state.fadeFromClipName);
-                    if (fromClip) {
-                        EvaluateRetargetedPose(skeleton, *motion, map, *fromClip,
-                                               state.fadeFromClipTime, state.fadeFromPose);
-                    } else {
-                        EvaluateRestPose(skeleton, state.fadeFromPose);
-                    }
+                const MotionData* fromMotion = GetMotion(state.fadeFromMotionPath);
+                const AnimationClipData* fromClip =
+                    fromMotion ? fromMotion->FindClip(state.fadeFromClipName) : nullptr;
+                if (state.fadeFromPlaying && fromMotion && fromClip) {
+                    const RetargetMap& fromMap =
+                        GetRetargetMap(state, state.fadeFromMotionPath, skeleton, *fromMotion);
+                    EvaluateRetargetedPose(skeleton, *fromMotion, fromMap, *fromClip,
+                                           state.fadeFromClipTime, state.fadeFromPose);
                 } else {
                     EvaluateRestPose(skeleton, state.fadeFromPose);
                 }
                 state.fadeSkeleton = &skeleton;
             }
             std::vector<BonePose> blended;
-            BlendPoses(state.fadeFromPose, pose, state.fadeElapsed / kFadeDuration, blended);
+            BlendPoses(state.fadeFromPose, pose,
+                       std::clamp(state.fadeElapsed / state.fadeDuration, 0.0f, 1.0f),
+                       blended);
             pose = std::move(blended);
             clipActive = true;
         }
     } else {
         EvaluateRestPose(skeleton, pose);
+        if (fading) {
+            // 遷移先クリップが無い場合も、遷移元ポーズからレストへフェードする。
+            if (state.fadeSkeleton != &skeleton || state.fadeFromPose.size() != skeleton.bones.size()) {
+                const MotionData* fromMotion = GetMotion(state.fadeFromMotionPath);
+                const AnimationClipData* fromClip =
+                    fromMotion ? fromMotion->FindClip(state.fadeFromClipName) : nullptr;
+                if (state.fadeFromPlaying && fromMotion && fromClip) {
+                    const RetargetMap& fromMap =
+                        GetRetargetMap(state, state.fadeFromMotionPath, skeleton, *fromMotion);
+                    EvaluateRetargetedPose(skeleton, *fromMotion, fromMap, *fromClip,
+                                           state.fadeFromClipTime, state.fadeFromPose);
+                } else {
+                    EvaluateRestPose(skeleton, state.fadeFromPose);
+                }
+                state.fadeSkeleton = &skeleton;
+            }
+            std::vector<BonePose> blended;
+            BlendPoses(state.fadeFromPose, pose,
+                       std::clamp(state.fadeElapsed / state.fadeDuration, 0.0f, 1.0f),
+                       blended);
+            pose = std::move(blended);
+            clipActive = true;
+        }
     }
 
     if (animator.idleEnabled && (!clipActive || animator.idleWithClip)) {

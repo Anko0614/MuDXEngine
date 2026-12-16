@@ -690,7 +690,7 @@ void Scene::StepPhysicsSubstep(
 
 std::string Scene::Serialize() const {
     Json root;
-    root["version"] = 9;
+    root["version"] = 10;
     root["name"] = name;
     root["entities"] = Json::array();
 
@@ -808,16 +808,62 @@ std::string Scene::Serialize() const {
             };
         }
         if (entity.animator) {
-            item["animator"] = {
-                {"idle", entity.animator->idleEnabled},
-                {"speed", entity.animator->speed},
-                {"blink", entity.animator->blinkEnabled},
-                {"motion", entity.animator->motionPath},
-                {"clip", entity.animator->clipName},
-                {"loop", entity.animator->loop},
-                {"playing", entity.animator->playing},
-                {"idleWithClip", entity.animator->idleWithClip},
+            const AnimatorComponent& animator = *entity.animator;
+            Json animatorJson = {
+                {"idle", animator.idleEnabled},
+                {"speed", animator.speed},
+                {"blink", animator.blinkEnabled},
+                {"motion", animator.motionPath},
+                {"clip", animator.clipName},
+                {"loop", animator.loop},
+                {"playing", animator.playing},
+                {"idleWithClip", animator.idleWithClip},
             };
+            if (animator.HasStateMachine() || !animator.parameters.empty()) {
+                animatorJson["defaultState"] = animator.defaultState;
+                Json parameters = Json::array();
+                for (const AnimatorParameter& parameter : animator.parameters) {
+                    parameters.push_back({
+                        {"name", parameter.name},
+                        {"type", static_cast<int>(parameter.type)},
+                        {"float", parameter.defaultFloat},
+                        {"bool", parameter.defaultBool},
+                    });
+                }
+                animatorJson["parameters"] = std::move(parameters);
+                Json states = Json::array();
+                for (const AnimationState& state : animator.states) {
+                    states.push_back({
+                        {"name", state.name},
+                        {"motion", state.motionPath},
+                        {"clip", state.clipName},
+                        {"speed", state.speed},
+                        {"loop", state.loop},
+                    });
+                }
+                animatorJson["states"] = std::move(states);
+                Json transitions = Json::array();
+                for (const AnimationTransition& transition : animator.transitions) {
+                    Json conditions = Json::array();
+                    for (const TransitionCondition& condition : transition.conditions) {
+                        conditions.push_back({
+                            {"parameter", condition.parameter},
+                            {"kind", static_cast<int>(condition.kind)},
+                            {"threshold", condition.threshold},
+                        });
+                    }
+                    transitions.push_back({
+                        {"from", transition.fromState},
+                        {"to", transition.toState},
+                        {"conditions", std::move(conditions)},
+                        {"hasExitTime", transition.hasExitTime},
+                        {"exitTime", transition.exitTime},
+                        {"duration", transition.transitionDuration},
+                    });
+                }
+                animatorJson["transitions"] = std::move(transitions);
+            }
+            item["animator"] = std::move(animatorJson);
         }
         root["entities"].push_back(std::move(item));
     }
@@ -968,15 +1014,98 @@ bool Scene::Deserialize(const std::string& jsonText) {
                     entity.script = script;
                 }
                 if (item.contains("animator")) {
+                    const Json& animatorJson = item["animator"];
                     AnimatorComponent animator;
-                    animator.idleEnabled = item["animator"].value("idle", true);
-                    animator.speed = std::clamp(item["animator"].value("speed", 1.0f), 0.0f, 10.0f);
-                    animator.blinkEnabled = item["animator"].value("blink", true);
-                    animator.motionPath = item["animator"].value("motion", std::string{});
-                    animator.clipName = item["animator"].value("clip", std::string{});
-                    animator.loop = item["animator"].value("loop", true);
-                    animator.playing = item["animator"].value("playing", true);
-                    animator.idleWithClip = item["animator"].value("idleWithClip", false);
+                    animator.idleEnabled = animatorJson.value("idle", true);
+                    animator.speed = std::clamp(animatorJson.value("speed", 1.0f), 0.0f, 10.0f);
+                    animator.blinkEnabled = animatorJson.value("blink", true);
+                    animator.motionPath = animatorJson.value("motion", std::string{});
+                    animator.clipName = animatorJson.value("clip", std::string{});
+                    animator.loop = animatorJson.value("loop", true);
+                    animator.playing = animatorJson.value("playing", true);
+                    animator.idleWithClip = animatorJson.value("idleWithClip", false);
+                    // ステートマシン（v10以降。旧形式には無いので空のまま＝従来動作）。
+                    animator.defaultState = animatorJson.value("defaultState", std::string{});
+                    if (animatorJson.contains("parameters") &&
+                        animatorJson["parameters"].is_array()) {
+                        for (const Json& parameterJson : animatorJson["parameters"]) {
+                            if (!parameterJson.is_object()) {
+                                continue;
+                            }
+                            AnimatorParameter parameter;
+                            parameter.name = parameterJson.value("name", std::string{});
+                            const int type = parameterJson.value("type", 0);
+                            parameter.type =
+                                type == 1 ? AnimatorParameterType::Bool
+                                : type == 2 ? AnimatorParameterType::Trigger
+                                            : AnimatorParameterType::Float;
+                            parameter.defaultFloat = parameterJson.value("float", 0.0f);
+                            if (!std::isfinite(parameter.defaultFloat)) {
+                                parameter.defaultFloat = 0.0f;
+                            }
+                            parameter.defaultBool = parameterJson.value("bool", false);
+                            animator.parameters.push_back(std::move(parameter));
+                        }
+                    }
+                    if (animatorJson.contains("states") && animatorJson["states"].is_array()) {
+                        for (const Json& stateJson : animatorJson["states"]) {
+                            if (!stateJson.is_object()) {
+                                continue;
+                            }
+                            AnimationState state;
+                            state.name = stateJson.value("name", std::string{});
+                            state.motionPath = stateJson.value("motion", std::string{});
+                            state.clipName = stateJson.value("clip", std::string{});
+                            state.speed =
+                                std::clamp(stateJson.value("speed", 1.0f), 0.0f, 10.0f);
+                            state.loop = stateJson.value("loop", true);
+                            animator.states.push_back(std::move(state));
+                        }
+                    }
+                    if (animatorJson.contains("transitions") &&
+                        animatorJson["transitions"].is_array()) {
+                        for (const Json& transitionJson : animatorJson["transitions"]) {
+                            if (!transitionJson.is_object()) {
+                                continue;
+                            }
+                            AnimationTransition transition;
+                            transition.fromState =
+                                transitionJson.value("from", std::string{});
+                            transition.toState = transitionJson.value("to", std::string{});
+                            if (transitionJson.contains("conditions") &&
+                                transitionJson["conditions"].is_array()) {
+                                for (const Json& conditionJson :
+                                     transitionJson["conditions"]) {
+                                    if (!conditionJson.is_object()) {
+                                        continue;
+                                    }
+                                    TransitionCondition condition;
+                                    condition.parameter =
+                                        conditionJson.value("parameter", std::string{});
+                                    const int kind = conditionJson.value("kind", 4);
+                                    condition.kind =
+                                        kind == 0 ? TransitionConditionKind::FloatGreater
+                                        : kind == 1 ? TransitionConditionKind::FloatLess
+                                        : kind == 2 ? TransitionConditionKind::BoolTrue
+                                        : kind == 3 ? TransitionConditionKind::BoolFalse
+                                                    : TransitionConditionKind::Trigger;
+                                    condition.threshold =
+                                        conditionJson.value("threshold", 0.0f);
+                                    if (!std::isfinite(condition.threshold)) {
+                                        condition.threshold = 0.0f;
+                                    }
+                                    transition.conditions.push_back(std::move(condition));
+                                }
+                            }
+                            transition.hasExitTime =
+                                transitionJson.value("hasExitTime", false);
+                            transition.exitTime = std::clamp(
+                                transitionJson.value("exitTime", 1.0f), 0.0f, 1.0f);
+                            transition.transitionDuration = std::clamp(
+                                transitionJson.value("duration", 0.2f), 0.0f, 5.0f);
+                            animator.transitions.push_back(std::move(transition));
+                        }
+                    }
                     entity.animator = animator;
                 }
                 maxId = std::max(maxId, entity.id);

@@ -53,6 +53,14 @@ internal unsafe struct NativeApiTable
     public delegate* unmanaged[Cdecl]<uint, byte*, void> PlayAnimation;
     public delegate* unmanaged[Cdecl]<uint, void> StopAnimation;
     public delegate* unmanaged[Cdecl]<uint, int> IsAnimationPlaying;
+    public delegate* unmanaged[Cdecl]<uint, byte*, float, void> SetAnimatorFloat;
+    public delegate* unmanaged[Cdecl]<uint, byte*, int, void> SetAnimatorBool;
+    public delegate* unmanaged[Cdecl]<uint, byte*, void> SetAnimatorTrigger;
+    public delegate* unmanaged[Cdecl]<uint, byte*, float> GetAnimatorFloat;
+    public delegate* unmanaged[Cdecl]<uint, byte*, int> GetAnimatorBool;
+    // 現在のステート名を書き込む。戻り値は書き込んだバイト数（終端除く）。無ければ -1。
+    public delegate* unmanaged[Cdecl]<uint, byte*, int, int> GetCurrentAnimationState;
+    public delegate* unmanaged[Cdecl]<uint, byte*, void> PlayAnimationState;
 }
 
 /// <summary>ネイティブAPIへのアクセス口。Host.Initialize でテーブルを受け取る。</summary>
@@ -234,6 +242,78 @@ internal static unsafe class Native
     {
         if (_api == null) return false;
         return _api->IsAnimationPlaying(id) != 0;
+    }
+
+    public static void SetAnimatorFloat(uint id, string name, float value)
+    {
+        if (_api == null) return;
+        byte[] buffer = Encoding.UTF8.GetBytes(name + "\0");
+        fixed (byte* p = buffer)
+        {
+            _api->SetAnimatorFloat(id, p, value);
+        }
+    }
+
+    public static void SetAnimatorBool(uint id, string name, bool value)
+    {
+        if (_api == null) return;
+        byte[] buffer = Encoding.UTF8.GetBytes(name + "\0");
+        fixed (byte* p = buffer)
+        {
+            _api->SetAnimatorBool(id, p, value ? 1 : 0);
+        }
+    }
+
+    public static void SetAnimatorTrigger(uint id, string name)
+    {
+        if (_api == null) return;
+        byte[] buffer = Encoding.UTF8.GetBytes(name + "\0");
+        fixed (byte* p = buffer)
+        {
+            _api->SetAnimatorTrigger(id, p);
+        }
+    }
+
+    public static float GetAnimatorFloat(uint id, string name)
+    {
+        if (_api == null) return 0f;
+        byte[] buffer = Encoding.UTF8.GetBytes(name + "\0");
+        fixed (byte* p = buffer)
+        {
+            return _api->GetAnimatorFloat(id, p);
+        }
+    }
+
+    public static bool GetAnimatorBool(uint id, string name)
+    {
+        if (_api == null) return false;
+        byte[] buffer = Encoding.UTF8.GetBytes(name + "\0");
+        fixed (byte* p = buffer)
+        {
+            return _api->GetAnimatorBool(id, p) != 0;
+        }
+    }
+
+    public static string GetCurrentAnimationState(uint id)
+    {
+        if (_api == null) return string.Empty;
+        Span<byte> buffer = stackalloc byte[256];
+        fixed (byte* p = buffer)
+        {
+            int length = _api->GetCurrentAnimationState(id, p, buffer.Length);
+            if (length < 0) return string.Empty;
+            return Encoding.UTF8.GetString(buffer[..length]);
+        }
+    }
+
+    public static void PlayAnimationState(uint id, string stateName)
+    {
+        if (_api == null) return;
+        byte[] buffer = Encoding.UTF8.GetBytes((stateName ?? "") + "\0");
+        fixed (byte* p = buffer)
+        {
+            _api->PlayAnimationState(id, p);
+        }
     }
 
     public static float GetBlendShape(uint id, string name)
