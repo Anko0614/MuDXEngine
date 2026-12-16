@@ -18,7 +18,8 @@ bool Engine::Initialize(const EngineConfig& config) {
         return false;
     }
 
-    if (!m_graphics.Initialize(m_window.GetHandle(), config.width, config.height)) {
+    if (!m_graphics.Initialize(m_window.GetHandle(), config.width, config.height,
+                               config.msaaSamples)) {
         return false;
     }
 

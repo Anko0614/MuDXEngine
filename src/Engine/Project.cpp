@@ -4,6 +4,7 @@
 #include <fstream>
 
 #include "../Core/Log.h"
+#include "../Graphics/MsaaSettings.h"
 #include "nlohmann/json.hpp"
 
 namespace MuDX::Engine {
@@ -17,6 +18,15 @@ int ClampWindowSize(int value, int fallback) {
         return fallback;
     }
     return value;
+}
+
+// 型違いの値では既定値へ落とす（手書きJSONで全体が失敗しないようにする）。
+int IntFromJson(const Json& root, const char* key, int fallback) {
+    const auto it = root.find(key);
+    if (it == root.end() || !it->is_number_integer()) {
+        return fallback;
+    }
+    return it->get<int>();
 }
 
 } // namespace
@@ -34,6 +44,8 @@ bool ParseProjectSettings(const std::string& jsonText, ProjectSettings& outSetti
             ClampWindowSize(root.value("windowWidth", settings.windowWidth), 1280);
         settings.windowHeight =
             ClampWindowSize(root.value("windowHeight", settings.windowHeight), 720);
+        settings.msaaSamples = Graphics::NormalizeMsaaSamples(
+            IntFromJson(root, "msaaSamples", settings.msaaSamples));
         if (settings.name.empty()) {
             settings.name = "MyGame";
         }
@@ -55,6 +67,7 @@ std::string SerializeProjectSettings(const ProjectSettings& settings) {
     root["startScene"] = settings.startScene;
     root["windowWidth"] = settings.windowWidth;
     root["windowHeight"] = settings.windowHeight;
+    root["msaaSamples"] = Graphics::NormalizeMsaaSamples(settings.msaaSamples);
     return root.dump(2, ' ', false, Json::error_handler_t::replace);
 }
 

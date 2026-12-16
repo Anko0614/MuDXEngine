@@ -791,6 +791,7 @@ bool SceneRenderer::Initialize(Graphics::GraphicsDevice& graphics) {
         rasterizerDesc.FillMode = D3D11_FILL_SOLID;
         rasterizerDesc.CullMode = D3D11_CULL_NONE;
         rasterizerDesc.DepthClipEnable = TRUE;
+        rasterizerDesc.MultisampleEnable = TRUE;
         if (FAILED(device->CreateRasterizerState(&rasterizerDesc, &m_spriteRasterizerState))) {
             Core::LogError("CreateRasterizerState (sprite) failed");
             return false;
@@ -824,6 +825,16 @@ bool SceneRenderer::Initialize(Graphics::GraphicsDevice& graphics) {
         noColorBlendDesc.RenderTarget[0].RenderTargetWriteMask = 0;
         if (FAILED(device->CreateBlendState(&noColorBlendDesc, &m_noColorBlendState))) {
             Core::LogError("CreateBlendState (no color) failed");
+            return false;
+        }
+        // アルファ切り抜き用: アルファ値をMSAAカバレッジへ変換する。
+        // discard（0.5未満）と併用し、境界ピクセルの被覆率で滑らかにする。
+        // MSAA無効時（倍率1）は従来どおりの見た目になる。
+        D3D11_BLEND_DESC coverageBlendDesc{};
+        coverageBlendDesc.AlphaToCoverageEnable = TRUE;
+        coverageBlendDesc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+        if (FAILED(device->CreateBlendState(&coverageBlendDesc, &m_alphaToCoverageBlendState))) {
+            Core::LogError("CreateBlendState (alpha to coverage) failed");
             return false;
         }
     }
@@ -1372,7 +1383,15 @@ void SceneRenderer::DrawMesh(Mesh& mesh, const Core::Mat4& world, const Core::Ma
             constants.alphaCutout = alphaMode == 1 ? 1.0f : 0.0f;
             m_constantBuffer.Update(context, &constants, sizeof(constants));
             context->RSSetState(alphaMode != 0 ? m_spriteRasterizerState.Get() : nullptr);
+            // 切り抜き境界をMSAAカバレッジで滑らかにする。
+            // 半透明パスのブレンド設定は呼び出し側が管理するため、切り抜き時だけ切り替える。
+            if (alphaMode == 1) {
+                context->OMSetBlendState(m_alphaToCoverageBlendState.Get(), nullptr, 0xFFFFFFFF);
+            }
             context->DrawIndexed(subMesh.indexCount, subMesh.indexOffset, 0);
+            if (alphaMode == 1) {
+                context->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
+            }
         }
         context->RSSetState(nullptr);
         return;

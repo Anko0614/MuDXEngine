@@ -13,6 +13,7 @@ struct ProjectSettings {
     std::string startScene = "scenes/main.json"; // プロジェクトフォルダ基準の相対パス
     int windowWidth = 1280;
     int windowHeight = 720;
+    int msaaSamples = 4; // MSAA倍率（1: 無効 / 2 / 4 / 8）
 };
 
 // project.json の内容をパースする。欠けた項目は既定値で補う。壊れている場合は false。

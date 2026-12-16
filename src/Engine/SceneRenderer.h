@@ -209,6 +209,8 @@ private:
     Microsoft::WRL::ComPtr<ID3D11DepthStencilState> m_stencilMaskState;
     Microsoft::WRL::ComPtr<ID3D11DepthStencilState> m_stencilOutlineState;
     Microsoft::WRL::ComPtr<ID3D11BlendState> m_noColorBlendState;
+    // アルファ切り抜き用: アルファ値をMSAAカバレッジへ変換し、切り抜き境界を滑らかにする。
+    Microsoft::WRL::ComPtr<ID3D11BlendState> m_alphaToCoverageBlendState;
     Core::Mat4 m_currentView;
     Core::Mat4 m_currentProjection;
     // スキニング用（ボーン行列は float4 行として渡す。最大1024ボーン）。

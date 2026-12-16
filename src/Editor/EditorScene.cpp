@@ -346,7 +346,9 @@ void EditorScene::EnsureViewportRenderTarget() {
     }
     const auto width = static_cast<std::uint32_t>(m_viewportWidth);
     const auto height = static_cast<std::uint32_t>(m_viewportHeight);
-    if (m_viewportTarget.width != width || m_viewportTarget.height != height) {
+    // MSAA倍率が変わった場合も作り直す（設定変更を即座に反映する）。
+    if (m_viewportTarget.width != width || m_viewportTarget.height != height ||
+        m_viewportTarget.sampleCount != m_engine->GetGraphics().GetMsaaSamples()) {
         m_engine->GetGraphics().CreateRenderTarget(m_viewportTarget, width, height);
     }
 }
@@ -836,6 +838,7 @@ void EditorScene::NewProject() {
     }
     m_projectPath = projectFile.wstring();
     m_projectSettings = settings;
+    m_engine->GetGraphics().SetMsaaSamples(settings.msaaSamples);
 
     // 開始シーンとして既定シーンを作って保存する。
     NewScene();
@@ -867,6 +870,7 @@ void EditorScene::OpenProject() {
     }
     m_projectPath = path;
     m_projectSettings = settings;
+    m_engine->GetGraphics().SetMsaaSamples(settings.msaaSamples);
     RefreshAssetBaseDirectory();
     Core::LogInfo("Editor: project opened");
 
@@ -1483,6 +1487,7 @@ void EditorScene::DrawMenuBar() {
                 m_settingsName = m_projectSettings.name;
                 m_settingsWidth = m_projectSettings.windowWidth;
                 m_settingsHeight = m_projectSettings.windowHeight;
+                m_settingsMsaaSamples = m_projectSettings.msaaSamples;
                 m_settingsStartScene = m_projectSettings.startScene;
                 m_projectSettingsRequested = true;
             }
@@ -3214,6 +3219,20 @@ void EditorScene::DrawProjectSettingsPopup() {
         m_settingsWidth = std::clamp(m_settingsWidth, 320, 7680);
         m_settingsHeight = std::clamp(m_settingsHeight, 320, 7680);
 
+        // アンチエイリアス（MSAA）の倍率。非対応環境では自動で下がる。
+        const int msaaValues[] = {1, 2, 4, 8};
+        const char* msaaLabels[] = {"Off", "2x", "4x", "8x"};
+        int msaaIndex = 2;
+        for (int i = 0; i < 4; ++i) {
+            if (msaaValues[i] == m_settingsMsaaSamples) {
+                msaaIndex = i;
+            }
+        }
+        if (ImGui::Combo("Anti-Aliasing (MSAA)", &msaaIndex, msaaLabels, 4)) {
+            m_settingsMsaaSamples = msaaValues[msaaIndex];
+        }
+        ImGui::Text("Effective: %dx", m_engine->GetGraphics().GetMsaaSamples());
+
         // 開始シーンは scenes/ 配下の一覧から選ぶ。
         if (ImGui::BeginCombo("Start Scene", m_settingsStartScene.c_str())) {
             std::error_code error;
@@ -3236,9 +3255,12 @@ void EditorScene::DrawProjectSettingsPopup() {
             m_projectSettings.name = m_settingsName.empty() ? "MyGame" : m_settingsName;
             m_projectSettings.windowWidth = m_settingsWidth;
             m_projectSettings.windowHeight = m_settingsHeight;
+            m_projectSettings.msaaSamples = m_settingsMsaaSamples;
             m_projectSettings.startScene = m_settingsStartScene;
             if (Engine::SaveProjectSettings(fs::path(m_projectPath), m_projectSettings)) {
                 Core::LogInfo("Editor: project settings saved");
+                // MSAA倍率を即座に反映する（Viewportは次の描画で作り直される）。
+                m_engine->GetGraphics().SetMsaaSamples(m_projectSettings.msaaSamples);
             } else {
                 ShowResult("Save Failed", "Could not write project.json.");
             }
@@ -3355,6 +3377,8 @@ void EditorScene::Render() {
                                    m_playing ? 0 : m_selectedId, !m_playing, m_viewport2D,
                                    &m_particleSystem, &m_animationSystem);
         }
+        // MSAA描画結果を表示用テクスチャへ解決してからViewportに表示する。
+        graphics.ResolveRenderTarget(m_viewportTarget);
         graphics.BindBackBuffer();
     }
 

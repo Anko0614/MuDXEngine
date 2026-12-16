@@ -143,6 +143,7 @@
     <ClInclude Include="src\Platform\Window.h" />
     <ClInclude Include="src\Graphics\Buffer.h" />
     <ClInclude Include="src\Graphics\GraphicsDevice.h" />
+    <ClInclude Include="src\Graphics\MsaaSettings.h" />
     <ClInclude Include="src\Graphics\Shader.h" />
     <ClInclude Include="src\Graphics\SpriteBatch.h" />
     <ClInclude Include="src\Graphics\TextRenderer.h" />

@@ -172,6 +172,7 @@ private:
     std::string m_settingsName;
     int m_settingsWidth = 1280;
     int m_settingsHeight = 720;
+    int m_settingsMsaaSamples = 4;
     std::string m_settingsStartScene;
 };
 
