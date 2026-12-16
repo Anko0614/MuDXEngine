@@ -690,7 +690,7 @@ void Scene::StepPhysicsSubstep(
 
 std::string Scene::Serialize() const {
     Json root;
-    root["version"] = 7;
+    root["version"] = 8;
     root["name"] = name;
     root["entities"] = Json::array();
 
@@ -805,6 +805,13 @@ std::string Scene::Serialize() const {
         if (entity.script) {
             item["script"] = {
                 {"path", entity.script->scriptPath},
+            };
+        }
+        if (entity.animator) {
+            item["animator"] = {
+                {"idle", entity.animator->idleEnabled},
+                {"speed", entity.animator->speed},
+                {"blink", entity.animator->blinkEnabled},
             };
         }
         root["entities"].push_back(std::move(item));
@@ -954,6 +961,13 @@ bool Scene::Deserialize(const std::string& jsonText) {
                     ScriptComponent script;
                     script.scriptPath = item["script"].value("path", std::string{});
                     entity.script = script;
+                }
+                if (item.contains("animator")) {
+                    AnimatorComponent animator;
+                    animator.idleEnabled = item["animator"].value("idle", true);
+                    animator.speed = std::clamp(item["animator"].value("speed", 1.0f), 0.0f, 10.0f);
+                    animator.blinkEnabled = item["animator"].value("blink", true);
+                    entity.animator = animator;
                 }
                 maxId = std::max(maxId, entity.id);
                 loaded.push_back(std::move(entity));

@@ -12,6 +12,7 @@
 
 #include "../Core/Log.h"
 #include "../Core/Math.h"
+#include "AnimationSystem.h"
 #include "AudioSystem.h"
 #include "ParticleSystem.h"
 
@@ -73,6 +74,8 @@ struct NativeApiTable {
     void (MUDX_CDECL* SetMasterVolume)(float);
     void (MUDX_CDECL* EmitParticles)(std::uint32_t, int);
     void (MUDX_CDECL* SetParticleEmission)(std::uint32_t, int);
+    void (MUDX_CDECL* SetBlendShape)(std::uint32_t, const char*, float);
+    float (MUDX_CDECL* GetBlendShape)(std::uint32_t, const char*);
 };
 
 // ネイティブAPIが参照する実行中コンテキスト（単一スレッドのゲームループ前提）。
@@ -80,6 +83,7 @@ struct ScriptContext {
     Scene* scene = nullptr;
     AudioSystem* audio = nullptr;
     ParticleSystem* particles = nullptr;
+    AnimationSystem* animation = nullptr;
     const Platform::Input* input = nullptr;
     std::vector<std::uint32_t>* pendingDestroy = nullptr;
     std::string* pendingSceneLoad = nullptr;
@@ -306,6 +310,24 @@ void MUDX_CDECL NativeSetParticleEmission(std::uint32_t id, int enabled) {
     }
 }
 
+void MUDX_CDECL NativeSetBlendShape(std::uint32_t id, const char* name, float weight) {
+    Entity* entity = ResolveEntity(id);
+    if (!entity || !name || !g_context.animation) {
+        return;
+    }
+    if (!entity->animator) {
+        entity->animator = AnimatorComponent{};
+    }
+    g_context.animation->SetBlendShape(id, name, weight);
+}
+
+float MUDX_CDECL NativeGetBlendShape(std::uint32_t id, const char* name) {
+    if (!name || !g_context.animation || !ResolveEntity(id)) {
+        return 0.0f;
+    }
+    return g_context.animation->GetBlendShape(id, name);
+}
+
 void MUDX_CDECL NativeLoadScene(const char* path) {
     if (g_context.pendingSceneLoad && g_context.hasPendingSceneLoad) {
         *g_context.pendingSceneLoad = path ? path : "";
@@ -353,6 +375,8 @@ NativeApiTable MakeNativeApiTable() {
     table.SetMasterVolume = &NativeSetMasterVolume;
     table.EmitParticles = &NativeEmitParticles;
     table.SetParticleEmission = &NativeSetParticleEmission;
+    table.SetBlendShape = &NativeSetBlendShape;
+    table.GetBlendShape = &NativeGetBlendShape;
     return table;
 }
 
@@ -731,6 +755,7 @@ struct ScriptSystem::Impl {
     Scene* scene = nullptr;
     AudioSystem* audio = nullptr;
     ParticleSystem* particles = nullptr;
+    AnimationSystem* animation = nullptr;
     std::vector<Instance> instances;
     std::vector<std::uint32_t> pendingDestroy;
     std::string pendingSceneLoad;
@@ -891,6 +916,7 @@ struct ScriptSystem::Impl {
         g_context.scene = scene;
         g_context.audio = audio;
         g_context.particles = particles;
+        g_context.animation = animation;
         g_context.input = input;
         g_context.pendingDestroy = &pendingDestroy;
         g_context.pendingSceneLoad = &pendingSceneLoad;
@@ -912,6 +938,10 @@ void ScriptSystem::SetAudioSystem(AudioSystem* audio) {
 
 void ScriptSystem::SetParticleSystem(ParticleSystem* particles) {
     m_impl->particles = particles;
+}
+
+void ScriptSystem::SetAnimationSystem(AnimationSystem* animation) {
+    m_impl->animation = animation;
 }
 
 void ScriptSystem::SetAssetBaseDirectory(const std::wstring& directory) {

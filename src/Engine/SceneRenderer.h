@@ -12,8 +12,10 @@
 #include "../Graphics/GraphicsDevice.h"
 #include "../Graphics/Shader.h"
 #include "../Graphics/Texture.h"
+#include "AnimationSystem.h"
 #include "Camera.h"
 #include "Font.h"
+#include "ModelLoader.h"
 #include "ParticleSystem.h"
 #include "Scene.h"
 
@@ -33,7 +35,8 @@ public:
     // （gridOnXY が true ならXY平面、false なら地面XZ平面）。
     void Render(const Scene& scene, const Core::Mat4& view, const Core::Mat4& projection,
                 std::uint32_t selectedId, bool drawGrid, bool gridOnXY = false,
-                const ParticleSystem* particles = nullptr);
+                const ParticleSystem* particles = nullptr,
+                const AnimationSystem* animation = nullptr);
 
 private:
     struct Mesh {
@@ -49,7 +52,47 @@ private:
         Graphics::VertexBuffer vertexBuffer;
         Graphics::IndexBuffer indexBuffer;
         std::vector<SubMesh> subMeshes;
+        // スキニング用（FBXの骨格とブレンドシェイプ。無い場合は skinned=false）。
+        ModelSkeleton skeleton;
+        bool skinned = false;
+        Graphics::StructuredBuffer morphEntries; // 頂点順に並べたモーフオフセット
+        Graphics::StructuredBuffer morphRanges;  // 頂点ごとの (開始, 個数)
+        std::uint32_t morphEntryCount = 0;
     };
+
+    // 1エンティティ分のスキニング入力（ボーンパレットとモーフウェイト）。
+    struct SkinningData {
+        std::vector<Core::Mat4> palettes;
+        std::vector<Core::Mat4> normalPalettes;
+        std::vector<float> morphWeights;
+    };
+    // エンティティのAnimatorとアニメーション状態からスキニング入力を作る。
+    // メッシュがスキン付きでない場合は false。
+    bool PrepareSkinning(const Entity& entity, const Mesh& mesh,
+                         const AnimationSystem* animation, SkinningData& out) const;
+    // メッシュ描画の定数バッファ（HLSL側の cbuffer Scene とレイアウト一致）。
+    struct SceneConstants {
+        Core::Mat4 mvp;
+        Core::Mat4 world;
+        Core::Mat4 view;
+        Core::Mat4 projection;
+        Core::Color tint;
+        Core::Color lightDirection; // xyz: 光源への方向、w: 強さ
+        Core::Color lightColor;
+        float uvRepeat;
+        float alphaCutout;      // 1でテクスチャのアルファ切り抜き有効
+        float solidColor;       // 1でライティングなしの単色描画（輪郭用）
+        float outlineThickness; // >0で選択輪郭用に画面上でずらして描く
+        Core::Vec2 viewportSize;
+        Core::Vec2 outlineOffset; // 輪郭描画時の画面上オフセット（NDC単位）
+        float skinningEnabled;    // 1でボーンスキニング有効
+        float morphEnabled;       // 1でブレンドシェイプ有効
+        float skinningPadding[2];
+        Core::Color morphWeights[128]; // チャンネルごとのウェイト（512チャンネル分）
+    };
+    // スキニング入力をシェーダへ渡す（定数とStructuredBufferのバインド）。
+    void BindSkinning(const Mesh& mesh, const SkinningData* skinning,
+                      SceneConstants& constants);
 
     // useSubMeshTextures が true の場合、サブメッシュごとのテクスチャで描く
     // （texture はテクスチャ未設定サブメッシュの代替として使う）。
@@ -57,13 +100,15 @@ private:
     void DrawMesh(Mesh& mesh, const Core::Mat4& world, const Core::Mat4& viewProjection,
                   Graphics::Texture& texture, const Core::Color& tint, float uvRepeat,
                   D3D11_PRIMITIVE_TOPOLOGY topology, bool useSubMeshTextures = false,
-                  bool transparentPass = false);
+                  bool transparentPass = false, const SkinningData* skinning = nullptr);
     // 選択輪郭の描画対象1件（選択エンティティとその子孫のメッシュ）。
     struct OutlineItem {
         Mesh* mesh = nullptr;
         Core::Mat4 world;
         Graphics::Texture* texture = nullptr;
         bool useSubMeshTextures = false;
+        SkinningData skinning;
+        bool hasSkinning = false;
     };
     // ステンシル方式で選択輪郭を描く（本体の内側には描かれない）。
     // 全対象のシルエットをステンシルに書き、画面上で少しずらして描くことで
@@ -118,6 +163,11 @@ private:
     Microsoft::WRL::ComPtr<ID3D11BlendState> m_noColorBlendState;
     Core::Mat4 m_currentView;
     Core::Mat4 m_currentProjection;
+    // スキニング用（ボーン行列は float4 行として渡す。最大1024ボーン）。
+    Graphics::StructuredBuffer m_bonePaletteBuffer;
+    Graphics::StructuredBuffer m_boneNormalPaletteBuffer;
+    Graphics::StructuredBuffer m_dummyMorphEntries;
+    Graphics::StructuredBuffer m_dummyMorphRanges;
 
     Mesh m_cubeMesh;
     Mesh m_planeMesh;

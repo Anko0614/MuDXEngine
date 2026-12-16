@@ -10,6 +10,7 @@
 
 namespace MuDX::Engine {
 
+class AnimationSystem;
 class AudioSystem;
 class ParticleSystem;
 
@@ -44,6 +45,8 @@ public:
     void SetAudioSystem(AudioSystem* audio);
     // スクリプトからのパーティクル放出に使う。
     void SetParticleSystem(ParticleSystem* particles);
+    // スクリプトからのブレンドシェイプ操作に使う。
+    void SetAnimationSystem(AnimationSystem* animation);
     // コンパイル済みスクリプトDLLのパス（Build Game のコピー元）。
     std::wstring GetCompiledAssemblyPath() const;
 

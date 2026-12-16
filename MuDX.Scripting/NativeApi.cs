@@ -48,6 +48,8 @@ internal unsafe struct NativeApiTable
     public delegate* unmanaged[Cdecl]<float, void> SetMasterVolume;
     public delegate* unmanaged[Cdecl]<uint, int, void> EmitParticles;
     public delegate* unmanaged[Cdecl]<uint, int, void> SetParticleEmission;
+    public delegate* unmanaged[Cdecl]<uint, byte*, float, void> SetBlendShape;
+    public delegate* unmanaged[Cdecl]<uint, byte*, float> GetBlendShape;
 }
 
 /// <summary>ネイティブAPIへのアクセス口。Host.Initialize でテーブルを受け取る。</summary>
@@ -197,6 +199,26 @@ internal static unsafe class Native
     {
         if (_api == null) return;
         _api->SetParticleEmission(id, enabled ? 1 : 0);
+    }
+
+    public static void SetBlendShape(uint id, string name, float weight)
+    {
+        if (_api == null) return;
+        byte[] buffer = Encoding.UTF8.GetBytes(name + "\0");
+        fixed (byte* p = buffer)
+        {
+            _api->SetBlendShape(id, p, weight);
+        }
+    }
+
+    public static float GetBlendShape(uint id, string name)
+    {
+        if (_api == null) return 0f;
+        byte[] buffer = Encoding.UTF8.GetBytes(name + "\0");
+        fixed (byte* p = buffer)
+        {
+            return _api->GetBlendShape(id, p);
+        }
     }
 
     public static string FromUtf8(byte* text)

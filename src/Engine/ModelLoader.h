@@ -9,11 +9,63 @@
 namespace MuDX::Engine {
 
 // モデル読み込み用の頂点。
+// position / normal はモデル空間（FBXのワールド変換を適用済み）のバインドポーズ。
+// スキニング時はボーンパレット（inverseBind × ボーンワールド）で変形する。
 struct ModelVertex {
     Core::Vec3 position;
     Core::Vec3 normal;
     Core::Vec2 uv;
     Core::Color color{1.0f, 1.0f, 1.0f, 1.0f}; // マテリアルの拡散色
+    std::uint32_t boneIndices[4] = {0, 0, 0, 0}; // 影響するボーン（最大4本）
+    float boneWeights[4] = {0.0f, 0.0f, 0.0f, 0.0f}; // 正規化済みウェイト（合計1）
+};
+
+// 骨格のボーン1本。行列はモデル空間基準（行ベクトル方式）。
+struct ModelBone {
+    std::string name;
+    int parent = -1;              // 親ボーンのインデックス（-1はルート）
+    Core::Mat4 bindLocal;         // バインド時の親に対するローカル行列
+    Core::Mat4 bindWorld;         // バインド時のワールド行列
+    Core::Mat4 inverseBind;       // モデル空間の頂点をボーン空間へ移す行列
+};
+
+// ブレンドシェイプ（モーフ）1チャンネル。オフセットはモデル空間で、
+// スキニング前に加算する。非ゼロの頂点だけをスパースに保持する。
+struct ModelBlendShapeChannel {
+    std::string name;
+    float defaultWeight = 0.0f; // FBXに保存された静的ウェイト（0〜1）
+    struct Entry {
+        std::uint32_t vertex = 0; // 出力頂点インデックス
+        Core::Vec3 positionOffset;
+        Core::Vec3 normalOffset;
+    };
+    std::vector<Entry> entries;
+};
+
+// FBXから取り出した骨格とブレンドシェイプ。
+struct ModelSkeleton {
+    std::vector<ModelBone> bones;
+    std::vector<ModelBlendShapeChannel> blendShapes;
+
+    bool HasSkin() const { return !bones.empty(); }
+    // 名前でボーンを探す（見つからなければ -1）。
+    int FindBone(const std::string& name) const {
+        for (std::size_t i = 0; i < bones.size(); ++i) {
+            if (bones[i].name == name) {
+                return static_cast<int>(i);
+            }
+        }
+        return -1;
+    }
+    // 名前でブレンドシェイプチャンネルを探す（見つからなければ -1）。
+    int FindBlendShape(const std::string& name) const {
+        for (std::size_t i = 0; i < blendShapes.size(); ++i) {
+            if (blendShapes[i].name == name) {
+                return static_cast<int>(i);
+            }
+        }
+        return -1;
+    }
 };
 
 // Wavefront OBJ ファイルを読み込む（v / vt / vn / f のみ対応）。
@@ -39,8 +91,10 @@ struct ModelSubMesh {
 // FBX ファイルを読み込む（ufbx使用）。全メッシュをワールド変換込みで統合し、
 // マテリアルごとにサブメッシュへ分ける（テクスチャはサブメッシュ単位で適用される）。
 // 左手系Y-up・メートル単位へ変換する。法線が無い場合は生成する。
+// スキン付きメッシュがある場合は骨格とブレンドシェイプを outSkeleton へ取り出す
+// （頂点はバインドポーズのモデル空間で保持し、変形は描画時のスキニングで行う）。
 bool LoadFbxModel(const std::wstring& path, std::vector<ModelVertex>& outVertices,
                   std::vector<std::uint32_t>& outIndices,
-                  std::vector<ModelSubMesh>& outSubMeshes);
+                  std::vector<ModelSubMesh>& outSubMeshes, ModelSkeleton& outSkeleton);
 
 } // namespace MuDX::Engine

@@ -48,6 +48,7 @@ bool PlayerApp::Initialize(Engine::Engine& engine, const std::wstring& baseDirec
     engine.GetAudio().SetAssetBaseDirectory(baseDirectory);
     m_scriptSystem.SetAudioSystem(&engine.GetAudio());
     m_scriptSystem.SetParticleSystem(&m_particleSystem);
+    m_scriptSystem.SetAnimationSystem(&m_animationSystem);
     // Playerはコンパイル済み GameScripts.dll を読む（.csのコンパイルはエディタ側で行う）。
     m_scriptSystem.SetMode(Engine::ScriptSystem::Mode::LoadPrebuilt);
 
@@ -87,6 +88,7 @@ bool PlayerApp::LoadScene(const std::string& relativePath) {
     m_scriptSystem.Start(m_scene, &m_engine->GetInput());
     m_engine->GetAudio().PlaySceneSources(m_scene);
     m_particleSystem.StartScene(m_scene);
+    m_animationSystem.StartScene(m_scene);
     return true;
 }
 
@@ -95,6 +97,7 @@ void PlayerApp::Update(float deltaTime) {
     m_scriptSystem.Update(m_scene, deltaTime, m_engine->GetInput());
     m_scene.Update(deltaTime);
     m_particleSystem.Update(m_scene, deltaTime);
+    m_animationSystem.Update(m_scene, deltaTime);
     m_scriptSystem.DispatchCollisions(m_scene);
     // スクリプトからのシーン遷移要求があれば、ステップの終わりに差し替える。
     std::string loadPath;
@@ -105,6 +108,7 @@ void PlayerApp::Update(float deltaTime) {
             m_scriptSystem.Start(m_scene, &m_engine->GetInput());
             m_engine->GetAudio().PlaySceneSources(m_scene);
             m_particleSystem.StartScene(m_scene);
+            m_animationSystem.StartScene(m_scene);
         }
     }
 }
@@ -119,7 +123,8 @@ void PlayerApp::Render() {
         view = Core::Mat4LookAtLH({0.0f, 2.0f, -6.0f}, {0.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f});
         projection = Core::Mat4PerspectiveFovLH(1.0471975f, aspect, 0.1f, 200.0f);
     }
-    m_sceneRenderer.Render(m_scene, view, projection, 0, false, false, &m_particleSystem);
+    m_sceneRenderer.Render(m_scene, view, projection, 0, false, false, &m_particleSystem,
+                           &m_animationSystem);
 }
 
 } // namespace MuDX::Player
