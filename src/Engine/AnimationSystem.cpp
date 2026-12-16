@@ -161,23 +161,282 @@ bool SpringCollidersEqual(const std::vector<SpringBoneCollider>& a,
     return true;
 }
 
+// ポーズ（ローカル行列列）からボーンワールド行列（モデル空間）を求める。
+void ComputeBoneWorlds(const ModelSkeleton& skeleton, const std::vector<BonePose>& poses,
+                       std::vector<Core::Mat4>& outWorlds) {
+    const std::size_t boneCount = skeleton.bones.size();
+    outWorlds.assign(boneCount, Core::Mat4Identity());
+    for (std::size_t i = 0; i < boneCount; ++i) {
+        const ModelBone& bone = skeleton.bones[i];
+        const Core::Mat4 local = i < poses.size() ? poses[i].local : bone.bindLocal;
+        outWorlds[i] = bone.parent >= 0
+                           ? Core::Mat4Multiply(local, outWorlds[bone.parent])
+                           : local;
+    }
+}
+
+// ボーンワールド行列からパレットを計算する。
+void PalettesFromWorlds(const ModelSkeleton& skeleton,
+                        const std::vector<Core::Mat4>& boneWorlds,
+                        std::vector<Core::Mat4>& outPalettes,
+                        std::vector<Core::Mat4>& outNormalPalettes) {
+    const std::size_t boneCount = skeleton.bones.size();
+    outPalettes.assign(boneCount, Core::Mat4Identity());
+    outNormalPalettes.assign(boneCount, Core::Mat4Identity());
+    for (std::size_t i = 0; i < boneCount; ++i) {
+        const Core::Mat4 world = i < boneWorlds.size() ? boneWorlds[i] : Core::Mat4Identity();
+        outPalettes[i] = Core::Mat4Multiply(skeleton.bones[i].inverseBind, world);
+        outNormalPalettes[i] = Core::Mat4NormalMatrix(outPalettes[i]);
+    }
+}
+
 // ポーズからパレットを計算する。
 void PalettesFromPose(const ModelSkeleton& skeleton, const std::vector<BonePose>& poses,
                       std::vector<Core::Mat4>& outPalettes,
                       std::vector<Core::Mat4>& outNormalPalettes) {
-    const std::size_t boneCount = skeleton.bones.size();
-    outPalettes.assign(boneCount, Core::Mat4Identity());
-    outNormalPalettes.assign(boneCount, Core::Mat4Identity());
-    std::vector<Core::Mat4> boneWorlds(boneCount, Core::Mat4Identity());
-    for (std::size_t i = 0; i < boneCount; ++i) {
-        const ModelBone& bone = skeleton.bones[i];
-        const Core::Mat4 local = i < poses.size() ? poses[i].local : bone.bindLocal;
-        boneWorlds[i] = bone.parent >= 0
-                            ? Core::Mat4Multiply(local, boneWorlds[bone.parent])
-                            : local;
-        outPalettes[i] = Core::Mat4Multiply(bone.inverseBind, boneWorlds[i]);
-        outNormalPalettes[i] = Core::Mat4NormalMatrix(outPalettes[i]);
+    std::vector<Core::Mat4> boneWorlds;
+    ComputeBoneWorlds(skeleton, poses, boneWorlds);
+    PalettesFromWorlds(skeleton, boneWorlds, outPalettes, outNormalPalettes);
+}
+
+// ---- IK用ヘルパー ----
+
+// 2方向のなす角（ラジアン、0〜π）。長さ0の場合は0。
+float AngleBetween(Core::Vec3 a, Core::Vec3 b) {
+    const float la = a.Length();
+    const float lb = b.Length();
+    if (la <= 0.0f || lb <= 0.0f) {
+        return 0.0f;
     }
+    const float dot = std::clamp(Core::Vec3Dot(a, b) / (la * lb), -1.0f, 1.0f);
+    return std::acos(dot);
+}
+
+// from から to へ最大 maxAngle だけ回すクォータニオンと、実際に回した角度を返す。
+Core::Quat SwingToward(Core::Vec3 from, Core::Vec3 to, float maxAngle, float& outApplied) {
+    const float angle = AngleBetween(from, to);
+    outApplied = std::min(angle, std::max(maxAngle, 0.0f));
+    if (angle <= 1e-6f || outApplied <= 0.0f) {
+        outApplied = 0.0f;
+        return Core::Quat{};
+    }
+    return Core::QuatSlerp(Core::Quat{}, QuatFromTo(from, to), outApplied / angle);
+}
+
+// 視線用の回転。forward を desired へ最大 maxAngle だけ向け、上方向を
+// worldUp 基準に保つ（ロールを生じさせず、真後ろの対象へはヨーで回る）。
+// forward / up は現在のボーンの正面と上方向（ワールド）。
+Core::Quat LookAtSwing(Core::Vec3 forward, Core::Vec3 up, Core::Vec3 desired,
+                       Core::Vec3 worldUp, float maxAngle, float& outApplied) {
+    forward = forward.Normalized();
+    desired = desired.Normalized();
+    const float angle = AngleBetween(forward, desired);
+    outApplied = std::min(angle, std::max(maxAngle, 0.0f));
+    if (angle <= 1e-6f || outApplied <= 0.0f) {
+        outApplied = 0.0f;
+        return Core::Quat{};
+    }
+    // 目標方向を予算角度でクランプする（真後ろの場合はヨー軸で回す）。
+    Core::Vec3 axis = Core::Vec3Cross(forward, desired);
+    if (axis.Length() < 1e-5f) {
+        axis = worldUp;
+    }
+    axis = axis.Normalized();
+    const float half = outApplied * 0.5f;
+    const float s = std::sin(half);
+    const Core::Quat clampQuat{axis.x * s, axis.y * s, axis.z * s, std::cos(half)};
+    const Core::Vec3 clampedDesired =
+        Core::Mat4TransformDirection(Core::Mat4FromQuat(clampQuat), forward).Normalized();
+
+    // 現在フレームと目標フレームの基底から回転を求める（上方向を保つ）。
+    const auto makeFrame = [](Core::Vec3 fwd, Core::Vec3 upHint) {
+        Core::Vec3 upAxis = upHint - fwd * Core::Vec3Dot(upHint, fwd);
+        if (upAxis.Length() < 1e-5f) {
+            upAxis = Core::Vec3Cross(fwd, {1.0f, 0.0f, 0.0f});
+            if (upAxis.Length() < 1e-5f) {
+                upAxis = Core::Vec3Cross(fwd, {0.0f, 0.0f, 1.0f});
+            }
+        }
+        upAxis = upAxis.Normalized();
+        const Core::Vec3 rightAxis = Core::Vec3Cross(upAxis, fwd);
+        Core::Mat4 frame = Core::Mat4Identity();
+        frame.m[0][0] = rightAxis.x;
+        frame.m[0][1] = rightAxis.y;
+        frame.m[0][2] = rightAxis.z;
+        frame.m[1][0] = upAxis.x;
+        frame.m[1][1] = upAxis.y;
+        frame.m[1][2] = upAxis.z;
+        frame.m[2][0] = fwd.x;
+        frame.m[2][1] = fwd.y;
+        frame.m[2][2] = fwd.z;
+        return frame;
+    };
+    const Core::Mat4 currentFrame = makeFrame(forward, up);
+    const Core::Mat4 targetFrame = makeFrame(clampedDesired, worldUp);
+    const Core::Mat4 rotation =
+        Core::Mat4Multiply(Core::Mat4Inverse(currentFrame), targetFrame);
+    return Core::QuatFromMat4(rotation);
+}
+
+// ボーンのワールド回転を指定値へ差し替えてポーズへ書き戻す。
+// ローカル平行移動は現在のポーズの値を保つ（スプリングボーンと同じ手法）。
+// 書き戻し後は worlds を再計算する。
+void SetBoneWorldRotation(const ModelSkeleton& skeleton, std::vector<BonePose>& pose,
+                          std::vector<Core::Mat4>& worlds, int bone,
+                          const Core::Mat4& desiredWorldRotation) {
+    if (bone < 0 || bone >= static_cast<int>(pose.size())) {
+        return;
+    }
+    Core::Mat4 desiredWorld = desiredWorldRotation;
+    desiredWorld.m[3][0] = worlds[bone].m[3][0];
+    desiredWorld.m[3][1] = worlds[bone].m[3][1];
+    desiredWorld.m[3][2] = worlds[bone].m[3][2];
+    const int parent = skeleton.bones[bone].parent;
+    Core::Mat4 local = parent >= 0
+                           ? Core::Mat4Multiply(desiredWorld, Core::Mat4Inverse(worlds[parent]))
+                           : desiredWorld;
+    local.m[3][0] = pose[bone].local.m[3][0];
+    local.m[3][1] = pose[bone].local.m[3][1];
+    local.m[3][2] = pose[bone].local.m[3][2];
+    pose[bone].local = local;
+    ComputeBoneWorlds(skeleton, pose, worlds);
+}
+
+// ボーン原点まわりにモデル空間の swing 回転を適用する。
+void ApplyModelSwing(const ModelSkeleton& skeleton, std::vector<BonePose>& pose,
+                     std::vector<Core::Mat4>& worlds, int bone, Core::Quat swing) {
+    const Core::Mat4 desired = Core::Mat4Multiply(Mat4RotationOf(worlds[bone]),
+                                                  Core::Mat4FromQuat(swing));
+    SetBoneWorldRotation(skeleton, pose, worlds, bone, desired);
+}
+
+// ボーン原点まわりにワールド空間の swing 回転を適用する。
+// モデル空間へはエンティティ回転で共役変換してから適用する（鏡像を含む
+// バインド行列でも行列の積として正しく扱える）。
+void ApplyWorldSwing(const ModelSkeleton& skeleton, std::vector<BonePose>& pose,
+                     std::vector<Core::Mat4>& worlds, int bone, Core::Quat swingWorld,
+                     const Core::Mat4& entityWorld) {
+    const Core::Mat4 entityRotation = Mat4RotationOf(entityWorld);
+    const Core::Mat4 swingModel = Core::Mat4Multiply(
+        Core::Mat4Multiply(entityRotation, Core::Mat4FromQuat(swingWorld)),
+        Core::Mat4Inverse(entityRotation));
+    const Core::Mat4 desired =
+        Core::Mat4Multiply(Mat4RotationOf(worlds[bone]), swingModel);
+    SetBoneWorldRotation(skeleton, pose, worlds, bone, desired);
+}
+
+// バインド姿勢でモデル空間の refDirection を向いていた方向が、
+// 現在のポーズでモデル空間のどちらを向くかを求める。
+// バインド行列が鏡像（行列式負）を含んでいても行列の積として正しく扱える。
+Core::Vec3 BoneDirectionModel(const ModelSkeleton& skeleton,
+                              const std::vector<Core::Mat4>& worlds, int bone,
+                              Core::Vec3 refDirection) {
+    const Core::Mat4 bindRotation = Mat4RotationOf(skeleton.bones[bone].bindWorld);
+    const Core::Mat4 currentRotation = Mat4RotationOf(worlds[bone]);
+    const Core::Vec3 local = Core::Mat4TransformDirection(
+        Core::Mat4Inverse(bindRotation), refDirection);
+    return Core::Mat4TransformDirection(currentRotation, local).Normalized();
+}
+
+// ancestor が bone の祖先かどうか。
+bool IsBoneAncestor(const ModelSkeleton& skeleton, int bone, int ancestor) {
+    int current = bone >= 0 ? skeleton.bones[bone].parent : -1;
+    while (current >= 0) {
+        if (current == ancestor) {
+            return true;
+        }
+        current = skeleton.bones[current].parent;
+    }
+    return false;
+}
+
+// 解析的2ボーンIK。root→mid→end の end が target（モデル空間）へ届くよう
+// root と mid を回す。poleDirection は mid（膝・肘）が膨らむ向き（モデル空間）。
+// weight は回転のブレンド率（1で目標へ正確に届く）。
+void SolveTwoBoneIk(const ModelSkeleton& skeleton, std::vector<BonePose>& pose,
+                    std::vector<Core::Mat4>& worlds, int root, int mid, int end,
+                    Core::Vec3 target, Core::Vec3 poleDirection, float weight) {
+    if (weight <= 0.0f || root < 0 || mid < 0 || end < 0) {
+        return;
+    }
+    weight = std::clamp(weight, 0.0f, 1.0f);
+    const Core::Vec3 a = Mat4TranslationOf(worlds[root]);
+    const Core::Vec3 b = Mat4TranslationOf(worlds[mid]);
+    const Core::Vec3 c = Mat4TranslationOf(worlds[end]);
+    const float l1 = (b - a).Length();
+    const float l2 = (c - b).Length();
+    if (l1 <= 1e-6f || l2 <= 1e-6f) {
+        return;
+    }
+    Core::Vec3 toTarget = target - a;
+    const float distance = toTarget.Length();
+    if (distance <= 1e-6f) {
+        return;
+    }
+    const Core::Vec3 dirAT = toTarget * (1.0f / distance);
+    // 届く範囲へ距離をクランプする（伸び切った位置で止まる）。
+    // 伸び切った状態では sinA が0になり、まっすぐな脚はそのまま保たれる。
+    const float reach = std::clamp(distance, std::abs(l1 - l2), l1 + l2);
+    if (reach <= 1e-6f) {
+        return;
+    }
+    const Core::Vec3 endTarget = a + dirAT * reach;
+    // 余弦定理で root での角度を求める。
+    const float cosA = std::clamp((l1 * l1 + reach * reach - l2 * l2) / (2.0f * l1 * reach),
+                                  -1.0f, 1.0f);
+    const float sinA = std::sqrt(std::max(0.0f, 1.0f - cosA * cosA));
+    // ポール方向の dirAT に垂直な成分で曲げ平面を決める。
+    Core::Vec3 polePerp = poleDirection - dirAT * Core::Vec3Dot(poleDirection, dirAT);
+    if (polePerp.Length() <= 1e-5f) {
+        // ポールが退化した場合は現在の mid 位置から推定する。
+        polePerp = (b - a) - dirAT * Core::Vec3Dot(b - a, dirAT);
+        if (polePerp.Length() <= 1e-5f) {
+            polePerp = Core::Vec3Cross(dirAT, {0.0f, 1.0f, 0.0f});
+            if (polePerp.Length() <= 1e-5f) {
+                polePerp = Core::Vec3Cross(dirAT, {1.0f, 0.0f, 0.0f});
+            }
+        }
+    }
+    polePerp = polePerp.Normalized();
+    const Core::Vec3 midTarget = a + dirAT * (l1 * cosA) + polePerp * (l1 * sinA);
+
+    // root: mid が midTarget の方向へ来るよう回す。
+    const Core::Quat rootSwing = Core::QuatSlerp(Core::Quat{}, QuatFromTo(b - a, midTarget - a),
+                                                 weight);
+    ApplyModelSwing(skeleton, pose, worlds, root, rootSwing);
+    // mid: end が endTarget の方向へ来るよう回す。
+    const Core::Vec3 b2 = Mat4TranslationOf(worlds[mid]);
+    const Core::Vec3 c2 = Mat4TranslationOf(worlds[end]);
+    const Core::Quat midSwing =
+        Core::QuatSlerp(Core::Quat{}, QuatFromTo(c2 - b2, endTarget - b2), weight);
+    ApplyModelSwing(skeleton, pose, worlds, mid, midSwing);
+}
+
+// ボーン名の正規化（小文字化＋区切り除去。左右判定用に区切りを残した版も返す）。
+std::string NormalizeBoneName(const std::string& name, bool keepSeparators) {
+    std::string result;
+    for (const char ch : BoneBaseName(name)) {
+        const char c = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        if (!keepSeparators && (c == '_' || c == '.' || c == '-' || c == ' ')) {
+            continue;
+        }
+        result += c;
+    }
+    return result;
+}
+
+// ボーンの左右（-1: 右、0: 不明、1: 左）。
+int BoneSide(const std::string& name) {
+    const std::string text = NormalizeBoneName(name, true);
+    if (text.find("left") != std::string::npos || text.find(".l") != std::string::npos ||
+        text.find("_l") != std::string::npos) {
+        return 1;
+    }
+    if (text.find("right") != std::string::npos || text.find(".r") != std::string::npos ||
+        text.find("_r") != std::string::npos) {
+        return -1;
+    }
+    return 0;
 }
 
 } // namespace
@@ -751,7 +1010,8 @@ std::vector<std::string> AnimationSystem::GetMotionClipNames(const std::string& 
 void AnimationSystem::ComputePalettes(const Entity& entity, const ModelSkeleton& skeleton,
                                       const Core::Mat4& entityWorld,
                                       std::vector<Core::Mat4>& outPalettes,
-                                      std::vector<Core::Mat4>& outNormalPalettes) const {
+                                      std::vector<Core::Mat4>& outNormalPalettes,
+                                      const Scene* scene) const {
     AnimatorComponent animator;
     animator.idleEnabled = false;
     animator.blinkEnabled = false;
@@ -844,9 +1104,12 @@ void AnimationSystem::ComputePalettes(const Entity& entity, const ModelSkeleton&
     if (animator.idleEnabled && (!clipActive || animator.idleWithClip)) {
         ApplyIdle(skeleton, state.time, pose);
     }
-    // アニメーション確定後のポーズへスプリングボーンの揺れを適用する。
+    // IKを適用してからスプリングボーンの揺れを付ける（髪が頭の動きに追従する）。
+    ApplyIk(state, animator, entity, skeleton, entityWorld, scene, pose);
     ApplySpringBones(state, animator, skeleton, entityWorld, pose);
-    PalettesFromPose(skeleton, pose, outPalettes, outNormalPalettes);
+    ComputeBoneWorlds(skeleton, pose, state.lastBoneWorlds);
+    state.lastSkeleton = &skeleton;
+    PalettesFromWorlds(skeleton, state.lastBoneWorlds, outPalettes, outNormalPalettes);
 }
 
 void AnimationSystem::SetSpringEnabled(std::uint32_t entityId, bool enabled) {
@@ -899,6 +1162,525 @@ void AnimationSystem::ResetSpringBones(std::uint32_t entityId) {
         for (State::SpringParticle& particle : chain.particles) {
             particle.valid = false;
         }
+    }
+}
+
+void AnimationSystem::SetLookAtTarget(std::uint32_t entityId, const std::string& entityName) {
+    State& state = m_states[entityId];
+    state.lookAtOverrideActive = true;
+    state.lookAtOverrideEnabled = true;
+    state.lookAtTargetOverride = entityName;
+}
+
+void AnimationSystem::ClearLookAtTarget(std::uint32_t entityId) {
+    State& state = m_states[entityId];
+    state.lookAtOverrideActive = true;
+    state.lookAtOverrideEnabled = false;
+    state.lookAtTargetOverride.clear();
+}
+
+void AnimationSystem::SetLookAtWeight(std::uint32_t entityId, float weight) {
+    m_states[entityId].lookAtWeightOverride =
+        std::isfinite(weight) ? std::clamp(weight, 0.0f, 1.0f) : 1.0f;
+}
+
+float AnimationSystem::GetLookAtWeight(std::uint32_t entityId) const {
+    const auto it = m_states.find(entityId);
+    if (it == m_states.end()) {
+        return 1.0f;
+    }
+    if (it->second.lookAtWeightOverride >= 0.0f) {
+        return it->second.lookAtWeightOverride;
+    }
+    return it->second.hasAnimator ? it->second.animator.lookAtWeight : 1.0f;
+}
+
+void AnimationSystem::SetFootIkEnabled(std::uint32_t entityId, bool enabled) {
+    m_states[entityId].footIkOverride = enabled ? 1 : 0;
+}
+
+bool AnimationSystem::IsFootIkEnabled(std::uint32_t entityId) const {
+    const auto it = m_states.find(entityId);
+    if (it == m_states.end()) {
+        return false;
+    }
+    if (it->second.footIkOverride >= 0) {
+        return it->second.footIkOverride == 1;
+    }
+    return it->second.hasAnimator && it->second.animator.footIkEnabled;
+}
+
+void AnimationSystem::SetIkChainWeight(std::uint32_t entityId,
+                                       const std::string& rootBoneName, float weight) {
+    m_states[entityId].ikChainWeightOverrides[rootBoneName] =
+        std::isfinite(weight) ? std::clamp(weight, 0.0f, 1.0f) : 1.0f;
+}
+
+float AnimationSystem::GetIkChainWeight(std::uint32_t entityId,
+                                        const std::string& rootBoneName) const {
+    const auto it = m_states.find(entityId);
+    if (it == m_states.end()) {
+        return 0.0f;
+    }
+    const auto overrideIt = it->second.ikChainWeightOverrides.find(rootBoneName);
+    if (overrideIt != it->second.ikChainWeightOverrides.end()) {
+        return overrideIt->second;
+    }
+    if (it->second.hasAnimator) {
+        for (const IkChain& chain : it->second.animator.ikChains) {
+            if (chain.rootBoneName == rootBoneName) {
+                return chain.weight;
+            }
+        }
+    }
+    return 0.0f;
+}
+
+bool AnimationSystem::GetBoneWorldPosition(std::uint32_t entityId,
+                                           const std::string& boneName,
+                                           Core::Vec3& outPosition) const {
+    const auto it = m_states.find(entityId);
+    if (it == m_states.end() || !it->second.lastSkeleton) {
+        return false;
+    }
+    const int bone = FindBoneByName(*it->second.lastSkeleton, boneName);
+    if (bone < 0 || bone >= static_cast<int>(it->second.lastBoneWorlds.size())) {
+        return false;
+    }
+    outPosition = Mat4TranslationOf(it->second.lastBoneWorlds[bone]);
+    return true;
+}
+
+void AnimationSystem::BuildIkCache(State& state, const ModelSkeleton& skeleton) const {
+    State::IkCache& cache = state.ikCache;
+    cache.skeleton = &skeleton;
+    cache.hipsBone = FindBoneByName(skeleton, "Hips");
+    if (cache.hipsBone < 0) {
+        cache.hipsBone = FindBoneByName(skeleton, "Pelvis");
+    }
+    cache.chestBone = FindBoneByName(skeleton, "Chest");
+    if (cache.chestBone < 0) {
+        cache.chestBone = FindBoneByName(skeleton, "UpperChest");
+    }
+    cache.neckBone = FindBoneByName(skeleton, "Neck");
+    cache.headBone = FindBoneByName(skeleton, "Head");
+
+    // 正面方向（バインド時のモデル空間）を骨格から推定する。
+    // 目の位置が最も確実で、次につま先、次に脚の左右から求める。
+    Core::Vec3 forward{};
+    const auto horizontal = [](Core::Vec3 v) {
+        v.y = 0.0f;
+        return v;
+    };
+    const int eyeL = FindBoneByName(skeleton, "Eye.L");
+    const int eyeR = FindBoneByName(skeleton, "Eye.R");
+    if (cache.headBone >= 0 && eyeL >= 0 && eyeR >= 0) {
+        const Core::Vec3 eyeMid =
+            (Mat4TranslationOf(skeleton.bones[eyeL].bindWorld) +
+             Mat4TranslationOf(skeleton.bones[eyeR].bindWorld)) *
+            0.5f;
+        forward = horizontal(eyeMid - Mat4TranslationOf(skeleton.bones[cache.headBone].bindWorld));
+    }
+    if (forward.Length() <= 1e-4f) {
+        const int footL = FindBoneByName(skeleton, "Foot.L");
+        const int toeL = FindBoneByName(skeleton, "Toe.L");
+        if (footL >= 0 && toeL >= 0) {
+            forward = horizontal(Mat4TranslationOf(skeleton.bones[toeL].bindWorld) -
+                                 Mat4TranslationOf(skeleton.bones[footL].bindWorld));
+        }
+    }
+    if (forward.Length() <= 1e-4f) {
+        const int legL = FindBoneByName(skeleton, "UpperLeg.L");
+        const int legR = FindBoneByName(skeleton, "UpperLeg.R");
+        if (legL >= 0 && legR >= 0) {
+            const Core::Vec3 leftDir =
+                (Mat4TranslationOf(skeleton.bones[legL].bindWorld) -
+                 Mat4TranslationOf(skeleton.bones[legR].bindWorld))
+                    .Normalized();
+            forward = horizontal(Core::Vec3Cross({0.0f, 1.0f, 0.0f}, leftDir));
+        }
+    }
+    cache.modelForward = forward.Length() > 1e-4f ? forward.Normalized()
+                                                  : Core::Vec3{0.0f, 0.0f, -1.0f};
+
+    // 脚チェーンを名前パターンで検出する（左右ごと）。
+    cache.legs.clear();
+    const auto kindOf = [](const std::string& name) {
+        const std::string text = NormalizeBoneName(name, false);
+        if (text.find("twist") != std::string::npos) {
+            return 0;
+        }
+        if (text.find("upperleg") != std::string::npos ||
+            text.find("upleg") != std::string::npos ||
+            text.find("thigh") != std::string::npos) {
+            return 1; // 根
+        }
+        if (text.find("lowerleg") != std::string::npos ||
+            text.find("shin") != std::string::npos ||
+            text.find("calf") != std::string::npos ||
+            text.find("leg") != std::string::npos) {
+            return 2; // 中間（Mixamoの "LeftLeg" 等も含む。根は先に判定済み）
+        }
+        if (text.find("foot") != std::string::npos ||
+            text.find("ankle") != std::string::npos) {
+            return 3; // 先端
+        }
+        return 0;
+    };
+    const std::size_t boneCount = skeleton.bones.size();
+    std::vector<std::vector<int>> children(boneCount);
+    for (std::size_t i = 0; i < boneCount; ++i) {
+        const int parent = skeleton.bones[i].parent;
+        if (parent >= 0 && parent < static_cast<int>(boneCount)) {
+            children[parent].push_back(static_cast<int>(i));
+        }
+    }
+    // 子孫の中で最初に見つかる指定種別のボーン（浅い順）。
+    const auto findDescendant = [&](int from, int kind, int side) {
+        std::vector<int> stack = children[from];
+        std::set<int> visited;
+        while (!stack.empty()) {
+            const int bone = stack.back();
+            stack.pop_back();
+            if (visited.count(bone) > 0) {
+                continue;
+            }
+            visited.insert(bone);
+            if (kindOf(skeleton.bones[bone].name) == kind &&
+                (side == 0 || BoneSide(skeleton.bones[bone].name) == side ||
+                 BoneSide(skeleton.bones[bone].name) == 0)) {
+                return bone;
+            }
+            for (const int child : children[bone]) {
+                stack.push_back(child);
+            }
+        }
+        return -1;
+    };
+    for (std::size_t i = 0; i < boneCount; ++i) {
+        if (kindOf(skeleton.bones[i].name) != 1) {
+            continue;
+        }
+        const int side = BoneSide(skeleton.bones[i].name);
+        const int mid = findDescendant(static_cast<int>(i), 2, side);
+        if (mid < 0) {
+            continue;
+        }
+        const int end = findDescendant(mid, 3, side);
+        if (end < 0) {
+            continue;
+        }
+        State::IkCache::LegChain leg;
+        leg.root = static_cast<int>(i);
+        leg.mid = mid;
+        leg.end = end;
+        // 足ボーンの高さ: 足とその子孫（つま先等）の最も低いバインド位置との差。
+        float minY = Mat4TranslationOf(skeleton.bones[end].bindWorld).y;
+        std::vector<int> stack{end};
+        std::set<int> visited;
+        while (!stack.empty()) {
+            const int bone = stack.back();
+            stack.pop_back();
+            if (visited.count(bone) > 0) {
+                continue;
+            }
+            visited.insert(bone);
+            minY = std::min(minY, Mat4TranslationOf(skeleton.bones[bone].bindWorld).y);
+            for (const int child : children[bone]) {
+                stack.push_back(child);
+            }
+        }
+        leg.autoOffset =
+            std::max(Mat4TranslationOf(skeleton.bones[end].bindWorld).y - minY, 0.0f);
+        leg.legLength =
+            (Mat4TranslationOf(skeleton.bones[mid].bindWorld) -
+             Mat4TranslationOf(skeleton.bones[static_cast<int>(i)].bindWorld))
+                .Length() +
+            (Mat4TranslationOf(skeleton.bones[end].bindWorld) -
+             Mat4TranslationOf(skeleton.bones[mid].bindWorld))
+                .Length();
+        cache.legs.push_back(leg);
+    }
+}
+
+void AnimationSystem::ApplyIk(State& state, const AnimatorComponent& animator,
+                              const Entity& entity, const ModelSkeleton& skeleton,
+                              const Core::Mat4& entityWorld, const Scene* scene,
+                              std::vector<BonePose>& pose) const {
+    if (!scene || skeleton.bones.empty() || pose.size() != skeleton.bones.size()) {
+        return;
+    }
+    // 有効なIKがあるか（実行時上書きを含む）。
+    const bool lookAtEnabled = state.lookAtOverrideActive ? state.lookAtOverrideEnabled
+                                                          : animator.lookAtEnabled;
+    const std::string lookAtTargetName = state.lookAtOverrideActive
+                                             ? state.lookAtTargetOverride
+                                             : animator.lookAtTargetName;
+    const float lookAtWeight = state.lookAtWeightOverride >= 0.0f
+                                   ? state.lookAtWeightOverride
+                                   : animator.lookAtWeight;
+    const bool footIkEnabled = state.footIkOverride >= 0 ? state.footIkOverride == 1
+                                                         : animator.footIkEnabled;
+    bool hasChains = false;
+    for (const IkChain& chain : animator.ikChains) {
+        if (chain.enabled && !chain.targetName.empty()) {
+            hasChains = true;
+            break;
+        }
+    }
+    const bool lookAtActive = lookAtEnabled && !lookAtTargetName.empty() && lookAtWeight > 0.0f;
+    if (!lookAtActive && !footIkEnabled && !hasChains) {
+        return;
+    }
+    if (state.ikCache.skeleton != &skeleton) {
+        BuildIkCache(state, skeleton);
+    }
+    const State::IkCache& cache = state.ikCache;
+
+    std::vector<Core::Mat4> worlds;
+    ComputeBoneWorlds(skeleton, pose, worlds);
+
+    // エンティティのスケールと上方向（ワールド）。
+    float entityScale = 0.0f;
+    for (int r = 0; r < 3; ++r) {
+        entityScale += Core::Vec3{entityWorld.m[r][0], entityWorld.m[r][1],
+                                  entityWorld.m[r][2]}
+                           .Length();
+    }
+    entityScale /= 3.0f;
+    if (entityScale <= 0.0f || !std::isfinite(entityScale)) {
+        entityScale = 1.0f;
+    }
+    const Core::Mat4 inverseEntityWorld = Core::Mat4Inverse(entityWorld);
+    const Core::Vec3 entityUp =
+        Core::Mat4TransformDirection(entityWorld, {0.0f, 1.0f, 0.0f}).Normalized();
+    const auto boneWorldPos = [&](int bone) {
+        return Core::Mat4TransformPoint(entityWorld, Mat4TranslationOf(worlds[bone]));
+    };
+    const auto toModelPoint = [&](Core::Vec3 worldPoint) {
+        return Core::Mat4TransformPoint(inverseEntityWorld, worldPoint);
+    };
+    const auto toModelDirection = [&](Core::Vec3 worldDirection) {
+        return Core::Mat4TransformDirection(inverseEntityWorld, worldDirection).Normalized();
+    };
+
+    // ---- 足IK（骨盤調整で頭の位置が変わるため視線IKより先に行う） ----
+    if (footIkEnabled && !cache.legs.empty()) {
+        struct FootTarget {
+            bool hasHit = false;
+            Core::Vec3 targetWorld{}; // 足ボーンの目標位置（ワールド）
+            Core::Vec3 normal{0.0f, 1.0f, 0.0f};
+            float delta = 0.0f; // アニメーション位置からの高さ変化
+        };
+        std::vector<FootTarget> targets(cache.legs.size());
+        const float rayLength = std::max(animator.footRayLength, 0.0f);
+        for (std::size_t i = 0; i < cache.legs.size(); ++i) {
+            const State::IkCache::LegChain& leg = cache.legs[i];
+            const Core::Vec3 footPos = boneWorldPos(leg.end);
+            const Core::Vec3 origin = footPos + entityUp * (rayLength * 0.5f);
+            RaycastHit hit;
+            if (!scene->Raycast(origin, entityUp * -1.0f, rayLength, entity.id, hit)) {
+                continue;
+            }
+            const float offset = animator.footHeightOffset > 0.0f
+                                     ? animator.footHeightOffset
+                                     : leg.autoOffset;
+            targets[i].normal = hit.normal;
+            targets[i].targetWorld = hit.point + entityUp * (offset * entityScale);
+            targets[i].delta = Core::Vec3Dot(targets[i].targetWorld - footPos, entityUp);
+            // 足が地面から大きく浮いている間（ジャンプ・ダンスの足上げ等）は
+            // 接地していないものとしてIKを適用しない（骨盤が沈みすぎるのを防ぐ）。
+            const float liftThreshold = leg.legLength * entityScale * 0.5f;
+            targets[i].hasHit = targets[i].delta >= -liftThreshold;
+        }
+        // 骨盤調整: 低い方の足に合わせて骨盤を下げる（上げはしない）。
+        if (animator.footPelvisAdjust && cache.hipsBone >= 0) {
+            float shift = 0.0f;
+            bool anyHit = false;
+            for (const FootTarget& target : targets) {
+                if (target.hasHit) {
+                    shift = anyHit ? std::min(shift, target.delta) : target.delta;
+                    anyHit = true;
+                }
+            }
+            if (anyHit) {
+                shift = std::clamp(shift, -rayLength, 0.0f);
+                if (shift < -1e-6f) {
+                    const int hips = cache.hipsBone;
+                    const Core::Vec3 newHipsPos =
+                        boneWorldPos(hips) + entityUp * shift;
+                    Core::Mat4 desiredWorld = Mat4RotationOf(worlds[hips]);
+                    const Core::Vec3 modelPos = toModelPoint(newHipsPos);
+                    desiredWorld.m[3][0] = modelPos.x;
+                    desiredWorld.m[3][1] = modelPos.y;
+                    desiredWorld.m[3][2] = modelPos.z;
+                    const int parent = skeleton.bones[hips].parent;
+                    pose[hips].local =
+                        parent >= 0
+                            ? Core::Mat4Multiply(desiredWorld,
+                                                 Core::Mat4Inverse(worlds[parent]))
+                            : desiredWorld;
+                    ComputeBoneWorlds(skeleton, pose, worlds);
+                }
+            }
+        }
+        // 各脚を解く。
+        for (std::size_t i = 0; i < cache.legs.size(); ++i) {
+            if (!targets[i].hasHit) {
+                continue;
+            }
+            const State::IkCache::LegChain& leg = cache.legs[i];
+            // ポール方向: 骨盤の正面を基本に、現在の膝の膨らみを混ぜる。
+            Core::Vec3 pole = cache.hipsBone >= 0
+                                  ? BoneDirectionModel(skeleton, worlds, cache.hipsBone,
+                                                       cache.modelForward)
+                                  : cache.modelForward;
+            const Core::Vec3 rootPos = Mat4TranslationOf(worlds[leg.root]);
+            const Core::Vec3 midPos = Mat4TranslationOf(worlds[leg.mid]);
+            const Core::Vec3 endPos = Mat4TranslationOf(worlds[leg.end]);
+            const Core::Vec3 rootToEnd = endPos - rootPos;
+            const float lineLength = rootToEnd.Length();
+            if (lineLength > 1e-6f) {
+                const Core::Vec3 dir = rootToEnd * (1.0f / lineLength);
+                const Core::Vec3 kneePerp =
+                    (midPos - rootPos) - dir * Core::Vec3Dot(midPos - rootPos, dir);
+                if (kneePerp.Length() > 0.005f) {
+                    pole = (pole + kneePerp.Normalized()).Normalized();
+                }
+            }
+            SolveTwoBoneIk(skeleton, pose, worlds, leg.root, leg.mid, leg.end,
+                           toModelPoint(targets[i].targetWorld), pole, 1.0f);
+            // 足首の向きを地面の法線に合わせる（足の上方向を法線へ回す）。
+            const Core::Vec3 footUpModel =
+                BoneDirectionModel(skeleton, worlds, leg.end, {0.0f, 1.0f, 0.0f});
+            const Core::Vec3 normalModel = toModelDirection(targets[i].normal);
+            float applied = 0.0f;
+            const Core::Quat align = SwingToward(footUpModel, normalModel, kPi, applied);
+            if (applied > 1e-6f) {
+                ApplyModelSwing(skeleton, pose, worlds, leg.end, align);
+            }
+        }
+    }
+
+    // ---- 視線IK（胸→首→頭の順に回転を配分する） ----
+    if (lookAtActive) {
+        const Entity* target = scene->FindEntityByName(lookAtTargetName);
+        if (target && target->id != entity.id) {
+            const Core::Vec3 targetWorld = scene->GetWorldPosition(*target);
+            struct LookBone {
+                int bone;
+                float share;
+            };
+            std::vector<LookBone> chain;
+            if (cache.chestBone >= 0) {
+                chain.push_back({cache.chestBone, std::max(animator.lookAtChestWeight, 0.0f)});
+            }
+            if (cache.neckBone >= 0) {
+                chain.push_back({cache.neckBone, std::max(animator.lookAtNeckWeight, 0.0f)});
+            }
+            if (cache.headBone >= 0) {
+                chain.push_back({cache.headBone, std::max(animator.lookAtHeadWeight, 0.0f)});
+            }
+            if (!chain.empty()) {
+                float shareSum = 0.0f;
+                for (const LookBone& item : chain) {
+                    shareSum += item.share;
+                }
+                if (shareSum <= 0.0f) {
+                    for (LookBone& item : chain) {
+                        item.share = 1.0f;
+                    }
+                    shareSum = static_cast<float>(chain.size());
+                }
+                const auto forwardWorld = [&](int bone) {
+                    const Core::Vec3 modelForward =
+                        BoneDirectionModel(skeleton, worlds, bone, cache.modelForward);
+                    return Core::Mat4TransformDirection(entityWorld, modelForward)
+                        .Normalized();
+                };
+                const auto upWorld = [&](int bone) {
+                    const Core::Vec3 modelUp =
+                        BoneDirectionModel(skeleton, worlds, bone, {0.0f, 1.0f, 0.0f});
+                    return Core::Mat4TransformDirection(entityWorld, modelUp).Normalized();
+                };
+                const int lastBone = chain.back().bone;
+                const Core::Vec3 headForward = forwardWorld(lastBone);
+                const Core::Vec3 desiredFromHead =
+                    (targetWorld - boneWorldPos(lastBone)).Normalized();
+                const float maxAngle =
+                    std::clamp(animator.lookAtMaxAngle, 0.0f, 180.0f) * (kPi / 180.0f);
+                const float clampedAngle =
+                    std::min(AngleBetween(headForward, desiredFromHead), maxAngle) *
+                    std::clamp(lookAtWeight, 0.0f, 1.0f);
+                float turned = 0.0f;
+                for (std::size_t i = 0; i < chain.size(); ++i) {
+                    const int bone = chain[i].bone;
+                    const Core::Vec3 forward = forwardWorld(bone);
+                    const Core::Vec3 desired =
+                        (targetWorld - boneWorldPos(bone)).Normalized();
+                    if (desired.Length() <= 0.0f) {
+                        continue;
+                    }
+                    const bool isLast = i + 1 == chain.size();
+                    const float budget = isLast
+                                             ? std::max(clampedAngle - turned, 0.0f)
+                                             : (chain[i].share / shareSum) * clampedAngle;
+                    float applied = 0.0f;
+                    const Core::Quat swing = LookAtSwing(forward, upWorld(bone), desired,
+                                                         entityUp, budget, applied);
+                    if (applied <= 1e-6f) {
+                        continue;
+                    }
+                    ApplyWorldSwing(skeleton, pose, worlds, bone, swing, entityWorld);
+                    turned += applied;
+                }
+            }
+        }
+    }
+
+    // ---- 汎用2ボーンIKチェーン ----
+    for (const IkChain& chain : animator.ikChains) {
+        if (!chain.enabled || chain.targetName.empty()) {
+            continue;
+        }
+        float weight = chain.weight;
+        const auto overrideIt = state.ikChainWeightOverrides.find(chain.rootBoneName);
+        if (overrideIt != state.ikChainWeightOverrides.end()) {
+            weight = overrideIt->second;
+        }
+        if (weight <= 0.0f) {
+            continue;
+        }
+        const int root = FindBoneByName(skeleton, chain.rootBoneName);
+        const int mid = FindBoneByName(skeleton, chain.midBoneName);
+        const int end = FindBoneByName(skeleton, chain.endBoneName);
+        if (root < 0 || mid < 0 || end < 0 || root == mid || mid == end || root == end) {
+            continue;
+        }
+        if (!IsBoneAncestor(skeleton, mid, root) || !IsBoneAncestor(skeleton, end, mid)) {
+            continue; // 親子関係がチェーンになっていない
+        }
+        const Entity* target = scene->FindEntityByName(chain.targetName);
+        if (!target || target->id == entity.id) {
+            continue;
+        }
+        const Core::Vec3 targetModel = toModelPoint(scene->GetWorldPosition(*target));
+        // ポール方向は現在の mid 位置から推定する（退化時はモデルの正面）。
+        const Core::Vec3 rootPos = Mat4TranslationOf(worlds[root]);
+        const Core::Vec3 midPos = Mat4TranslationOf(worlds[mid]);
+        const Core::Vec3 endPos = Mat4TranslationOf(worlds[end]);
+        Core::Vec3 pole = cache.modelForward;
+        const Core::Vec3 rootToEnd = endPos - rootPos;
+        const float lineLength = rootToEnd.Length();
+        if (lineLength > 1e-6f) {
+            const Core::Vec3 dir = rootToEnd * (1.0f / lineLength);
+            const Core::Vec3 perp =
+                (midPos - rootPos) - dir * Core::Vec3Dot(midPos - rootPos, dir);
+            if (perp.Length() > 1e-4f) {
+                pole = perp.Normalized();
+            }
+        }
+        SolveTwoBoneIk(skeleton, pose, worlds, root, mid, end, targetModel, pole, weight);
     }
 }
 

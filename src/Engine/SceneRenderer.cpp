@@ -752,7 +752,7 @@ int SceneRenderer::SubMeshAlphaMode(Mesh::SubMesh& subMesh, Graphics::Texture& f
 bool SceneRenderer::PrepareSkinning(const Entity& entity, const Mesh& mesh,
                                     const Core::Mat4& entityWorld,
                                     const AnimationSystem* animation,
-                                    SkinningData& out) const {
+                                    SkinningData& out, const Scene* scene) const {
     if (!mesh.skinned) {
         return false;
     }
@@ -770,9 +770,9 @@ bool SceneRenderer::PrepareSkinning(const Entity& entity, const Mesh& mesh,
         time = animation->GetTime(entity.id);
         blinkWeight = animation->GetBlinkWeight(entity.id);
         scriptWeights = animation->GetBlendWeights(entity.id);
-        // クリップ再生・クロスフェード込みのパレット計算。
+        // クリップ再生・クロスフェード・IK込みのパレット計算。
         animation->ComputePalettes(entity, mesh.skeleton, entityWorld, out.palettes,
-                                   out.normalPalettes);
+                                   out.normalPalettes, scene);
     } else {
         ComputeBonePalettes(mesh.skeleton, animator, time, out.palettes, out.normalPalettes);
     }
@@ -1284,7 +1284,8 @@ void SceneRenderer::Render(const Scene& scene, const Core::Mat4& view,
         }
         SkinningData skinning;
         const Core::Mat4 entityWorld = scene.GetWorldMatrix(entity);
-        const bool hasSkinning = PrepareSkinning(entity, *mesh, entityWorld, animation, skinning);
+        const bool hasSkinning =
+            PrepareSkinning(entity, *mesh, entityWorld, animation, skinning, &scene);
         DrawMesh(*mesh, entityWorld, viewProjection, *texture,
                  entity.meshRenderer->color, entity.meshRenderer->uvRepeat,
                  D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST, useSubMeshTextures, transparentPass,
@@ -1373,8 +1374,8 @@ void SceneRenderer::Render(const Scene& scene, const Core::Mat4& view,
                 OutlineItem item;
                 item.mesh = mesh;
                 item.world = scene.GetWorldMatrix(entity);
-                item.hasSkinning =
-                    PrepareSkinning(entity, *mesh, item.world, animation, item.skinning);
+                item.hasSkinning = PrepareSkinning(entity, *mesh, item.world, animation,
+                                                   item.skinning, &scene);
                 item.texture = &m_whiteTexture;
                 if (entity.meshRenderer->checkerTexture) {
                     item.texture = &m_checkerTexture;

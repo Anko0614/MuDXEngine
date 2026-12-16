@@ -2709,6 +2709,89 @@ void EditorScene::DrawInspectorPanel() {
                 }
                 animator.springColliders.push_back(std::move(collider));
             }
+            // IK（視線追従・足の接地・汎用2ボーンIK）。
+            ImGui::Separator();
+            ImGui::TextUnformatted("IK");
+            const auto entityCombo = [&](const char* label, std::string& targetName) {
+                const std::string current = targetName.empty() ? "(None)" : targetName;
+                if (ImGui::BeginCombo(label, current.c_str())) {
+                    if (ImGui::Selectable("(None)", targetName.empty())) {
+                        targetName.clear();
+                    }
+                    for (const Engine::Entity& candidate : m_scene.GetEntities()) {
+                        if (candidate.id == entity->id) {
+                            continue;
+                        }
+                        if (ImGui::Selectable(candidate.name.c_str(),
+                                              candidate.name == targetName)) {
+                            targetName = candidate.name;
+                        }
+                    }
+                    ImGui::EndCombo();
+                }
+            };
+            ImGui::Checkbox("Look At Enabled", &animator.lookAtEnabled);
+            if (animator.lookAtEnabled) {
+                entityCombo("Look At Target", animator.lookAtTargetName);
+                ImGui::DragFloat("Look At Weight", &animator.lookAtWeight, 0.01f, 0.0f, 1.0f);
+                ImGui::DragFloat("Chest Weight", &animator.lookAtChestWeight, 0.01f, 0.0f,
+                                 1.0f);
+                ImGui::DragFloat("Neck Weight", &animator.lookAtNeckWeight, 0.01f, 0.0f, 1.0f);
+                ImGui::DragFloat("Head Weight", &animator.lookAtHeadWeight, 0.01f, 0.0f, 1.0f);
+                ImGui::DragFloat("Max Angle (deg)", &animator.lookAtMaxAngle, 1.0f, 0.0f,
+                                 180.0f);
+            }
+            ImGui::Checkbox("Foot IK Enabled", &animator.footIkEnabled);
+            if (animator.footIkEnabled) {
+                ImGui::DragFloat("Foot Ray Length", &animator.footRayLength, 0.05f, 0.0f,
+                                 100.0f);
+                ImGui::DragFloat("Foot Height Offset (0=auto)", &animator.footHeightOffset,
+                                 0.005f, 0.0f, 2.0f);
+                ImGui::Checkbox("Pelvis Adjust", &animator.footPelvisAdjust);
+            }
+            ImGui::TextUnformatted("IK Chains");
+            int removeIkChain = -1;
+            for (std::size_t i = 0; i < animator.ikChains.size(); ++i) {
+                Engine::IkChain& chain = animator.ikChains[i];
+                ImGui::PushID(static_cast<int>(6000 + i));
+                ImGui::Checkbox("##IkChainEnabled", &chain.enabled);
+                ImGui::SameLine();
+                if (ImGui::Button("X")) {
+                    removeIkChain = static_cast<int>(i);
+                }
+                ImGui::SetNextItemWidth(160.0f);
+                boneCombo("Root Bone", chain.rootBoneName);
+                ImGui::SetNextItemWidth(160.0f);
+                boneCombo("Mid Bone", chain.midBoneName);
+                ImGui::SetNextItemWidth(160.0f);
+                boneCombo("End Bone", chain.endBoneName);
+                entityCombo("Target", chain.targetName);
+                ImGui::DragFloat("Weight", &chain.weight, 0.01f, 0.0f, 1.0f);
+                ImGui::Separator();
+                ImGui::PopID();
+            }
+            if (removeIkChain >= 0) {
+                animator.ikChains.erase(animator.ikChains.begin() + removeIkChain);
+            }
+            if (ImGui::Button("Add IK Chain")) {
+                Engine::IkChain chain;
+                if (skeleton) {
+                    // 腕チェーンを初期値にする（無ければ先頭ボーン）。
+                    const auto pickBone = [&](const char* name) {
+                        return skeleton->FindBone(name) >= 0 ? std::string(name)
+                                                             : std::string{};
+                    };
+                    chain.rootBoneName = pickBone("UpperArm.L");
+                    chain.midBoneName = pickBone("LowerArm.L");
+                    chain.endBoneName = pickBone("Hand.L");
+                    if (chain.rootBoneName.empty() && !skeleton->bones.empty()) {
+                        chain.rootBoneName = skeleton->bones[0].name;
+                        chain.midBoneName = skeleton->bones[0].name;
+                        chain.endBoneName = skeleton->bones[0].name;
+                    }
+                }
+                animator.ikChains.push_back(std::move(chain));
+            }
             ImGui::TextUnformatted("Blend shapes: Entity.SetBlendShape from C#");
             if (ImGui::Button("Remove Animator")) {
                 entity->animator.reset();

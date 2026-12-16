@@ -88,6 +88,14 @@ struct NativeApiTable {
     void (MUDX_CDECL* PlayAnimationState)(std::uint32_t, const char*);
     void (MUDX_CDECL* SetSpringEnabled)(std::uint32_t, int);
     int (MUDX_CDECL* GetSpringEnabled)(std::uint32_t);
+    void (MUDX_CDECL* SetLookAtTarget)(std::uint32_t, const char*);
+    void (MUDX_CDECL* ClearLookAtTarget)(std::uint32_t);
+    void (MUDX_CDECL* SetLookAtWeight)(std::uint32_t, float);
+    float (MUDX_CDECL* GetLookAtWeight)(std::uint32_t);
+    void (MUDX_CDECL* SetFootIkEnabled)(std::uint32_t, int);
+    int (MUDX_CDECL* GetFootIkEnabled)(std::uint32_t);
+    void (MUDX_CDECL* SetIkChainWeight)(std::uint32_t, const char*, float);
+    float (MUDX_CDECL* GetIkChainWeight)(std::uint32_t, const char*);
 };
 
 // ネイティブAPIが参照する実行中コンテキスト（単一スレッドのゲームループ前提）。
@@ -452,6 +460,83 @@ int MUDX_CDECL NativeGetSpringEnabled(std::uint32_t id) {
     return g_context.animation->IsSpringEnabled(id) ? 1 : 0;
 }
 
+void MUDX_CDECL NativeSetLookAtTarget(std::uint32_t id, const char* entityName) {
+    Entity* entity = ResolveEntity(id);
+    if (!entity || !entityName || !g_context.animation) {
+        return;
+    }
+    if (!entity->animator) {
+        entity->animator = AnimatorComponent{};
+    }
+    g_context.animation->SetLookAtTarget(id, entityName);
+}
+
+void MUDX_CDECL NativeClearLookAtTarget(std::uint32_t id) {
+    Entity* entity = ResolveEntity(id);
+    if (!entity || !g_context.animation) {
+        return;
+    }
+    if (!entity->animator) {
+        entity->animator = AnimatorComponent{};
+    }
+    g_context.animation->ClearLookAtTarget(id);
+}
+
+void MUDX_CDECL NativeSetLookAtWeight(std::uint32_t id, float weight) {
+    Entity* entity = ResolveEntity(id);
+    if (!entity || !g_context.animation) {
+        return;
+    }
+    if (!entity->animator) {
+        entity->animator = AnimatorComponent{};
+    }
+    g_context.animation->SetLookAtWeight(id, weight);
+}
+
+float MUDX_CDECL NativeGetLookAtWeight(std::uint32_t id) {
+    if (!ResolveEntity(id) || !g_context.animation) {
+        return 1.0f;
+    }
+    return g_context.animation->GetLookAtWeight(id);
+}
+
+void MUDX_CDECL NativeSetFootIkEnabled(std::uint32_t id, int enabled) {
+    Entity* entity = ResolveEntity(id);
+    if (!entity || !g_context.animation) {
+        return;
+    }
+    if (!entity->animator) {
+        entity->animator = AnimatorComponent{};
+    }
+    g_context.animation->SetFootIkEnabled(id, enabled != 0);
+}
+
+int MUDX_CDECL NativeGetFootIkEnabled(std::uint32_t id) {
+    if (!ResolveEntity(id) || !g_context.animation) {
+        return 0;
+    }
+    return g_context.animation->IsFootIkEnabled(id) ? 1 : 0;
+}
+
+void MUDX_CDECL NativeSetIkChainWeight(std::uint32_t id, const char* rootBoneName,
+                                       float weight) {
+    Entity* entity = ResolveEntity(id);
+    if (!entity || !rootBoneName || !g_context.animation) {
+        return;
+    }
+    if (!entity->animator) {
+        entity->animator = AnimatorComponent{};
+    }
+    g_context.animation->SetIkChainWeight(id, rootBoneName, weight);
+}
+
+float MUDX_CDECL NativeGetIkChainWeight(std::uint32_t id, const char* rootBoneName) {
+    if (!ResolveEntity(id) || !rootBoneName || !g_context.animation) {
+        return 0.0f;
+    }
+    return g_context.animation->GetIkChainWeight(id, rootBoneName);
+}
+
 void MUDX_CDECL NativeLoadScene(const char* path) {
     if (g_context.pendingSceneLoad && g_context.hasPendingSceneLoad) {
         *g_context.pendingSceneLoad = path ? path : "";
@@ -513,6 +598,14 @@ NativeApiTable MakeNativeApiTable() {
     table.PlayAnimationState = &NativePlayAnimationState;
     table.SetSpringEnabled = &NativeSetSpringEnabled;
     table.GetSpringEnabled = &NativeGetSpringEnabled;
+    table.SetLookAtTarget = &NativeSetLookAtTarget;
+    table.ClearLookAtTarget = &NativeClearLookAtTarget;
+    table.SetLookAtWeight = &NativeSetLookAtWeight;
+    table.GetLookAtWeight = &NativeGetLookAtWeight;
+    table.SetFootIkEnabled = &NativeSetFootIkEnabled;
+    table.GetFootIkEnabled = &NativeGetFootIkEnabled;
+    table.SetIkChainWeight = &NativeSetIkChainWeight;
+    table.GetIkChainWeight = &NativeGetIkChainWeight;
     return table;
 }
 

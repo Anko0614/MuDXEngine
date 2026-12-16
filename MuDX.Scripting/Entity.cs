@@ -116,6 +116,33 @@ public sealed class Entity : IEquatable<Entity>
         set => Native.SetSpringEnabled(Id, value);
     }
 
+    /// <summary>視線IKの対象エンティティを設定する（Animatorが無ければ追加される）。</summary>
+    public void SetLookAtTarget(string entityName) => Native.SetLookAtTarget(Id, entityName);
+
+    /// <summary>視線IKを解除する。</summary>
+    public void ClearLookAtTarget() => Native.ClearLookAtTarget(Id);
+
+    /// <summary>視線IKの効き具合（0〜1）。</summary>
+    public float LookAtWeight
+    {
+        get => Native.GetLookAtWeight(Id);
+        set => Native.SetLookAtWeight(Id, value);
+    }
+
+    /// <summary>足IK（地面への接地）の有効/無効。</summary>
+    public bool FootIkEnabled
+    {
+        get => Native.GetFootIkEnabled(Id);
+        set => Native.SetFootIkEnabled(Id, value);
+    }
+
+    /// <summary>汎用IKチェーンのウェイトを設定する（根ボーン名で指定、0〜1）。</summary>
+    public void SetIkChainWeight(string rootBoneName, float weight) =>
+        Native.SetIkChainWeight(Id, rootBoneName, weight);
+
+    /// <summary>汎用IKチェーンのウェイトを取得する（未定義は0）。</summary>
+    public float GetIkChainWeight(string rootBoneName) => Native.GetIkChainWeight(Id, rootBoneName);
+
     /// <summary>テキスト表示の文字列（TextRenderer）。コンポーネントが無ければ追加される。</summary>
     public string Text
     {
