@@ -1,0 +1,7 @@
+{
+  "name": "ExplorationGame",
+  "startScene": "scenes/title.json",
+  "version": 1,
+  "windowHeight": 720,
+  "windowWidth": 1280
+}

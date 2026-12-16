@@ -89,6 +89,9 @@ public:
     // このフレームのマウス移動量（ピクセル）。Raw Input が使える場合は
     // そちらを優先し、Windows のポインタ加速の影響を受けない。
     Core::Vec2 GetMouseDelta() const;
+    // 固定タイムステップ用のマウス移動量。ステップが走るまで持ち越され、
+    // 最初のステップで消費される（スクリプトのカメラ操作用）。
+    Core::Vec2 GetMouseDeltaStep() const;
     // このフレームのホイール回転量（ノッチ単位。手前に回すと負）。
     float GetMouseWheelDelta() const;
 
@@ -132,6 +135,7 @@ private:
     Core::Vec2 m_pendingRawDelta{};   // WM_INPUT（Raw Input）から蓄積した移動量
     bool m_rawSeen = false;           // 蓄積中に Raw Input の移動があったか
     Core::Vec2 m_frameMouseDelta{};
+    Core::Vec2 m_stepMouseDelta{}; // ステップ用（持ち越しあり、消費でゼロになる）
     float m_pendingWheel = 0.0f;
     float m_frameWheel = 0.0f;
 };

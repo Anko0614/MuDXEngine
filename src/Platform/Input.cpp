@@ -99,6 +99,9 @@ void Input::BeginFrame() {
 
     // Raw Input の移動量があればそちらを優先する（ポインタ加速なし）。
     m_frameMouseDelta = m_rawSeen ? m_pendingRawDelta : m_pendingMouseDelta;
+    // ステップ用は、ステップが走るまで持ち越して蓄積する。
+    m_stepMouseDelta.x += m_frameMouseDelta.x;
+    m_stepMouseDelta.y += m_frameMouseDelta.y;
     m_pendingMouseDelta = {};
     m_pendingRawDelta = {};
     m_rawSeen = false;
@@ -110,6 +113,7 @@ void Input::BeginFrame() {
 void Input::ConsumeStepEdges() {
     std::memset(m_stepPressed, 0, sizeof(m_stepPressed));
     std::memset(m_stepReleased, 0, sizeof(m_stepReleased));
+    m_stepMouseDelta = {};
 }
 
 int Input::KeyToVirtualKey(Key key) {
@@ -317,6 +321,10 @@ Core::Vec2 Input::GetMousePosition() const {
 
 Core::Vec2 Input::GetMouseDelta() const {
     return m_frameMouseDelta;
+}
+
+Core::Vec2 Input::GetMouseDeltaStep() const {
+    return m_stepMouseDelta;
 }
 
 float Input::GetMouseWheelDelta() const {
