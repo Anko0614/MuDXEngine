@@ -34,6 +34,29 @@ Json Vec2ToJson(Core::Vec2 v) {
     return Json::array({v.x, v.y});
 }
 
+// 型が合わない値で例外にならないよう、型を確認してから読む（手書きJSON対策）。
+float FloatFromJson(const Json& json, const char* key, float fallback) {
+    if (!json.is_object() || !json.contains(key) || !json[key].is_number()) {
+        return fallback;
+    }
+    const float value = json[key].get<float>();
+    return std::isfinite(value) ? value : fallback;
+}
+
+bool BoolFromJson(const Json& json, const char* key, bool fallback) {
+    if (!json.is_object() || !json.contains(key) || !json[key].is_boolean()) {
+        return fallback;
+    }
+    return json[key].get<bool>();
+}
+
+std::string StringFromJson(const Json& json, const char* key, const std::string& fallback) {
+    if (!json.is_object() || !json.contains(key) || !json[key].is_string()) {
+        return fallback;
+    }
+    return json[key].get<std::string>();
+}
+
 Core::Vec2 Vec2FromJson(const Json& json, Core::Vec2 fallback) {
     if (!json.is_array() || json.size() < 2 || !json[0].is_number() || !json[1].is_number()) {
         return fallback;
@@ -95,10 +118,52 @@ ColliderShape ColliderShapeFromString(const std::string& text) {
 Entity& Scene::CreateEntity(const std::string& name, std::uint32_t parentId) {
     Entity entity;
     entity.id = m_nextId++;
+    // 名前参照（IK対象・スクリプトの名前検索）が曖昧にならないよう、
+    // 既存の名前と重なる場合は " (1)" 形式の連番を付けて一意にする。
     entity.name = name;
+    if (FindEntityByName(entity.name)) {
+        for (int suffix = 1;; ++suffix) {
+            const std::string candidate = name + " (" + std::to_string(suffix) + ")";
+            if (!FindEntityByName(candidate)) {
+                entity.name = candidate;
+                break;
+            }
+        }
+    }
     entity.parentId = parentId;
     m_entities.push_back(std::move(entity));
     return m_entities.back();
+}
+
+// エンティティ名を変更し、名前で参照しているIK対象を追随させる。
+// 参照は「最初に一致したエンティティ」へ解決されるため、改名対象が
+// その解決先である場合だけ参照を書き換える（同名が複数ある場合に、
+// 別の同名エンティティへの参照を誤って付け替えないため）。
+void Scene::RenameEntity(std::uint32_t id, const std::string& newName) {
+    Entity* entity = FindEntity(id);
+    if (!entity || entity->name == newName) {
+        return;
+    }
+    const std::string oldName = entity->name;
+    const Entity* resolved = FindEntityByName(oldName);
+    const bool followsReferences = resolved && resolved->id == id;
+    entity->name = newName;
+    if (!followsReferences) {
+        return;
+    }
+    for (Entity& other : m_entities) {
+        if (!other.animator) {
+            continue;
+        }
+        if (other.animator->lookAtTargetName == oldName) {
+            other.animator->lookAtTargetName = newName;
+        }
+        for (IkChain& chain : other.animator->ikChains) {
+            if (chain.targetName == oldName) {
+                chain.targetName = newName;
+            }
+        }
+    }
 }
 
 std::uint32_t Scene::DuplicateEntity(std::uint32_t id) {
@@ -134,6 +199,61 @@ std::uint32_t Scene::DuplicateEntity(std::uint32_t id) {
         copy.id = mapId(sourceId);
         copy.parentId = mapId(copy.parentId);
         copies.push_back(std::move(copy));
+    }
+    // 複製側の名前を一意にする。同名のままだと名前参照（IK対象等）が
+    // 元のエンティティへ解決されてしまい、複製側を指せなくなるため。
+    for (Entity& copy : copies) {
+        const auto nameTaken = [&](const std::string& candidate) {
+            if (FindEntityByName(candidate)) {
+                return true;
+            }
+            for (const Entity& other : copies) {
+                if (&other != &copy && other.name == candidate) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        if (nameTaken(copy.name)) {
+            const std::string baseName = copy.name;
+            for (int suffix = 1;; ++suffix) {
+                const std::string candidate = baseName + " (" + std::to_string(suffix) + ")";
+                if (!nameTaken(candidate)) {
+                    copy.name = candidate;
+                    break;
+                }
+            }
+        }
+    }
+    // 複製サブツリー内のエンティティを指していたIK対象を、複製側へ張り替える。
+    // 参照名は複製前のシーンで解決し、その解決先が複製対象に含まれる場合だけ張り替える。
+    const auto remapTargetName = [&](std::string& targetName) {
+        if (targetName.empty()) {
+            return;
+        }
+        const Entity* resolved = FindEntityByName(targetName);
+        if (!resolved) {
+            return;
+        }
+        const std::uint32_t mappedId = mapId(resolved->id);
+        if (mappedId == resolved->id) {
+            return; // 複製対象外への参照はそのまま
+        }
+        for (const Entity& copy : copies) {
+            if (copy.id == mappedId) {
+                targetName = copy.name;
+                return;
+            }
+        }
+    };
+    for (Entity& copy : copies) {
+        if (!copy.animator) {
+            continue;
+        }
+        remapTargetName(copy.animator->lookAtTargetName);
+        for (IkChain& chain : copy.animator->ikChains) {
+            remapTargetName(chain.targetName);
+        }
     }
     const std::uint32_t newRootId = mapId(id);
     for (Entity& copy : copies) {
@@ -240,11 +360,15 @@ void Scene::SetWorldPosition(Entity& entity, Core::Vec3 worldPosition) {
 
 bool Scene::IsDescendantOf(std::uint32_t id, std::uint32_t ancestorId) const {
     const Entity* current = FindEntity(id);
-    while (current && current->parentId != 0) {
+    // 循環した親子関係（手書きJSON等）でも無限ループにならないよう、
+    // 辿る回数をエンティティ数で打ち切る。
+    std::size_t remaining = m_entities.size() + 1;
+    while (current && current->parentId != 0 && remaining > 0) {
         if (current->parentId == ancestorId) {
             return true;
         }
         current = FindEntity(current->parentId);
+        --remaining;
     }
     return false;
 }
@@ -343,9 +467,8 @@ struct ColliderGeometry {
     bool isValid = true; // 非有限値を含む場合は判定から外す
 };
 
-ColliderGeometry ComputeColliderGeometry(const Scene& scene, const Entity& entity) {
+ColliderGeometry ComputeColliderGeometry(const Entity& entity, const Core::Mat4& world) {
     ColliderGeometry result;
-    const Core::Mat4 world = scene.GetWorldMatrix(entity);
     result.center = Core::Mat4TransformPoint(world, entity.collider->offset);
     const Core::Vec3 scale{
         Core::Vec3{world.m[0][0], world.m[0][1], world.m[0][2]}.Length(),
@@ -375,7 +498,7 @@ WorldCollider MakeWorldCollider(Scene& scene, Entity& entity,
     WorldCollider result;
     result.entity = &entity;
     result.body = FindBody(scene, entity);
-    const ColliderGeometry geometry = ComputeColliderGeometry(scene, entity);
+    const ColliderGeometry geometry = ComputeColliderGeometry(entity, scene.GetWorldMatrix(entity));
     result.center = geometry.center;
     result.halfExtents = geometry.halfExtents;
     result.radius = geometry.radius;
@@ -506,10 +629,14 @@ void ApplyVelocityResponse(Entity& entity, Core::Vec3 outwardNormal) {
 }
 
 // レイとAABBの交差（スラブ法）。direction は正規化済み前提。
-// 交点距離と面法線を返す。始点が内部にある場合は距離0・法線は上向きとする。
+// 交点距離と面法線を返す。始点が内部にある場合はヒットしない
+// （内部から表面までの距離が定まらず、足IKが誤った高さへ引き上げられるため。
+// UnityのPhysics.Raycastと同じ扱い）。
 bool RayVsBox(Core::Vec3 origin, Core::Vec3 direction, const ColliderGeometry& box,
               float& outDistance, Core::Vec3& outNormal) {
-    float tMin = 0.0f;
+    // 進入距離の最大値から始点が内部かどうかを判定できるよう、
+    // tMin は負の値から始める（内部では全軸の進入距離が負になる）。
+    float tMin = -1e30f;
     float tMax = 1e30f;
     int hitAxis = -1;
     float hitSign = 0.0f;
@@ -542,10 +669,10 @@ bool RayVsBox(Core::Vec3 origin, Core::Vec3 direction, const ColliderGeometry& b
             return false;
         }
     }
-    if (tMax < 0.0f) {
-        return false; // ボックスはレイの後方
+    if (tMax < 0.0f || tMin < 0.0f) {
+        return false; // ボックスはレイの後方、または始点が内部
     }
-    outDistance = std::max(tMin, 0.0f);
+    outDistance = tMin;
     outNormal = hitAxis >= 0 ? AxisVector(hitAxis, hitSign) : Core::Vec3{0.0f, 1.0f, 0.0f};
     return true;
 }
@@ -561,15 +688,9 @@ bool RayVsSphere(Core::Vec3 origin, Core::Vec3 direction, const ColliderGeometry
         return false;
     }
     const float sqrtDisc = std::sqrt(discriminant);
-    float t = -b - sqrtDisc;
+    const float t = -b - sqrtDisc;
     if (t < 0.0f) {
-        t = -b + sqrtDisc; // 始点が球の内部
-        if (t < 0.0f) {
-            return false;
-        }
-        outDistance = 0.0f;
-        outNormal = direction * -1.0f;
-        return true;
+        return false; // 始点が球の内部（Boxと同じくヒットしない）
     }
     outDistance = t;
     const Core::Vec3 point = origin + direction * t;
@@ -594,15 +715,66 @@ bool Scene::Raycast(Core::Vec3 origin, Core::Vec3 direction, float maxDistance,
 
     bool found = false;
     float bestDistance = maxDistance;
+    // ワールド行列の計算をこの呼び出し内でキャッシュする。
+    // GetWorldMatrix は親を辿るたびに線形探索するため、コライダ数が多いと
+    // レイキャスト1回で O(n^2) になってしまう（足IKは毎フレーム複数回呼ぶ）。
+    std::unordered_map<std::uint32_t, const Entity*> byId;
+    byId.reserve(m_entities.size());
+    for (const Entity& entity : m_entities) {
+        byId[entity.id] = &entity;
+    }
+    std::unordered_map<std::uint32_t, Core::Mat4> worldCache;
+    const auto worldMatrixOf = [&](const Entity& entity) {
+        const auto cached = worldCache.find(entity.id);
+        if (cached != worldCache.end()) {
+            return cached->second;
+        }
+        // GetWorldMatrix と同じく、循環した親子関係ではそこで打ち切る。
+        std::vector<Core::Mat4> locals;
+        std::vector<std::uint32_t> visited;
+        const Entity* current = &entity;
+        while (current) {
+            if (std::find(visited.begin(), visited.end(), current->id) != visited.end()) {
+                break;
+            }
+            visited.push_back(current->id);
+            // 無回転の場合は三角関数を含む合成を避ける（地面コライダの大半が該当）。
+            const Core::Vec3& rotation = current->transform.rotation;
+            if (rotation.x == 0.0f && rotation.y == 0.0f && rotation.z == 0.0f) {
+                locals.push_back(Core::Mat4Multiply(
+                    Core::Mat4Scaling(current->transform.scale.x, current->transform.scale.y,
+                                      current->transform.scale.z),
+                    Core::Mat4Translation(current->transform.position.x,
+                                          current->transform.position.y,
+                                          current->transform.position.z)));
+            } else {
+                locals.push_back(Core::Mat4ComposeTRS(current->transform.position, rotation,
+                                                      current->transform.scale));
+            }
+            if (current->parentId == 0) {
+                break;
+            }
+            const auto parentIt = byId.find(current->parentId);
+            current = parentIt != byId.end() ? parentIt->second : nullptr;
+        }
+        Core::Mat4 world = Core::Mat4Identity();
+        for (auto it = locals.rbegin(); it != locals.rend(); ++it) {
+            world = Core::Mat4Multiply(*it, world);
+        }
+        worldCache[entity.id] = world;
+        return world;
+    };
     for (const Entity& entity : m_entities) {
         if (!entity.collider || entity.collider->isTrigger) {
             continue;
         }
         if (excludeEntityId != 0 &&
-            (entity.id == excludeEntityId || IsDescendantOf(entity.id, excludeEntityId))) {
-            continue; // 自分（とその子孫）のコライダは除外する
+            (entity.id == excludeEntityId || IsDescendantOf(entity.id, excludeEntityId) ||
+             IsDescendantOf(excludeEntityId, entity.id))) {
+            continue; // 自分（とその子孫・祖先）のコライダは除外する
+                      // （物理ルート＋子メッシュ構成で親のコライダへ誤ヒットしないため）
         }
-        const ColliderGeometry geometry = ComputeColliderGeometry(*this, entity);
+        const ColliderGeometry geometry = ComputeColliderGeometry(entity, worldMatrixOf(entity));
         if (!geometry.isValid) {
             continue;
         }
@@ -836,7 +1008,7 @@ void Scene::StepPhysicsSubstep(
 
 std::string Scene::Serialize() const {
     Json root;
-    root["version"] = 13;
+    root["version"] = 14;
     root["name"] = name;
     root["entities"] = Json::array();
 
@@ -972,10 +1144,13 @@ std::string Scene::Serialize() const {
                 {"lookAtNeckWeight", animator.lookAtNeckWeight},
                 {"lookAtHeadWeight", animator.lookAtHeadWeight},
                 {"lookAtMaxAngle", animator.lookAtMaxAngle},
+                {"lookAtSmoothTime", animator.lookAtSmoothTime},
                 {"footIkEnabled", animator.footIkEnabled},
                 {"footRayLength", animator.footRayLength},
                 {"footHeightOffset", animator.footHeightOffset},
                 {"footPelvisAdjust", animator.footPelvisAdjust},
+                {"footPlantHeight", animator.footPlantHeight},
+                {"footPlantSpeed", animator.footPlantSpeed},
                 {"rootMotionMode", static_cast<int>(animator.rootMotionMode)},
                 {"rootMotionKeepY", animator.rootMotionKeepY},
             };
@@ -1060,6 +1235,7 @@ std::string Scene::Serialize() const {
                         {"hasExitTime", transition.hasExitTime},
                         {"exitTime", transition.exitTime},
                         {"duration", transition.transitionDuration},
+                        {"canInterrupt", transition.canInterrupt},
                     });
                 }
                 animatorJson["transitions"] = std::move(transitions);
@@ -1318,6 +1494,9 @@ bool Scene::Deserialize(const std::string& jsonText) {
                             if (!std::isfinite(transition.transitionDuration)) {
                                 transition.transitionDuration = 0.2f;
                             }
+                            // 割り込み可否（v14以降。旧形式には無いので false）。
+                            transition.canInterrupt =
+                                BoolFromJson(transitionJson, "canInterrupt", false);
                             animator.transitions.push_back(std::move(transition));
                         }
                     }
@@ -1368,51 +1547,39 @@ bool Scene::Deserialize(const std::string& jsonText) {
                         }
                     }
                     // IK（v12以降。旧形式には無いので既定値＝無効のまま）。
-                    animator.lookAtEnabled = animatorJson.value("lookAtEnabled", false);
+                    // 型が合わない値は既定値へ落とし、シーン全体を失敗させない。
+                    animator.lookAtEnabled = BoolFromJson(animatorJson, "lookAtEnabled", false);
                     animator.lookAtTargetName =
-                        animatorJson.value("lookAtTarget", std::string{});
+                        StringFromJson(animatorJson, "lookAtTarget", std::string{});
                     animator.lookAtWeight =
-                        std::clamp(animatorJson.value("lookAtWeight", 1.0f), 0.0f, 1.0f);
+                        std::clamp(FloatFromJson(animatorJson, "lookAtWeight", 1.0f), 0.0f, 1.0f);
                     animator.lookAtChestWeight = std::clamp(
-                        animatorJson.value("lookAtChestWeight", 0.2f), 0.0f, 1.0f);
+                        FloatFromJson(animatorJson, "lookAtChestWeight", 0.2f), 0.0f, 1.0f);
                     animator.lookAtNeckWeight = std::clamp(
-                        animatorJson.value("lookAtNeckWeight", 0.3f), 0.0f, 1.0f);
+                        FloatFromJson(animatorJson, "lookAtNeckWeight", 0.3f), 0.0f, 1.0f);
                     animator.lookAtHeadWeight = std::clamp(
-                        animatorJson.value("lookAtHeadWeight", 0.5f), 0.0f, 1.0f);
+                        FloatFromJson(animatorJson, "lookAtHeadWeight", 0.5f), 0.0f, 1.0f);
                     animator.lookAtMaxAngle = std::clamp(
-                        animatorJson.value("lookAtMaxAngle", 60.0f), 0.0f, 180.0f);
-                    animator.footIkEnabled = animatorJson.value("footIkEnabled", false);
+                        FloatFromJson(animatorJson, "lookAtMaxAngle", 60.0f), 0.0f, 180.0f);
+                    // 視線平滑化と歩行足IKの閾値（v14以降。旧形式は既定値）。
+                    animator.lookAtSmoothTime = std::clamp(
+                        FloatFromJson(animatorJson, "lookAtSmoothTime", 0.15f), 0.0f, 5.0f);
+                    animator.footIkEnabled = BoolFromJson(animatorJson, "footIkEnabled", false);
                     animator.footRayLength =
-                        std::clamp(animatorJson.value("footRayLength", 1.0f), 0.0f, 100.0f);
+                        std::clamp(FloatFromJson(animatorJson, "footRayLength", 1.0f), 0.0f, 100.0f);
                     animator.footHeightOffset = std::clamp(
-                        animatorJson.value("footHeightOffset", 0.0f), -1.0f, 2.0f);
+                        FloatFromJson(animatorJson, "footHeightOffset", 0.0f), -1.0f, 2.0f);
                     animator.footPelvisAdjust =
-                        animatorJson.value("footPelvisAdjust", true);
-                    if (!std::isfinite(animator.lookAtWeight)) {
-                        animator.lookAtWeight = 1.0f;
-                    }
-                    if (!std::isfinite(animator.lookAtChestWeight)) {
-                        animator.lookAtChestWeight = 0.2f;
-                    }
-                    if (!std::isfinite(animator.lookAtNeckWeight)) {
-                        animator.lookAtNeckWeight = 0.3f;
-                    }
-                    if (!std::isfinite(animator.lookAtHeadWeight)) {
-                        animator.lookAtHeadWeight = 0.5f;
-                    }
-                    if (!std::isfinite(animator.lookAtMaxAngle)) {
-                        animator.lookAtMaxAngle = 60.0f;
-                    }
-                    if (!std::isfinite(animator.footRayLength)) {
-                        animator.footRayLength = 1.0f;
-                    }
-                    if (!std::isfinite(animator.footHeightOffset)) {
-                        animator.footHeightOffset = 0.0f;
-                    }
+                        BoolFromJson(animatorJson, "footPelvisAdjust", true);
+                    animator.footPlantHeight = std::clamp(
+                        FloatFromJson(animatorJson, "footPlantHeight", 0.15f), 0.0f, 2.0f);
+                    animator.footPlantSpeed = std::clamp(
+                        FloatFromJson(animatorJson, "footPlantSpeed", 0.5f), 0.0f, 20.0f);
                     animator.rootMotionMode = static_cast<RootMotionMode>(
-                        std::clamp(animatorJson.value("rootMotionMode", 0), 0, 2));
+                        static_cast<int>(std::clamp(
+                            FloatFromJson(animatorJson, "rootMotionMode", 0.0f), 0.0f, 2.0f)));
                     animator.rootMotionKeepY =
-                        animatorJson.value("rootMotionKeepY", true);
+                        BoolFromJson(animatorJson, "rootMotionKeepY", true);
                     if (animatorJson.contains("ikChains") &&
                         animatorJson["ikChains"].is_array()) {
                         for (const Json& chainJson : animatorJson["ikChains"]) {
@@ -1420,16 +1587,13 @@ bool Scene::Deserialize(const std::string& jsonText) {
                                 continue;
                             }
                             IkChain chain;
-                            chain.rootBoneName = chainJson.value("root", std::string{});
-                            chain.midBoneName = chainJson.value("mid", std::string{});
-                            chain.endBoneName = chainJson.value("end", std::string{});
-                            chain.targetName = chainJson.value("target", std::string{});
-                            chain.weight =
-                                std::clamp(chainJson.value("weight", 1.0f), 0.0f, 1.0f);
-                            chain.enabled = chainJson.value("enabled", true);
-                            if (!std::isfinite(chain.weight)) {
-                                continue;
-                            }
+                            chain.rootBoneName = StringFromJson(chainJson, "root", std::string{});
+                            chain.midBoneName = StringFromJson(chainJson, "mid", std::string{});
+                            chain.endBoneName = StringFromJson(chainJson, "end", std::string{});
+                            chain.targetName = StringFromJson(chainJson, "target", std::string{});
+                            chain.weight = std::clamp(
+                                FloatFromJson(chainJson, "weight", 1.0f), 0.0f, 1.0f);
+                            chain.enabled = BoolFromJson(chainJson, "enabled", true);
                             animator.ikChains.push_back(std::move(chain));
                         }
                     }

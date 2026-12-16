@@ -1833,11 +1833,11 @@ void EditorScene::DrawInspectorPanel() {
         return;
     }
 
-    // 名前。
+    // 名前。改名時は名前参照のIK対象も追随させる。
     char nameBuffer[128];
     CopyUtf8Truncated(nameBuffer, sizeof(nameBuffer), entity->name);
     if (ImGui::InputText("Name", nameBuffer, sizeof(nameBuffer))) {
-        entity->name = nameBuffer;
+        m_scene.RenameEntity(entity->id, nameBuffer);
     }
 
     // 親。
@@ -2577,6 +2577,7 @@ void EditorScene::DrawInspectorPanel() {
                 }
                 ImGui::DragFloat("Transition Duration", &transition.transitionDuration, 0.01f,
                                  0.0f, 5.0f);
+                ImGui::Checkbox("Can Interrupt", &transition.canInterrupt);
                 int removeCondition = -1;
                 for (std::size_t c = 0; c < transition.conditions.size(); ++c) {
                     Engine::TransitionCondition& condition = transition.conditions[c];
@@ -2759,10 +2760,13 @@ void EditorScene::DrawInspectorPanel() {
                         if (candidate.id == entity->id) {
                             continue;
                         }
+                        // 同名エンティティでもImGuiのIDが衝突しないようIDで区別する。
+                        ImGui::PushID(static_cast<int>(candidate.id));
                         if (ImGui::Selectable(candidate.name.c_str(),
                                               candidate.name == targetName)) {
                             targetName = candidate.name;
                         }
+                        ImGui::PopID();
                     }
                     ImGui::EndCombo();
                 }
@@ -2777,6 +2781,8 @@ void EditorScene::DrawInspectorPanel() {
                 ImGui::DragFloat("Head Weight", &animator.lookAtHeadWeight, 0.01f, 0.0f, 1.0f);
                 ImGui::DragFloat("Max Angle (deg)", &animator.lookAtMaxAngle, 1.0f, 0.0f,
                                  180.0f);
+                ImGui::DragFloat("Look At Smooth Time (0=instant)",
+                                 &animator.lookAtSmoothTime, 0.01f, 0.0f, 2.0f);
             }
             ImGui::Checkbox("Foot IK Enabled", &animator.footIkEnabled);
             if (animator.footIkEnabled) {
@@ -2785,6 +2791,10 @@ void EditorScene::DrawInspectorPanel() {
                 ImGui::DragFloat("Foot Height Offset (0=auto)", &animator.footHeightOffset,
                                  0.005f, 0.0f, 2.0f);
                 ImGui::Checkbox("Pelvis Adjust", &animator.footPelvisAdjust);
+                ImGui::DragFloat("Plant Height", &animator.footPlantHeight, 0.005f, 0.0f,
+                                 2.0f);
+                ImGui::DragFloat("Plant Speed", &animator.footPlantSpeed, 0.05f, 0.0f,
+                                 20.0f);
             }
             ImGui::TextUnformatted("IK Chains");
             int removeIkChain = -1;
