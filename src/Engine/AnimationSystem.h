@@ -72,18 +72,36 @@ public:
     // AnimatorComponent の設定より優先される。
     void SetSpringEnabled(std::uint32_t entityId, bool enabled);
     bool IsSpringEnabled(std::uint32_t entityId) const;
+
+    // IKの実行時操作（C# Entity.SetLookAtTarget 等から呼ばれる）。
+    // AnimatorComponent の設定より優先される上書きとして保持する。
+    void SetLookAtTarget(std::uint32_t entityId, const std::string& entityName);
+    void ClearLookAtTarget(std::uint32_t entityId);
+    void SetLookAtWeight(std::uint32_t entityId, float weight);
+    float GetLookAtWeight(std::uint32_t entityId) const;
+    void SetFootIkEnabled(std::uint32_t entityId, bool enabled);
+    bool IsFootIkEnabled(std::uint32_t entityId) const;
+    void SetIkChainWeight(std::uint32_t entityId, const std::string& rootBoneName,
+                          float weight);
+    float GetIkChainWeight(std::uint32_t entityId, const std::string& rootBoneName) const;
+    // 直近の ComputePalettes でのボーン位置（モデル空間。デバッグ・検証用）。
+    bool GetBoneWorldPosition(std::uint32_t entityId, const std::string& boneName,
+                              Core::Vec3& outPosition) const;
     // スプリング粒子の現在のワールド位置（デバッグ・検証用。無ければ false）。
     bool GetSpringBoneWorldPosition(std::uint32_t entityId, const std::string& boneName,
                                     Core::Vec3& outPosition) const;
     // スプリング粒子の状態をリセットする（テレポート時など）。
     void ResetSpringBones(std::uint32_t entityId);
 
-    // クリップ＋アイドル＋クロスフェード＋スプリングボーン込みでボーンパレットを計算する。
-    // entityWorld はスプリングのワールド空間シミュレーションに使う。
+    // クリップ＋アイドル＋クロスフェード＋IK＋スプリングボーン込みで
+    // ボーンパレットを計算する。entityWorld はスプリングとIKの
+    // ワールド空間計算に使う。scene はIKの対象解決と足IKのレイキャストに
+    // 使う（nullptr の場合はIKを適用しない）。
     void ComputePalettes(const Entity& entity, const ModelSkeleton& skeleton,
                          const Core::Mat4& entityWorld,
                          std::vector<Core::Mat4>& outPalettes,
-                         std::vector<Core::Mat4>& outNormalPalettes) const;
+                         std::vector<Core::Mat4>& outNormalPalettes,
+                         const Scene* scene = nullptr) const;
 
 private:
     struct State {
@@ -142,6 +160,34 @@ private:
         };
         SpringRuntime spring;
         int springEnabledOverride = -1; // -1: Animator設定に従う、0: 無効、1: 有効
+        // IK実行時上書き（C#から設定。AnimatorComponent の設定より優先）。
+        bool lookAtOverrideActive = false; // 上書きが有効か
+        bool lookAtOverrideEnabled = false;
+        std::string lookAtTargetOverride;
+        float lookAtWeightOverride = -1.0f; // 負なら上書きなし
+        int footIkOverride = -1;            // -1: Animator設定に従う、0: 無効、1: 有効
+        std::map<std::string, float> ikChainWeightOverrides; // 根ボーン名→ウェイト
+        // IK用の骨格キャッシュ（正面方向・主要ボーン・脚チェーン）。
+        struct IkCache {
+            const ModelSkeleton* skeleton = nullptr;
+            Core::Vec3 modelForward{0.0f, 0.0f, -1.0f}; // バインド時の正面（モデル空間）
+            int hipsBone = -1;
+            int chestBone = -1;
+            int neckBone = -1;
+            int headBone = -1;
+            struct LegChain {
+                int root = -1; // UpperLeg
+                int mid = -1;  // LowerLeg
+                int end = -1;  // Foot
+                float autoOffset = 0.0f; // バインド姿勢から求めた足の高さ
+                float legLength = 0.0f;  // 脚の全長（浮き判定に使う）
+            };
+            std::vector<LegChain> legs;
+        };
+        IkCache ikCache;
+        // 直近の ComputePalettes でのボーンワールド行列（モデル空間）。
+        std::vector<Core::Mat4> lastBoneWorlds;
+        const ModelSkeleton* lastSkeleton = nullptr;
     };
     mutable std::map<std::uint32_t, State> m_states;
     std::wstring m_assetBaseDirectory;
@@ -171,6 +217,14 @@ private:
     // チェーン定義から実行時構造を構築する（粒子の位置は可能な限り引き継ぐ）。
     void BuildSpringRuntime(State& state, const AnimatorComponent& animator,
                             const ModelSkeleton& skeleton) const;
+
+    // IK: アニメーション確定後のポーズへ足IK→視線IK→汎用チェーンの順に適用する。
+    // 骨盤調整で頭の位置が変わるため、視線IKは足IKの後に行う。
+    void ApplyIk(State& state, const AnimatorComponent& animator, const Entity& entity,
+                 const ModelSkeleton& skeleton, const Core::Mat4& entityWorld,
+                 const Scene* scene, std::vector<BonePose>& pose) const;
+    // IK用キャッシュ（正面方向・主要ボーン・脚チェーン）を構築する。
+    void BuildIkCache(State& state, const ModelSkeleton& skeleton) const;
 };
 
 // 瞬きウェイト（0〜1）を時刻から求める。数秒周期で短く1へ達する。

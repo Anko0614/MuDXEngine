@@ -213,6 +213,17 @@ struct SpringBoneCollider {
     float radius = 0.1f;    // 球の半径（ワールド単位）
 };
 
+// 汎用2ボーンIKチェーン1件。root→mid→end の3ボーンで、
+// endボーンが対象エンティティの位置へ届くよう root と mid を回す（腕で物を持つ等）。
+struct IkChain {
+    std::string rootBoneName; // 根ボーン名（例: UpperArm.L）
+    std::string midBoneName;  // 中間ボーン名（例: LowerArm.L）
+    std::string endBoneName;  // 先端ボーン名（例: Hand.L）
+    std::string targetName;   // 対象エンティティ名（空なら無効）
+    float weight = 1.0f;      // IKの効き具合（0〜1）
+    bool enabled = true;
+};
+
 // ボーンアニメーション。スキン付きFBXモデルに対して手続き的アイドル
 // （呼吸・頭の揺れ・瞬き）を再生する。ブレンドシェイプはC#からも操作できる。
 // states が空でない場合はステートマシンで再生し、空の場合は従来の
@@ -235,9 +246,25 @@ struct AnimatorComponent {
     bool springEnabled = true; // スプリング全体の有効/無効
     std::vector<SpringBoneChain> springChains;
     std::vector<SpringBoneCollider> springColliders;
+    // IK（視線追従・足の接地・汎用2ボーンIK）。
+    bool lookAtEnabled = false;     // 視線IKの有効/無効
+    std::string lookAtTargetName;   // 視線の対象エンティティ名（空なら無効）
+    float lookAtWeight = 1.0f;      // 視線IK全体の効き具合（0〜1）
+    float lookAtChestWeight = 0.2f; // 胸への回転配分
+    float lookAtNeckWeight = 0.3f;  // 首への回転配分
+    float lookAtHeadWeight = 0.5f;  // 頭への回転配分
+    float lookAtMaxAngle = 60.0f;   // 合計回転角の上限（度）
+    bool footIkEnabled = false;     // 足IKの有効/無効
+    float footRayLength = 1.0f;     // 地面探索レイの長さ（ワールド単位）
+    float footHeightOffset = 0.0f;  // 足ボーンの地面からの高さ（0でバインド姿勢から自動）
+    bool footPelvisAdjust = true;   // 両足に合わせて骨盤を下げるか
+    std::vector<IkChain> ikChains;  // 汎用2ボーンIKチェーン
 
     bool HasStateMachine() const { return !states.empty(); }
     bool HasSpringBones() const { return springEnabled && !springChains.empty(); }
+    bool HasIk() const {
+        return lookAtEnabled || footIkEnabled || !ikChains.empty();
+    }
     // 名前でステートを探す（見つからなければ nullptr）。
     const AnimationState* FindState(const std::string& name) const {
         for (const AnimationState& state : states) {
@@ -266,6 +293,14 @@ struct CollisionEvent {
     std::uint32_t entityA = 0;
     std::uint32_t entityB = 0;
     bool isTrigger = false;
+};
+
+// レイキャストの結果。point は交点、normal は交点の面法線（レイと逆向き）。
+struct RaycastHit {
+    Core::Vec3 point{};
+    Core::Vec3 normal{0.0f, 1.0f, 0.0f};
+    float distance = 0.0f;    // レイ始点から交点までの距離
+    std::uint32_t entityId = 0; // 当たったコライダの所有エンティティ
 };
 
 struct Entity {
@@ -300,6 +335,8 @@ public:
 
     Entity* FindEntity(std::uint32_t id);
     const Entity* FindEntity(std::uint32_t id) const;
+    // 名前でエンティティを探す（最初に一致したもの。無ければ nullptr）。
+    const Entity* FindEntityByName(const std::string& name) const;
     std::vector<Entity>& GetEntities() { return m_entities; }
     const std::vector<Entity>& GetEntities() const { return m_entities; }
 
@@ -320,12 +357,18 @@ public:
     bool GetMainCameraProjection(float aspect, Core::Mat4& outView,
                                  Core::Mat4& outProjection) const;
 
+    // レイとコライダ（Box AABB / Sphere）の交差判定。最も近い交点を返す。
+    // triggerコライダと excludeEntityId（その子孫を含む）は除外する。
+    // direction は内部で正規化する。当たらなければ false。
+    bool Raycast(Core::Vec3 origin, Core::Vec3 direction, float maxDistance,
+                 std::uint32_t excludeEntityId, RaycastHit& outHit) const;
+
     // ゲーム実行中の更新（Rotator、物理）。エディタの編集モードでは呼ばない。
     void Update(float deltaTime);
     // 直近のUpdateで発生した衝突イベント（スクリプトへの通知用）。
     const std::vector<CollisionEvent>& GetCollisionEvents() const { return m_collisionEvents; }
 
-    // JSON形式で保存・読み込みする（形式バージョン11。旧バージョンも読める）。
+    // JSON形式で保存・読み込みする（形式バージョン12。旧バージョンも読める）。
     std::string Serialize() const;
     bool Deserialize(const std::string& jsonText);
 

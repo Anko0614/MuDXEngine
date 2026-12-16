@@ -185,6 +185,15 @@ const Entity* Scene::FindEntity(std::uint32_t id) const {
     return nullptr;
 }
 
+const Entity* Scene::FindEntityByName(const std::string& name) const {
+    for (const Entity& entity : m_entities) {
+        if (entity.name == name) {
+            return &entity;
+        }
+    }
+    return nullptr;
+}
+
 Core::Mat4 Scene::GetWorldMatrix(const Entity& entity) const {
     // 親を辿ってローカル行列を集め、ルート側から順に合成する。
     // 再帰にしないことで、循環した親子関係でも無限ループにならない。
@@ -325,11 +334,17 @@ Entity* FindBody(Scene& scene, Entity& entity) {
     return nullptr;
 }
 
-WorldCollider MakeWorldCollider(Scene& scene, Entity& entity,
-                                const std::set<std::uint32_t>& movedIds) {
-    WorldCollider result;
-    result.entity = &entity;
-    result.body = FindBody(scene, entity);
+// コライダのワールド空間形状（物理とレイキャストで共通）。
+struct ColliderGeometry {
+    Core::Vec3 center{};
+    Core::Vec3 halfExtents{}; // Box用（回転を含めた真のAABBの半幅）
+    float radius = 0.0f;      // Sphere用
+    bool isSphere = false;
+    bool isValid = true; // 非有限値を含む場合は判定から外す
+};
+
+ColliderGeometry ComputeColliderGeometry(const Scene& scene, const Entity& entity) {
+    ColliderGeometry result;
     const Core::Mat4 world = scene.GetWorldMatrix(entity);
     result.center = Core::Mat4TransformPoint(world, entity.collider->offset);
     const Core::Vec3 scale{
@@ -350,12 +365,26 @@ WorldCollider MakeWorldCollider(Scene& scene, Entity& entity,
             half.z * std::abs(world.m[2][2]),
     };
     result.radius = entity.collider->radius * std::max({scale.x, scale.y, scale.z});
+    result.isValid = IsFiniteVec3(result.center) && IsFiniteVec3(result.halfExtents) &&
+                     std::isfinite(result.radius);
+    return result;
+}
+
+WorldCollider MakeWorldCollider(Scene& scene, Entity& entity,
+                                const std::set<std::uint32_t>& movedIds) {
+    WorldCollider result;
+    result.entity = &entity;
+    result.body = FindBody(scene, entity);
+    const ColliderGeometry geometry = ComputeColliderGeometry(scene, entity);
+    result.center = geometry.center;
+    result.halfExtents = geometry.halfExtents;
+    result.radius = geometry.radius;
+    result.isSphere = geometry.isSphere;
+    result.isValid = geometry.isValid;
     result.isTrigger = entity.collider->isTrigger;
     // Rigidbodyがなくても、物理外（スクリプト等）で動いたコライダは解決対象にする。
     // 移動判定はステップ開始時に一度だけ行う（解決で戻された位置で判定が消えないように）。
     result.isDynamic = result.body != nullptr || movedIds.count(entity.id) != 0;
-    result.isValid = IsFiniteVec3(result.center) && IsFiniteVec3(result.halfExtents) &&
-                     std::isfinite(result.radius);
     return result;
 }
 
@@ -476,7 +505,124 @@ void ApplyVelocityResponse(Entity& entity, Core::Vec3 outwardNormal) {
     }
 }
 
+// レイとAABBの交差（スラブ法）。direction は正規化済み前提。
+// 交点距離と面法線を返す。始点が内部にある場合は距離0・法線は上向きとする。
+bool RayVsBox(Core::Vec3 origin, Core::Vec3 direction, const ColliderGeometry& box,
+              float& outDistance, Core::Vec3& outNormal) {
+    float tMin = 0.0f;
+    float tMax = 1e30f;
+    int hitAxis = -1;
+    float hitSign = 0.0f;
+    for (int axis = 0; axis < 3; ++axis) {
+        const float o = ComponentAt(origin, axis);
+        const float d = ComponentAt(direction, axis);
+        const float center = ComponentAt(box.center, axis);
+        const float half = ComponentAt(box.halfExtents, axis);
+        if (std::abs(d) < 1e-8f) {
+            if (o < center - half || o > center + half) {
+                return false; // スラブの外を平行に進む
+            }
+            continue;
+        }
+        const float inv = 1.0f / d;
+        float t1 = (center - half - o) * inv;
+        float t2 = (center + half - o) * inv;
+        float sign = -1.0f; // 手前面の法線はレイと逆向き
+        if (t1 > t2) {
+            std::swap(t1, t2);
+            sign = 1.0f;
+        }
+        if (t1 > tMin) {
+            tMin = t1;
+            hitAxis = axis;
+            hitSign = sign;
+        }
+        tMax = std::min(tMax, t2);
+        if (tMin > tMax) {
+            return false;
+        }
+    }
+    if (tMax < 0.0f) {
+        return false; // ボックスはレイの後方
+    }
+    outDistance = std::max(tMin, 0.0f);
+    outNormal = hitAxis >= 0 ? AxisVector(hitAxis, hitSign) : Core::Vec3{0.0f, 1.0f, 0.0f};
+    return true;
+}
+
+// レイと球の交差。direction は正規化済み前提。
+bool RayVsSphere(Core::Vec3 origin, Core::Vec3 direction, const ColliderGeometry& sphere,
+                 float& outDistance, Core::Vec3& outNormal) {
+    const Core::Vec3 toCenter = origin - sphere.center;
+    const float b = Core::Vec3Dot(toCenter, direction);
+    const float c = Core::Vec3Dot(toCenter, toCenter) - sphere.radius * sphere.radius;
+    const float discriminant = b * b - c;
+    if (discriminant < 0.0f) {
+        return false;
+    }
+    const float sqrtDisc = std::sqrt(discriminant);
+    float t = -b - sqrtDisc;
+    if (t < 0.0f) {
+        t = -b + sqrtDisc; // 始点が球の内部
+        if (t < 0.0f) {
+            return false;
+        }
+        outDistance = 0.0f;
+        outNormal = direction * -1.0f;
+        return true;
+    }
+    outDistance = t;
+    const Core::Vec3 point = origin + direction * t;
+    outNormal = sphere.radius > 0.0f ? (point - sphere.center) * (1.0f / sphere.radius)
+                                      : Core::Vec3{0.0f, 1.0f, 0.0f};
+    return true;
+}
+
 } // namespace
+
+bool Scene::Raycast(Core::Vec3 origin, Core::Vec3 direction, float maxDistance,
+                    std::uint32_t excludeEntityId, RaycastHit& outHit) const {
+    if (!IsFiniteVec3(origin) || !IsFiniteVec3(direction) ||
+        !std::isfinite(maxDistance) || maxDistance < 0.0f) {
+        return false;
+    }
+    const float length = direction.Length();
+    if (length <= 0.0f) {
+        return false;
+    }
+    direction = direction * (1.0f / length);
+
+    bool found = false;
+    float bestDistance = maxDistance;
+    for (const Entity& entity : m_entities) {
+        if (!entity.collider || entity.collider->isTrigger) {
+            continue;
+        }
+        if (excludeEntityId != 0 &&
+            (entity.id == excludeEntityId || IsDescendantOf(entity.id, excludeEntityId))) {
+            continue; // 自分（とその子孫）のコライダは除外する
+        }
+        const ColliderGeometry geometry = ComputeColliderGeometry(*this, entity);
+        if (!geometry.isValid) {
+            continue;
+        }
+        float distance = 0.0f;
+        Core::Vec3 normal{};
+        const bool hit = geometry.isSphere
+                             ? RayVsSphere(origin, direction, geometry, distance, normal)
+                             : RayVsBox(origin, direction, geometry, distance, normal);
+        if (!hit || distance > bestDistance) {
+            continue;
+        }
+        bestDistance = distance;
+        outHit.point = origin + direction * distance;
+        outHit.normal = normal;
+        outHit.distance = distance;
+        outHit.entityId = entity.id;
+        found = true;
+    }
+    return found;
+}
 
 void Scene::StepPhysics(float deltaTime) {
     m_collisionEvents.clear();
@@ -690,7 +836,7 @@ void Scene::StepPhysicsSubstep(
 
 std::string Scene::Serialize() const {
     Json root;
-    root["version"] = 11;
+    root["version"] = 12;
     root["name"] = name;
     root["entities"] = Json::array();
 
@@ -819,7 +965,32 @@ std::string Scene::Serialize() const {
                 {"playing", animator.playing},
                 {"idleWithClip", animator.idleWithClip},
                 {"springEnabled", animator.springEnabled},
+                {"lookAtEnabled", animator.lookAtEnabled},
+                {"lookAtTarget", animator.lookAtTargetName},
+                {"lookAtWeight", animator.lookAtWeight},
+                {"lookAtChestWeight", animator.lookAtChestWeight},
+                {"lookAtNeckWeight", animator.lookAtNeckWeight},
+                {"lookAtHeadWeight", animator.lookAtHeadWeight},
+                {"lookAtMaxAngle", animator.lookAtMaxAngle},
+                {"footIkEnabled", animator.footIkEnabled},
+                {"footRayLength", animator.footRayLength},
+                {"footHeightOffset", animator.footHeightOffset},
+                {"footPelvisAdjust", animator.footPelvisAdjust},
             };
+            if (!animator.ikChains.empty()) {
+                Json ikChains = Json::array();
+                for (const IkChain& chain : animator.ikChains) {
+                    ikChains.push_back({
+                        {"root", chain.rootBoneName},
+                        {"mid", chain.midBoneName},
+                        {"end", chain.endBoneName},
+                        {"target", chain.targetName},
+                        {"weight", chain.weight},
+                        {"enabled", chain.enabled},
+                    });
+                }
+                animatorJson["ikChains"] = std::move(ikChains);
+            }
             if (!animator.springChains.empty() || !animator.springColliders.empty()) {
                 Json springChains = Json::array();
                 for (const SpringBoneChain& chain : animator.springChains) {
@@ -1186,6 +1357,68 @@ bool Scene::Deserialize(const std::string& jsonText) {
                                 continue;
                             }
                             animator.springColliders.push_back(std::move(collider));
+                        }
+                    }
+                    // IK（v12以降。旧形式には無いので既定値＝無効のまま）。
+                    animator.lookAtEnabled = animatorJson.value("lookAtEnabled", false);
+                    animator.lookAtTargetName =
+                        animatorJson.value("lookAtTarget", std::string{});
+                    animator.lookAtWeight =
+                        std::clamp(animatorJson.value("lookAtWeight", 1.0f), 0.0f, 1.0f);
+                    animator.lookAtChestWeight = std::clamp(
+                        animatorJson.value("lookAtChestWeight", 0.2f), 0.0f, 1.0f);
+                    animator.lookAtNeckWeight = std::clamp(
+                        animatorJson.value("lookAtNeckWeight", 0.3f), 0.0f, 1.0f);
+                    animator.lookAtHeadWeight = std::clamp(
+                        animatorJson.value("lookAtHeadWeight", 0.5f), 0.0f, 1.0f);
+                    animator.lookAtMaxAngle = std::clamp(
+                        animatorJson.value("lookAtMaxAngle", 60.0f), 0.0f, 180.0f);
+                    animator.footIkEnabled = animatorJson.value("footIkEnabled", false);
+                    animator.footRayLength =
+                        std::clamp(animatorJson.value("footRayLength", 1.0f), 0.0f, 100.0f);
+                    animator.footHeightOffset = std::clamp(
+                        animatorJson.value("footHeightOffset", 0.0f), -1.0f, 2.0f);
+                    animator.footPelvisAdjust =
+                        animatorJson.value("footPelvisAdjust", true);
+                    if (!std::isfinite(animator.lookAtWeight)) {
+                        animator.lookAtWeight = 1.0f;
+                    }
+                    if (!std::isfinite(animator.lookAtChestWeight)) {
+                        animator.lookAtChestWeight = 0.2f;
+                    }
+                    if (!std::isfinite(animator.lookAtNeckWeight)) {
+                        animator.lookAtNeckWeight = 0.3f;
+                    }
+                    if (!std::isfinite(animator.lookAtHeadWeight)) {
+                        animator.lookAtHeadWeight = 0.5f;
+                    }
+                    if (!std::isfinite(animator.lookAtMaxAngle)) {
+                        animator.lookAtMaxAngle = 60.0f;
+                    }
+                    if (!std::isfinite(animator.footRayLength)) {
+                        animator.footRayLength = 1.0f;
+                    }
+                    if (!std::isfinite(animator.footHeightOffset)) {
+                        animator.footHeightOffset = 0.0f;
+                    }
+                    if (animatorJson.contains("ikChains") &&
+                        animatorJson["ikChains"].is_array()) {
+                        for (const Json& chainJson : animatorJson["ikChains"]) {
+                            if (!chainJson.is_object()) {
+                                continue;
+                            }
+                            IkChain chain;
+                            chain.rootBoneName = chainJson.value("root", std::string{});
+                            chain.midBoneName = chainJson.value("mid", std::string{});
+                            chain.endBoneName = chainJson.value("end", std::string{});
+                            chain.targetName = chainJson.value("target", std::string{});
+                            chain.weight =
+                                std::clamp(chainJson.value("weight", 1.0f), 0.0f, 1.0f);
+                            chain.enabled = chainJson.value("enabled", true);
+                            if (!std::isfinite(chain.weight)) {
+                                continue;
+                            }
+                            animator.ikChains.push_back(std::move(chain));
                         }
                     }
                     entity.animator = animator;

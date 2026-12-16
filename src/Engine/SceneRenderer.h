@@ -74,7 +74,8 @@ private:
     // メッシュがスキン付きでない場合は false。
     bool PrepareSkinning(const Entity& entity, const Mesh& mesh,
                          const Core::Mat4& entityWorld,
-                         const AnimationSystem* animation, SkinningData& out) const;
+                         const AnimationSystem* animation, SkinningData& out,
+                         const Scene* scene = nullptr) const;
     // メッシュ描画の定数バッファ（HLSL側の cbuffer Scene とレイアウト一致）。
     struct SceneConstants {
         Core::Mat4 mvp;

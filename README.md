@@ -83,7 +83,7 @@ Escキーでゲームを終了します。
 | Collider | 当たり判定の形（Box / Sphere、オフセット、トリガー） |
 | Rigidbody | 簡易物理（重力、速度、反発係数） |
 | Script | C#スクリプト（クラス名=ファイル名。Play時にコンパイルされる） |
-| Animator | ボーンアニメーション（手続き的アイドル: 呼吸・頭の揺れ・瞬き、外部モーションFBXの再生とリターゲット、ステートマシンによる状態遷移、C#からの表情・パラメータ操作） |
+| Animator | ボーンアニメーション（手続き的アイドル: 呼吸・頭の揺れ・瞬き、外部モーションFBXの再生とリターゲット、ステートマシンによる状態遷移、スプリングボーン、IK（視線追従・足の接地・2ボーンIK）、C#からの表情・パラメータ操作） |
 
 シーンはJSON形式（バージョン4。旧バージョンも読み込み可能）で保存されます。人間が読める形式なので、直接編集も可能です。
 
@@ -126,6 +126,7 @@ SampleProject/（3シーン構成のサンプルプロジェクト）。
 テクスチャは `python samples/make_sample_textures.py` で checker_red.png / gradient.png / sprite_circle.png を生成できます。
 モーションは `python samples/download_sample_motion.py` でサンプル（Samba Dancing）を取得できます。MixamoからダウンロードしたモーションFBXも Animator の Motion に指定して再生できます（ボーン名で自動対応付け）。
 Animator の State Machine でステート（クリップ）と遷移（Float/Bool/Trigger条件、終了時刻）を組むと、条件で自動的にクリップを切り替えられます。C#からは `Entity.SetAnimatorFloat` / `SetAnimatorTrigger` / `PlayAnimationState` などで操作できます（サンプル: `samples/AnimatorStateMachine.cs`）。
+Animator の IK では、視線追従（対象エンティティへ胸・首・頭を向ける）、足IK（段差や斜面へ足を接地し骨盤を調整）、汎用2ボーンIK（腕で物を持つ等）が使えます。C#からは `Entity.SetLookAtTarget` / `Entity.LookAtWeight` / `Entity.FootIkEnabled` / `Entity.SetIkChainWeight` で操作できます（サンプル: `samples/IkLookAt.cs`）。
 Projectパネルの「Import Asset...」から取り込んで試せます。
 
 ## 今後の候補

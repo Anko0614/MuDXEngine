@@ -63,6 +63,14 @@ internal unsafe struct NativeApiTable
     public delegate* unmanaged[Cdecl]<uint, byte*, void> PlayAnimationState;
     public delegate* unmanaged[Cdecl]<uint, int, void> SetSpringEnabled;
     public delegate* unmanaged[Cdecl]<uint, int> GetSpringEnabled;
+    public delegate* unmanaged[Cdecl]<uint, byte*, void> SetLookAtTarget;
+    public delegate* unmanaged[Cdecl]<uint, void> ClearLookAtTarget;
+    public delegate* unmanaged[Cdecl]<uint, float, void> SetLookAtWeight;
+    public delegate* unmanaged[Cdecl]<uint, float> GetLookAtWeight;
+    public delegate* unmanaged[Cdecl]<uint, int, void> SetFootIkEnabled;
+    public delegate* unmanaged[Cdecl]<uint, int> GetFootIkEnabled;
+    public delegate* unmanaged[Cdecl]<uint, byte*, float, void> SetIkChainWeight;
+    public delegate* unmanaged[Cdecl]<uint, byte*, float> GetIkChainWeight;
 }
 
 /// <summary>ネイティブAPIへのアクセス口。Host.Initialize でテーブルを受け取る。</summary>
@@ -328,6 +336,59 @@ internal static unsafe class Native
     {
         if (_api == null) return false;
         return _api->GetSpringEnabled(id) != 0;
+    }
+
+    public static void SetLookAtTarget(uint id, string entityName)
+    {
+        if (_api == null) return;
+        byte[] buffer = Encoding.UTF8.GetBytes((entityName ?? "") + "\0");
+        fixed (byte* p = buffer)
+        {
+            _api->SetLookAtTarget(id, p);
+        }
+    }
+
+    public static void ClearLookAtTarget(uint id)
+    {
+        if (_api != null) _api->ClearLookAtTarget(id);
+    }
+
+    public static void SetLookAtWeight(uint id, float weight)
+    {
+        if (_api != null) _api->SetLookAtWeight(id, weight);
+    }
+
+    public static float GetLookAtWeight(uint id) => _api != null ? _api->GetLookAtWeight(id) : 1f;
+
+    public static void SetFootIkEnabled(uint id, bool enabled)
+    {
+        if (_api != null) _api->SetFootIkEnabled(id, enabled ? 1 : 0);
+    }
+
+    public static bool GetFootIkEnabled(uint id)
+    {
+        if (_api == null) return false;
+        return _api->GetFootIkEnabled(id) != 0;
+    }
+
+    public static void SetIkChainWeight(uint id, string rootBoneName, float weight)
+    {
+        if (_api == null) return;
+        byte[] buffer = Encoding.UTF8.GetBytes(rootBoneName + "\0");
+        fixed (byte* p = buffer)
+        {
+            _api->SetIkChainWeight(id, p, weight);
+        }
+    }
+
+    public static float GetIkChainWeight(uint id, string rootBoneName)
+    {
+        if (_api == null) return 0f;
+        byte[] buffer = Encoding.UTF8.GetBytes(rootBoneName + "\0");
+        fixed (byte* p = buffer)
+        {
+            return _api->GetIkChainWeight(id, p);
+        }
     }
 
     public static float GetBlendShape(uint id, string name)
