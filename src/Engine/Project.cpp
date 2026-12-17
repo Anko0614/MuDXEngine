@@ -65,6 +65,18 @@ bool ParseProjectSettings(const std::string& jsonText, ProjectSettings& outSetti
             ClampWindowSize(root.value("windowHeight", settings.windowHeight), 720);
         settings.msaaSamples = Graphics::NormalizeMsaaSamples(
             MsaaSamplesFromJson(root, settings.msaaSamples));
+        const auto autosaveIt = root.find("autosaveEnabled");
+        if (autosaveIt != root.end() && autosaveIt->is_boolean()) {
+            settings.autosaveEnabled = autosaveIt->get<bool>();
+        }
+        const auto intervalIt = root.find("autosaveIntervalMinutes");
+        if (intervalIt != root.end() && intervalIt->is_number()) {
+            const double value = intervalIt->get<double>();
+            if (std::isfinite(value)) {
+                settings.autosaveIntervalMinutes =
+                    static_cast<int>(std::lround(std::clamp(value, 1.0, 60.0)));
+            }
+        }
         if (settings.name.empty()) {
             settings.name = "MyGame";
         }
@@ -87,6 +99,9 @@ std::string SerializeProjectSettings(const ProjectSettings& settings) {
     root["windowWidth"] = settings.windowWidth;
     root["windowHeight"] = settings.windowHeight;
     root["msaaSamples"] = Graphics::NormalizeMsaaSamples(settings.msaaSamples);
+    root["autosaveEnabled"] = settings.autosaveEnabled;
+    root["autosaveIntervalMinutes"] =
+        std::clamp(settings.autosaveIntervalMinutes, 1, 60);
     return root.dump(2, ' ', false, Json::error_handler_t::replace);
 }
 

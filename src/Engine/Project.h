@@ -14,6 +14,8 @@ struct ProjectSettings {
     int windowWidth = 1280;
     int windowHeight = 720;
     int msaaSamples = 4; // MSAA倍率（1: 無効 / 2 / 4 / 8）
+    bool autosaveEnabled = true;    // シーンの自動保存（エディタ用）
+    int autosaveIntervalMinutes = 2; // 自動保存の間隔（分、1〜60）
 };
 
 // project.json の内容をパースする。欠けた項目は既定値で補う。壊れている場合は false。
