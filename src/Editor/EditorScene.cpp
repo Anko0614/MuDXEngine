@@ -150,7 +150,8 @@ enum class DialogKind {
 };
 
 std::wstring ShowFileDialog(HWND owner, bool saveDialog, DialogKind kind,
-                            const std::wstring& defaultFileName) {
+                            const std::wstring& defaultFileName,
+                            const std::wstring& initialFolder = L"") {
     Microsoft::WRL::ComPtr<IFileDialog> dialog;
     const CLSID clsid = saveDialog ? CLSID_FileSaveDialog : CLSID_FileOpenDialog;
     if (FAILED(CoCreateInstance(clsid, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dialog)))) {
@@ -234,6 +235,14 @@ std::wstring ShowFileDialog(HWND owner, bool saveDialog, DialogKind kind,
     if (!defaultFileName.empty()) {
         dialog->SetFileName(defaultFileName.c_str());
     }
+    if (!initialFolder.empty()) {
+        // 初期フォルダを指定する（存在しない場合はダイアログ既定のまま）。
+        Microsoft::WRL::ComPtr<IShellItem> folderItem;
+        if (SUCCEEDED(SHCreateItemFromParsingName(initialFolder.c_str(), nullptr,
+                                                  IID_PPV_ARGS(&folderItem)))) {
+            dialog->SetFolder(folderItem.Get());
+        }
+    }
 
     if (FAILED(dialog->Show(owner))) {
         return {};
@@ -307,6 +316,43 @@ bool IsScenePath(const std::string& path) {
 
 bool IsPrefabPath(const std::string& path) {
     return ClassifyAssetPath(path) == AssetKind::Prefab;
+}
+
+// フルパスをプロジェクト基準の相対パス（UTF-8、'/'区切り）へ変換する。
+// プロジェクト外（別ドライブを含む）の場合は false。判定はパス要素単位で
+// 行うため、'..data' のような名前のフォルダを外扱いしない。
+bool TryMakeProjectRelativePath(const std::filesystem::path& fullPath,
+                                const std::filesystem::path& projectDir,
+                                std::string& outRelative) {
+    namespace fs = std::filesystem;
+    std::error_code error;
+    const fs::path relative = fs::relative(fullPath, projectDir, error);
+    if (error || relative.empty() || relative.is_absolute()) {
+        return false;
+    }
+    for (const fs::path& part : relative) {
+        if (part == L"..") {
+            return false; // プロジェクト外へ出る
+        }
+        break; // 先頭要素だけ見ればよい（relative は先頭にのみ '..' が並ぶ）
+    }
+    outRelative = WideToUtf8(relative.generic_wstring());
+    return !outRelative.empty();
+}
+
+// 相対パスがプロジェクトフォルダ内を指すフルパスへ変換する。
+// 絶対パスや '..' による脱出は拒否する（読み書き共通の入口）。
+bool TryResolveProjectPath(const std::filesystem::path& projectDir,
+                           const std::string& relativePath, std::filesystem::path& outFullPath,
+                           std::string& outNormalized) {
+    if (!NormalizeProjectRelativePath(relativePath, outNormalized)) {
+        return false;
+    }
+    outFullPath = projectDir /
+                  std::filesystem::path(std::u8string(outNormalized.begin(), outNormalized.end()));
+    // 字句正規化で外へ出ないことを要素単位でも確認する（念のため）。
+    std::string roundTrip;
+    return TryMakeProjectRelativePath(outFullPath, projectDir, roundTrip);
 }
 
 // Projectパネルで種類ラベルに使う色。
@@ -859,15 +905,11 @@ void EditorScene::FocusSelected() {
 }
 
 void EditorScene::FrameUpdate(float deltaTime) {
-    // アニメーションとパーティクルはシミュレーション時間で進める。
-    // Play中は一時停止・コマ送り・時間倍率が効き（一時停止中は0、
-    // コマ送り時は1ステップ分）、編集プレビューでは実時間で進める。
-    const float simulationTime = m_playing ? m_engine->GetFrameSimulationTime() : deltaTime;
-    m_particleSystem.Update(m_scene, simulationTime);
+    m_particleSystem.Update(m_scene, deltaTime);
     // ルートモーションのエンティティ移動はPlay中のみ適用する
     // （編集プレビューではその場再生として見せ、シーンを書き換えない）。
     m_animationSystem.SetApplyRootMotionToEntities(m_playing);
-    m_animationSystem.Update(m_scene, simulationTime);
+    m_animationSystem.Update(m_scene, deltaTime);
     if (!m_initialized) {
         return;
     }
@@ -888,13 +930,6 @@ void EditorScene::FrameUpdate(float deltaTime) {
             !ImGuizmo::IsUsing() &&
             m_engine->GetInput().IsMouseButtonPressed(Platform::MouseButton::Left)) {
             PickEntityAtMouse();
-        }
-        // Ctrl+Shift+P で一時停止を切り替える（Unity風）。
-        // 文字入力中はImGui側を優先する。
-        ImGuiIO& playIo = ImGui::GetIO();
-        if (!playIo.WantTextInput && playIo.KeyCtrl && playIo.KeyShift &&
-            ImGui::IsKeyPressed(ImGuiKey_P)) {
-            SetPlayPaused(!m_paused);
         }
         return;
     }
@@ -1066,9 +1101,6 @@ void EditorScene::LoadSceneForPlay(const std::string& relativePath) {
         m_particleSystem.StartScene(m_scene);
         m_animationSystem.StartScene(m_scene);
         m_engine->GetAudio().PlaySceneSources(m_scene);
-        if (m_paused) {
-            m_engine->GetAudio().PauseAll(); // 一時停止中は遷移先の音も止めておく
-        }
         m_scriptSystem.Start(m_scene, &m_engine->GetInput());
         return;
     }
@@ -1078,9 +1110,6 @@ void EditorScene::LoadSceneForPlay(const std::string& relativePath) {
     m_particleSystem.StartScene(m_scene);
     m_animationSystem.StartScene(m_scene);
     m_engine->GetAudio().PlaySceneSources(m_scene);
-    if (m_paused) {
-        m_engine->GetAudio().PauseAll(); // 一時停止中は遷移先の音も止めておく
-    }
     m_scriptSystem.Start(m_scene, &m_engine->GetInput());
     Core::LogInfo("Editor: scene loaded for play: " + target);
 }
@@ -1299,7 +1328,10 @@ void EditorScene::BuildGame() {
         std::error_code error;
         const fs::path scenesDir = projectDir / L"scenes";
         for (const fs::directory_entry& entry : fs::directory_iterator(scenesDir, error)) {
-            if (entry.is_regular_file() && entry.path().extension() == L".json") {
+            // .prefab.json はプレハブでありシーンではないため除外する。
+            if (entry.is_regular_file() &&
+                ClassifyAssetPath(WideToUtf8(entry.path().filename().generic_wstring())) ==
+                    AssetKind::Scene) {
                 sceneFiles.push_back(entry.path());
             }
         }
@@ -1452,21 +1484,14 @@ void EditorScene::StartPlay() {
     // 現在のシーンの相対パスを覚えておく（Scene.Reload と遷移の基準）。
     m_playScenePath.clear();
     if (!m_scenePath.empty()) {
-        std::error_code error;
-        const fs::path relative =
-            fs::relative(fs::path(m_scenePath), fs::path(GetProjectDirectory()), error);
-        if (!error && !relative.empty() && relative.native().rfind(L"..", 0) != 0) {
-            m_playScenePath = WideToUtf8(relative.generic_wstring());
+        std::string relativeUtf8;
+        if (TryMakeProjectRelativePath(fs::path(m_scenePath),
+                                       fs::path(GetProjectDirectory()), relativeUtf8)) {
+            m_playScenePath = relativeUtf8;
         }
     }
     m_playInitialScenePath = m_playScenePath;
     m_gizmoDragging = false;
-    // 一時停止は解除して開始し、時間倍率は前回の設定を引き継ぐ。
-    // 前回のPlayの蓄積が残らないよう時計を初期化する。
-    m_paused = false;
-    m_engine->SetPaused(false);
-    m_engine->SetTimeScale(m_timeScale);
-    m_engine->ResetSimulationClock();
     // システム側の開始処理を先に済ませ、スクリプトのStart()での
     // アニメーションパラメータ設定等が初期化で消えないようにする。
     m_particleSystem.StartScene(m_scene);
@@ -1480,47 +1505,16 @@ void EditorScene::StartPlay() {
 
 void EditorScene::StopPlay() {
     m_scriptSystem.Stop();
-    m_engine->GetAudio().StopAll(); // 一時停止状態も解除される
+    m_engine->GetAudio().StopAll();
     m_scene.Deserialize(m_playSnapshot);
     m_particleSystem.Reset(); // Play中の粒子状態を編集プレビューに持ち越さない。
     m_animationSystem.Reset();
     m_lastEditJson = m_playSnapshot;
     m_playing = false;
-    // 一時停止中にStopしても正しく復元され、次回Playへ状態を持ち越さない。
-    m_paused = false;
-    m_engine->SetPaused(false);
-    m_engine->ResetSimulationClock();
     m_playInitialScenePath.clear();
     m_gizmoDragging = false;
     PruneSelection();
     Core::LogInfo("Editor: play stopped, scene restored");
-}
-
-void EditorScene::SetPlayPaused(bool paused) {
-    if (!m_playing || m_paused == paused) {
-        return;
-    }
-    m_paused = paused;
-    m_engine->SetPaused(paused);
-    // 音声も連動させる。再開時は続きから鳴る（ボイス位置を保持しているため）。
-    if (paused) {
-        m_engine->GetAudio().PauseAll();
-    } else {
-        m_engine->GetAudio().ResumeAll();
-    }
-    Core::LogInfo(paused ? "Editor: play paused" : "Editor: play resumed");
-}
-
-void EditorScene::RequestStepFrame() {
-    if (!m_playing) {
-        return;
-    }
-    // 再生中に押されたら、まず一時停止してから1ステップ進める（Unity風）。
-    // 音声はコマ送りでは進めない（無音のまま位置を保つ）。
-    if (!m_paused) {
-        SetPlayPaused(true);
-    }
-    m_engine->RequestStep();
 }
 
 bool EditorScene::CanCopyToEditScene() const {
@@ -1602,9 +1596,9 @@ std::string EditorScene::ImportAssetFile(const std::wstring& sourcePath) {
 
     // シーンフォルダ配下なら、そのまま相対パスで参照する。
     std::error_code error;
-    const fs::path relative = fs::relative(source, sceneDir, error);
-    if (!error && !relative.empty() && relative.native().rfind(L"..", 0) != 0) {
-        return WideToUtf8(relative.generic_wstring());
+    std::string relativeUtf8;
+    if (TryMakeProjectRelativePath(source, sceneDir, relativeUtf8)) {
+        return relativeUtf8;
     }
 
     // 配下でなければ assets/ フォルダへコピーして取り込む。
@@ -1660,9 +1654,151 @@ void EditorScene::CreateEntityFromAsset(const std::string& relativePath) {
 
 bool EditorScene::LoadPrefabText(const std::string& relativePath, std::string& outText) {
     namespace fs = std::filesystem;
-    const fs::path fullPath = fs::path(GetProjectDirectory()) /
-                              fs::path(std::u8string(relativePath.begin(), relativePath.end()));
+    fs::path fullPath;
+    std::string normalized;
+    if (!TryResolveProjectPath(fs::path(GetProjectDirectory()), relativePath, fullPath,
+                               normalized)) {
+        Core::LogError("Editor: prefab path escapes the project folder: " + relativePath);
+        return false;
+    }
     return ReadTextFile(fullPath.wstring(), outText);
+}
+
+bool EditorScene::SubtreeLinksToPrefab(std::uint32_t rootId,
+                                       const std::string& relativePath) const {
+    // サブツリーのIDを集める（循環した親子関係でも止まるよう訪問済みで管理）。
+    std::vector<std::uint32_t> ids{rootId};
+    for (std::size_t i = 0; i < ids.size(); ++i) {
+        for (const Engine::Entity& entity : m_scene.GetEntities()) {
+            if (entity.parentId == ids[i] &&
+                std::find(ids.begin(), ids.end(), entity.id) == ids.end()) {
+                ids.push_back(entity.id);
+            }
+        }
+    }
+    for (std::uint32_t id : ids) {
+        if (id == rootId) {
+            continue; // ルート自身のリンクはプレハブ保存時に外れる
+        }
+        const Engine::Entity* entity = m_scene.FindEntity(id);
+        if (entity && !entity->prefabPath.empty() &&
+            IsSamePrefabPath(entity->prefabPath, relativePath)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool EditorScene::IsInsideOwnPrefabInstance(const std::string& relativePath,
+                                            std::uint32_t parentId) const {
+    // 配置先から親を辿り、同じプレハブのインスタンスルートがあれば内部への配置。
+    std::vector<std::uint32_t> visited;
+    const Engine::Entity* current = m_scene.FindEntity(parentId);
+    while (current &&
+           std::find(visited.begin(), visited.end(), current->id) == visited.end()) {
+        visited.push_back(current->id);
+        if (!current->prefabPath.empty() &&
+            IsSamePrefabPath(current->prefabPath, relativePath)) {
+            return true;
+        }
+        current = current->parentId != 0 ? m_scene.FindEntity(current->parentId) : nullptr;
+    }
+    return false;
+}
+
+EditorScene::PrefabWriteResult EditorScene::WritePrefabAndUpdateFollowers(
+    std::uint32_t excludeRootId, const std::string& relativePath,
+    const std::string& prefabJson) {
+    namespace fs = std::filesystem;
+    PrefabWriteResult result;
+    if (prefabJson.empty()) {
+        result.error = "The prefab content is empty.";
+        return result;
+    }
+    fs::path fullPath;
+    std::string normalized;
+    if (!TryResolveProjectPath(fs::path(GetProjectDirectory()), relativePath, fullPath,
+                               normalized)) {
+        result.error = "The prefab path is outside the project folder:\n" + relativePath;
+        return result;
+    }
+    // 書き込む内容が自己参照サイクルにならないか検査する
+    // （書き込み元のサブツリー内に同じプレハブへのリンクがある場合）。
+    if (SubtreeLinksToPrefab(excludeRootId, normalized)) {
+        result.error =
+            "The prefab would contain an instance of itself, which creates a cycle.\n"
+            "Remove the nested instance of this prefab, or unpack it, then try again:\n" +
+            normalized;
+        Core::LogError("Editor: prefab write rejected (self reference): " + normalized);
+        return result;
+    }
+    // 書き込み前に展開可能性を試す（間接サイクル・ネスト先ファイル欠落・
+    // 壊れたJSONを、ファイルと追随先を壊す前に止める）。
+    // 書き込み先パスへの読み込みは新しい内容で応答し、書き込み後の状態で試す。
+    {
+        Engine::Scene trialScene;
+        const Engine::Scene::PrefabLoader trialLoader =
+            [this, &normalized, &prefabJson](const std::string& path, std::string& out) {
+                if (IsSamePrefabPath(path, normalized)) {
+                    out = prefabJson;
+                    return true;
+                }
+                return LoadPrefabText(path, out);
+            };
+        if (trialScene.InstantiatePrefab(prefabJson, normalized, 0, trialLoader) == 0) {
+            result.error =
+                "The prefab cannot be expanded (a nested prefab may be missing, "
+                "broken, or cyclic). The file was not changed:\n" +
+                normalized;
+            Core::LogError("Editor: prefab write rejected (expansion check failed): " +
+                           normalized);
+            return result;
+        }
+    }
+    std::error_code error;
+    fs::create_directories(fullPath.parent_path(), error);
+    if (!WriteTextFile(fullPath.wstring(), prefabJson)) {
+        result.error = "Could not write the prefab file:\n" + normalized;
+        return result;
+    }
+    result.written = true;
+
+    // 他のインスタンスを追随させる（外側から処理し、内側は外側の置換で作り直される）。
+    // 比較は正規化パスで行い、大文字小文字・区切り違いを取りこぼさない。
+    std::vector<std::uint32_t> followers;
+    for (const Engine::Entity& entity : m_scene.GetEntities()) {
+        if (entity.id != excludeRootId && !entity.prefabPath.empty() &&
+            IsSamePrefabPath(entity.prefabPath, normalized)) {
+            followers.push_back(entity.id);
+        }
+    }
+    const auto depthOf = [this](std::uint32_t id) {
+        int depth = 0;
+        std::vector<std::uint32_t> visited;
+        const Engine::Entity* current = m_scene.FindEntity(id);
+        while (current && current->parentId != 0 &&
+               std::find(visited.begin(), visited.end(), current->id) == visited.end()) {
+            visited.push_back(current->id);
+            ++depth;
+            current = m_scene.FindEntity(current->parentId);
+        }
+        return depth;
+    };
+    std::sort(followers.begin(), followers.end(),
+              [&](std::uint32_t a, std::uint32_t b) { return depthOf(a) < depthOf(b); });
+    for (std::uint32_t followerId : followers) {
+        const Engine::Entity* follower = m_scene.FindEntity(followerId);
+        if (!follower) {
+            continue; // 外側の置換で作り直し済み
+        }
+        const std::string followerName = follower->name;
+        if (m_scene.ReplacePrefabInstance(followerId, prefabJson, MakePrefabLoader()) == 0) {
+            result.failedFollowers.push_back(followerName);
+            Core::LogError("Editor: prefab follower update failed: " + followerName +
+                           " (" + normalized + ")");
+        }
+    }
+    return result;
 }
 
 Engine::Scene::PrefabLoader EditorScene::MakePrefabLoader() {
@@ -1674,6 +1810,14 @@ Engine::Scene::PrefabLoader EditorScene::MakePrefabLoader() {
 void EditorScene::InstantiatePrefabAsset(const std::string& relativePath, std::uint32_t parentId,
                                          const Core::Vec3* worldPosition) {
     if (m_playing) {
+        return;
+    }
+    // 自分のインスタンス内部への配置は、後のApplyで自己参照サイクルになるため防ぐ。
+    if (parentId != 0 && IsInsideOwnPrefabInstance(relativePath, parentId)) {
+        ShowResult("Instantiate Prefab Failed",
+                   "A prefab cannot be placed inside its own instance:\n" + relativePath);
+        Core::LogError("Editor: prefab placement inside its own instance rejected: " +
+                       relativePath);
         return;
     }
     std::string prefabJson;
@@ -1711,29 +1855,53 @@ void EditorScene::CreatePrefabsFromSelection() {
     std::error_code error;
     fs::create_directories(projectDir / L"assets", error);
 
-    // 保存先をプロジェクト基準の相対パスへ変換する（外側なら失敗）。
-    const auto toRelativePath = [&](const fs::path& fullPath, std::string& outRelative) {
-        const fs::path relative = fs::relative(fullPath, projectDir, error);
-        if (error || relative.empty() || relative.native().rfind(L"..", 0) == 0) {
-            return false;
-        }
-        outRelative = WideToUtf8(relative.generic_wstring());
-        return true;
+    // プレハブ1件を保存してリンクする。保存先の検証（プロジェクト内・
+    // assets/ 配下）を書き込みより先に行い、検証に落ちた場合は書かない。
+    // Projectパネルは assets/ 配下だけを走査するため、保存先もそこに限る
+    // （保存したプレハブがパネルに出ない状態を作らない）。
+    // 既存ファイルの上書き時は、Applyと同じく他インスタンスを追随させる。
+    struct SaveOutcome {
+        bool saved = false;
+        std::string error;
+        std::vector<std::string> failedFollowers;
     };
-    // プレハブ1件を保存してリンクする。
     const auto saveOne = [&](std::uint32_t rootId, const fs::path& destination) {
-        const std::string prefabJson = m_scene.SerializePrefab(rootId);
-        if (prefabJson.empty() || !WriteTextFile(destination.wstring(), prefabJson)) {
-            return false;
-        }
+        SaveOutcome outcome;
         std::string relativePath;
-        if (!toRelativePath(destination, relativePath)) {
-            return false;
+        if (!TryMakeProjectRelativePath(destination, projectDir, relativePath)) {
+            outcome.error = "The prefab must be saved inside the project folder.";
+            return outcome;
+        }
+        std::string normalized;
+        if (!NormalizeProjectRelativePath(relativePath, normalized) ||
+            !IsUnderAssetsDirectory(normalized)) {
+            outcome.error = "The prefab must be saved under the project's assets/ folder:\n" +
+                            relativePath;
+            return outcome;
+        }
+        const std::string prefabJson = m_scene.SerializePrefab(rootId);
+        const PrefabWriteResult writeResult =
+            WritePrefabAndUpdateFollowers(rootId, normalized, prefabJson);
+        if (!writeResult.written) {
+            outcome.error = writeResult.error;
+            return outcome;
         }
         if (Engine::Entity* entity = m_scene.FindEntity(rootId)) {
-            entity->prefabPath = relativePath;
+            entity->prefabPath = normalized;
         }
-        return true;
+        outcome.saved = true;
+        outcome.failedFollowers = writeResult.failedFollowers;
+        return outcome;
+    };
+    // 追随失敗をまとめて知らせる文面を作る（無言の部分適用にしない）。
+    const auto followerFailureText = [](const std::vector<std::string>& failed) {
+        std::string text = "\n\n" + std::to_string(failed.size()) +
+                           " instance(s) could not be updated and kept their old content:";
+        for (const std::string& name : failed) {
+            text += "\n- " + name;
+        }
+        text += "\nSee the Console for details.";
+        return text;
     };
 
     if (roots.size() == 1) {
@@ -1742,9 +1910,9 @@ void EditorScene::CreatePrefabsFromSelection() {
             return;
         }
         const std::wstring defaultName = SanitizeFileName(entity->name) + L".prefab.json";
-        std::wstring chosen =
-            ShowFileDialog(m_engine->GetWindow().GetHandle(), true, DialogKind::Prefab,
-                           defaultName);
+        std::wstring chosen = ShowFileDialog(m_engine->GetWindow().GetHandle(), true,
+                                             DialogKind::Prefab, defaultName,
+                                             (projectDir / L"assets").wstring());
         if (chosen.empty()) {
             return;
         }
@@ -1752,10 +1920,14 @@ void EditorScene::CreatePrefabsFromSelection() {
         if (!AssetPathHasExtension(WideToUtf8(destination.generic_wstring()), ".prefab.json")) {
             destination += L".prefab.json";
         }
-        if (!saveOne(roots[0], destination)) {
-            ShowResult("Create Prefab Failed",
-                       "Could not save the prefab inside the project folder.");
+        const SaveOutcome outcome = saveOne(roots[0], destination);
+        if (!outcome.saved) {
+            ShowResult("Create Prefab Failed", outcome.error);
             return;
+        }
+        if (!outcome.failedFollowers.empty()) {
+            ShowResult("Create Prefab",
+                       "The prefab was saved." + followerFailureText(outcome.failedFollowers));
         }
         Core::LogInfo("Editor: prefab created");
         return;
@@ -1763,6 +1935,7 @@ void EditorScene::CreatePrefabsFromSelection() {
 
     // 複数選択時はダイアログを繰り返さず、assets/ 配下へ名前で直接保存する。
     int savedCount = 0;
+    std::vector<std::string> failures;
     for (std::uint32_t rootId : roots) {
         const Engine::Entity* entity = m_scene.FindEntity(rootId);
         if (!entity) {
@@ -1775,12 +1948,24 @@ void EditorScene::CreatePrefabsFromSelection() {
                           (SanitizeFileName(entity->name) + L"_" + std::to_wstring(suffix) +
                            L".prefab.json");
         }
-        if (saveOne(rootId, destination)) {
+        const SaveOutcome outcome = saveOne(rootId, destination);
+        if (outcome.saved) {
             ++savedCount;
+            for (const std::string& name : outcome.failedFollowers) {
+                failures.push_back(name);
+            }
+        } else {
+            failures.push_back(entity->name + ": " + outcome.error);
         }
     }
-    ShowResult("Create Prefabs",
-               std::to_string(savedCount) + " prefab(s) saved under assets/.");
+    std::string message = std::to_string(savedCount) + " prefab(s) saved under assets/.";
+    if (!failures.empty()) {
+        message += "\n\n" + std::to_string(failures.size()) + " item(s) had problems:";
+        for (const std::string& failure : failures) {
+            message += "\n- " + failure;
+        }
+    }
+    ShowResult("Create Prefabs", message);
     Core::LogInfo("Editor: prefabs created");
 }
 
@@ -1823,38 +2008,24 @@ void EditorScene::ExecutePendingPrefabAction() {
     }
     // Apply: インスタンスの内容でプレハブファイルを上書きし、他のインスタンスを追随させる。
     // ファイルの変更はUndo対象外（シーン側の追随だけがUndoで戻る）。
+    // サイクル・展開不能が見込まれる場合は書き込まず、追随失敗は件数と
+    // 対象をポップアップで知らせる（無言の部分適用にしない）。
     const std::string prefabJson = m_scene.SerializePrefab(rootId);
-    namespace fs = std::filesystem;
-    const fs::path fullPath = fs::path(GetProjectDirectory()) /
-                              fs::path(std::u8string(prefabPath.begin(), prefabPath.end()));
-    if (prefabJson.empty() || !WriteTextFile(fullPath.wstring(), prefabJson)) {
-        ShowResult("Apply Prefab Failed", "Could not write the prefab file:\n" + prefabPath);
+    const PrefabWriteResult writeResult =
+        WritePrefabAndUpdateFollowers(rootId, prefabPath, prefabJson);
+    if (!writeResult.written) {
+        ShowResult("Apply Prefab Failed", writeResult.error);
         return;
     }
-    // 追随対象は外側のインスタンスから処理する（内側は外側の置換で作り直されるため）。
-    std::vector<std::uint32_t> followers;
-    for (const Engine::Entity& entity : m_scene.GetEntities()) {
-        if (entity.id != rootId && entity.prefabPath == prefabPath) {
-            followers.push_back(entity.id);
+    if (!writeResult.failedFollowers.empty()) {
+        std::string message = "The prefab file was updated, but " +
+                              std::to_string(writeResult.failedFollowers.size()) +
+                              " instance(s) could not be updated and kept their old content:";
+        for (const std::string& name : writeResult.failedFollowers) {
+            message += "\n- " + name;
         }
-    }
-    const auto depthOf = [this](std::uint32_t id) {
-        int depth = 0;
-        std::vector<std::uint32_t> visited;
-        const Engine::Entity* current = m_scene.FindEntity(id);
-        while (current && current->parentId != 0 &&
-               std::find(visited.begin(), visited.end(), current->id) == visited.end()) {
-            visited.push_back(current->id);
-            ++depth;
-            current = m_scene.FindEntity(current->parentId);
-        }
-        return depth;
-    };
-    std::sort(followers.begin(), followers.end(),
-              [&](std::uint32_t a, std::uint32_t b) { return depthOf(a) < depthOf(b); });
-    for (std::uint32_t followerId : followers) {
-        // 外側の置換で消えたIDは FindEntity で弾かれる。
-        m_scene.ReplacePrefabInstance(followerId, prefabJson, MakePrefabLoader());
+        message += "\nSee the Console for details.";
+        ShowResult("Apply Prefab", message);
     }
     Core::LogInfo("Editor: prefab applied");
 }
@@ -2244,12 +2415,14 @@ void EditorScene::DrawMenuBar() {
             if (!m_projectPath.empty()) {
                 if (ImGui::MenuItem("Set Current Scene as Start Scene")) {
                     namespace fs = std::filesystem;
-                    std::error_code error;
-                    const fs::path relative = fs::relative(
-                        fs::path(m_scenePath), fs::path(GetProjectDirectory()), error);
-                    if (!m_scenePath.empty() && !error && !relative.empty() &&
-                        relative.native().rfind(L"..", 0) != 0) {
-                        m_projectSettings.startScene = WideToUtf8(relative.generic_wstring());
+                    std::string relativeUtf8;
+                    // プレハブ（.prefab.json）は開始シーンにできない。
+                    if (!m_scenePath.empty() &&
+                        TryMakeProjectRelativePath(fs::path(m_scenePath),
+                                                   fs::path(GetProjectDirectory()),
+                                                   relativeUtf8) &&
+                        ClassifyAssetPath(relativeUtf8) == AssetKind::Scene) {
+                        m_projectSettings.startScene = relativeUtf8;
                         if (Engine::SaveProjectSettings(fs::path(m_projectPath),
                                                         m_projectSettings)) {
                             Core::LogInfo("Editor: start scene set to " +
@@ -2291,15 +2464,6 @@ void EditorScene::DrawMenuBar() {
                 FocusSelected();
             }
             ImGui::EndDisabled();
-            ImGui::Separator();
-            // Play制御（一時停止とコマ送り）はPlay中のみ有効。
-            if (ImGui::MenuItem(m_paused ? "Resume" : "Pause", "Ctrl+Shift+P", false,
-                                m_playing)) {
-                SetPlayPaused(!m_paused);
-            }
-            if (ImGui::MenuItem("Step One Frame", nullptr, false, m_playing)) {
-                RequestStepFrame();
-            }
             ImGui::EndMenu();
         }
         ImGui::Separator();
@@ -2307,39 +2471,7 @@ void EditorScene::DrawMenuBar() {
             if (ImGui::Button("Stop")) {
                 StopPlay();
             }
-            // 一時停止の切り替え（Ctrl+Shift+Pでも可）。一時停止中は強調表示する。
-            // クリックで m_paused が反転するため、Push/Pop の判定は描画前の値で揃える。
-            const bool pauseHighlighted = m_paused;
-            if (pauseHighlighted) {
-                ImGui::PushStyleColor(ImGuiCol_Button, {0.85f, 0.60f, 0.20f, 1.0f});
-            }
-            if (ImGui::Button(m_paused ? "Resume" : "Pause")) {
-                SetPlayPaused(!m_paused);
-            }
-            if (pauseHighlighted) {
-                ImGui::PopStyleColor();
-            }
-            if (ImGui::IsItemHovered()) {
-                ImGui::SetTooltip("Pause / resume simulation (Ctrl+Shift+P)");
-            }
-            // コマ送り。押し続けると連続で進む（再生中に押すと一時停止して進む）。
-            ImGui::Button("Step");
-            if (ImGui::IsItemActive()) {
-                RequestStepFrame();
-            }
-            if (ImGui::IsItemHovered()) {
-                ImGui::SetTooltip("Advance one fixed step (1/60s). Hold to keep stepping.");
-            }
-            // 時間倍率。固定ステップの蓄積とアニメーション進行に掛かる。
-            ImGui::SetNextItemWidth(90.0f);
-            if (ImGui::SliderFloat("Speed", &m_timeScale, 0.1f, 2.0f, "%.2fx")) {
-                m_engine->SetTimeScale(m_timeScale);
-            }
-            if (m_paused) {
-                ImGui::TextColored({1.0f, 0.75f, 0.3f, 1.0f}, "Paused");
-            } else {
-                ImGui::TextColored({0.4f, 1.0f, 0.5f, 1.0f}, "Playing (main camera view)");
-            }
+            ImGui::TextColored({0.4f, 1.0f, 0.5f, 1.0f}, "Playing (main camera view)");
             ImGui::Separator();
             // Play中もギズモで値を試せるよう、ツール切替とスナップを出す
             // （W/E/Rキーはゲーム入力と競合するためPlay中は使わない）。
@@ -2837,7 +2969,10 @@ void EditorScene::DrawProjectPanel() {
         std::vector<SceneEntry> scenes;
         std::error_code error;
         for (const fs::directory_entry& entry : fs::directory_iterator(scenesDir, error)) {
-            if (!entry.is_regular_file() || entry.path().extension() != L".json") {
+            // .prefab.json はプレハブでありシーン一覧には出さない。
+            if (!entry.is_regular_file() ||
+                ClassifyAssetPath(WideToUtf8(entry.path().filename().generic_wstring())) !=
+                    AssetKind::Scene) {
                 continue;
             }
             SceneEntry sceneEntry;
@@ -3337,18 +3472,10 @@ void EditorScene::DrawInspectorPanel() {
     ImGui::Begin("Inspector");
     if (m_playing) {
         // Play中であることと、変更がStopで破棄されることを明示する。
-        if (m_paused) {
-            ImGui::TextColored({1.0f, 0.75f, 0.3f, 1.0f}, "Paused");
-            ImGui::TextWrapped(
-                "Simulation is paused. Value edits apply on the next step or resume "
-                "and are discarded on Stop. "
-                "Use Copy to Edit Scene to keep the selected values.");
-        } else {
-            ImGui::TextColored({0.4f, 1.0f, 0.5f, 1.0f}, "Playing");
-            ImGui::TextWrapped(
-                "Value edits apply immediately and are discarded on Stop. "
-                "Use Copy to Edit Scene to keep the selected values.");
-        }
+        ImGui::TextColored({0.4f, 1.0f, 0.5f, 1.0f}, "Playing");
+        ImGui::TextWrapped(
+            "Value edits apply immediately and are discarded on Stop. "
+            "Use Copy to Edit Scene to keep the selected values.");
         const bool canCopy = CanCopyToEditScene() && !m_selectedIds.empty();
         ImGui::BeginDisabled(!canCopy);
         if (ImGui::Button("Copy to Edit Scene")) {
@@ -3453,11 +3580,40 @@ void EditorScene::DrawInspectorPanel() {
 
     // 名前。改名時は名前参照のIK対象も追随させる。
     // 名前と親は参照・構造に関わるためPlay中は変更できない。
-    char nameBuffer[128];
-    CopyUtf8Truncated(nameBuffer, sizeof(nameBuffer), entity->name);
+    // 編集中はローカルバッファに保持し、確定時（Enter・フォーカス喪失）
+    // だけ改名する。キー入力ごとに改名すると、改名の一意化と組み合わさって
+    // 入力途中で名前が変わりうるため。
+    if (m_nameEditActive && m_nameEditEntityId != entity->id) {
+        // 選択が変わった場合は、前のエンティティの未確定編集を確定してから切り替える
+        // （Play中は名前変更が構造変更のため確定しない）。
+        if (!m_playing) {
+            if (Engine::Entity* previous = m_scene.FindEntity(m_nameEditEntityId)) {
+                if (m_nameEditBuffer[0] != '\0' && previous->name != m_nameEditBuffer) {
+                    m_scene.RenameEntity(previous->id, m_nameEditBuffer);
+                }
+            }
+        }
+        m_nameEditActive = false;
+    }
+    if (!m_nameEditActive || m_nameEditEntityId != entity->id) {
+        CopyUtf8Truncated(m_nameEditBuffer, sizeof(m_nameEditBuffer), entity->name);
+        m_nameEditEntityId = entity->id;
+    }
     ImGui::BeginDisabled(m_playing);
-    if (ImGui::InputText("Name", nameBuffer, sizeof(nameBuffer))) {
-        m_scene.RenameEntity(entity->id, nameBuffer);
+    ImGui::InputText("Name", m_nameEditBuffer, sizeof(m_nameEditBuffer));
+    if (ImGui::IsItemActivated()) {
+        m_nameEditActive = true;
+    }
+    if (ImGui::IsItemDeactivatedAfterEdit()) {
+        m_nameEditActive = false;
+        if (!m_playing && m_nameEditBuffer[0] != '\0' && entity->name != m_nameEditBuffer) {
+            m_scene.RenameEntity(entity->id, m_nameEditBuffer);
+        }
+        // 一意化で変わった名前も含め、確定後の名前へバッファを合わせる。
+        CopyUtf8Truncated(m_nameEditBuffer, sizeof(m_nameEditBuffer), entity->name);
+    } else if (ImGui::IsItemDeactivated()) {
+        m_nameEditActive = false;
+        CopyUtf8Truncated(m_nameEditBuffer, sizeof(m_nameEditBuffer), entity->name);
     }
     ImGui::EndDisabled();
     if (m_playing) {
@@ -5166,7 +5322,10 @@ void EditorScene::DrawProjectSettingsPopup() {
             std::error_code error;
             const fs::path scenesDir = fs::path(GetProjectDirectory()) / L"scenes";
             for (const fs::directory_entry& entry : fs::directory_iterator(scenesDir, error)) {
-                if (!entry.is_regular_file() || entry.path().extension() != L".json") {
+                // .prefab.json はプレハブであり開始シーン候補には出さない。
+                if (!entry.is_regular_file() ||
+                    ClassifyAssetPath(WideToUtf8(entry.path().filename().generic_wstring())) !=
+                        AssetKind::Scene) {
                     continue;
                 }
                 const std::string relative = WideToUtf8(
@@ -5296,16 +5455,14 @@ void EditorScene::DrawViewportPanel() {
                                   up * (ndcY * tanHalf))
                                      .Normalized();
                     }
-                    Core::Vec3 dropPosition = origin;
+                    // 平面と交わらない上向きレイ等ではカメラ位置に置かず、
+                    // カメラ前方へ一定距離置く（ComputeViewportDropPosition）。
                     Engine::RaycastHit hit;
-                    if (m_scene.Raycast(origin, rayDir, 1e9f, 0, hit)) {
-                        dropPosition = hit.point;
-                    } else if (std::abs(rayDir.y) > 1e-6f) {
-                        const float t = -origin.y / rayDir.y;
-                        if (t > 0.0f) {
-                            dropPosition = origin + rayDir * t;
-                        }
-                    }
+                    const bool raycastHit = m_scene.Raycast(origin, rayDir, 1e9f, 0, hit);
+                    const DropPosition computed = ComputeViewportDropPosition(
+                        {origin.x, origin.y, origin.z}, {rayDir.x, rayDir.y, rayDir.z},
+                        raycastHit, {hit.point.x, hit.point.y, hit.point.z}, m_viewport2D);
+                    const Core::Vec3 dropPosition{computed.x, computed.y, computed.z};
                     InstantiatePrefabAsset(dropped, 0, &dropPosition);
                 }
             }
