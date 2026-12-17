@@ -1,0 +1,59 @@
+{
+  "entities": [
+    {
+      "collider": {
+        "offset": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "radius": 0.44999998807907104,
+        "shape": "Sphere",
+        "size": [
+          1.0,
+          1.0,
+          1.0
+        ],
+        "trigger": true
+      },
+      "id": 37,
+      "mesh": {
+        "checker": false,
+        "color": [
+          0.4000000059604645,
+          0.8500000238418579,
+          1.0,
+          1.0
+        ],
+        "materialMetallic": -1.0,
+        "materialRoughness": -1.0,
+        "model": "",
+        "texture": "",
+        "type": "Sphere",
+        "uvRepeat": 0.0
+      },
+      "name": "Crystal",
+      "parent": 0,
+      "position": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "scale": [
+        0.2199999988079071,
+        0.3499999940395355,
+        0.2199999988079071
+      ],
+      "script": {
+        "path": "assets/Crystal.cs"
+      }
+    }
+  ],
+  "name": "Crystal",
+  "version": 1
+}

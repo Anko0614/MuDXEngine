@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <optional>
 #include <set>
@@ -337,6 +338,10 @@ struct Entity {
     std::uint32_t id = 0;       // 0は無効
     std::string name;
     std::uint32_t parentId = 0; // 0はルート
+    // プレハブインスタンスのルートのみ有効なリンク先（.prefab.json の相対パス）。
+    // 空なら通常エンティティ。インスタンスは展開済みデータで保持され、
+    // 実行時（Player）ではこのリンクを使わない。
+    std::string prefabPath;
     TransformComponent transform;
     std::optional<MeshRendererComponent> meshRenderer;
     std::optional<SpriteRendererComponent> spriteRenderer;
@@ -405,14 +410,46 @@ public:
     // 直近のUpdateで発生した衝突イベント（スクリプトへの通知用）。
     const std::vector<CollisionEvent>& GetCollisionEvents() const { return m_collisionEvents; }
 
-    // JSON形式で保存・読み込みする（形式バージョン15。旧バージョンも読める）。
+    // JSON形式で保存・読み込みする（形式バージョン17。旧バージョンも読める）。
     std::string Serialize() const;
     bool Deserialize(const std::string& jsonText);
+
+    // ---- プレハブ ----
+    // プレハブファイルの読み込み手段（相対パス→JSONテキスト）。エディタが
+    // プロジェクトフォルダ基準のファイル読み込みを渡す。ネストしたプレハブの
+    // 展開に使う。読み込めなければ false を返すこと。
+    using PrefabLoader =
+        std::function<bool(const std::string& prefabPath, std::string& outJsonText)>;
+
+    // エンティティ（子孫ごと）をプレハブJSONへ変換する。見つからなければ空文字列。
+    // ルートの親とプレハブリンクはファイル側では外す（プレハブ自身を指さないため）。
+    std::string SerializePrefab(std::uint32_t rootId) const;
+    // プレハブを配置する。ネストしたインスタンスは展開され、循環参照は
+    // 検出して失敗する（0を返す）。配置したルートには prefabPath が付く。
+    std::uint32_t InstantiatePrefab(const std::string& prefabJsonText,
+                                    const std::string& prefabPath, std::uint32_t parentId,
+                                    const PrefabLoader& loader);
+    // インスタンスの内容をプレハブの内容へ置き換える（Revert / Apply追随用）。
+    // ルートの名前・親・Transformは保持する。失敗時は元のインスタンスを残して0を返す。
+    std::uint32_t ReplacePrefabInstance(std::uint32_t instanceRootId,
+                                        const std::string& prefabJsonText,
+                                        const PrefabLoader& loader);
+    // プレハブリンクを外して通常エンティティにする（ネストしたインスタンスの
+    // リンクは残す）。リンクが無ければ false。
+    bool UnpackPrefabInstance(std::uint32_t instanceRootId);
+    // id 自身または祖先のうち、プレハブリンクを持つ最も近いエンティティ（無ければ0）。
+    std::uint32_t FindPrefabInstanceRoot(std::uint32_t id) const;
 
     // エディタの初期表示用デモシーンを作る。
     void CreateDefaultScene();
 
 private:
+    // sourceEntities 内のサブツリーをこのシーンへ複製して追加する（複製・プレハブ配置で共用）。
+    // IDは新規発行し、名前はこのシーン内で一意にし、サブツリー内を指すIK対象名を張り替える。
+    // 新しいルートのIDを返す（見つからなければ0）。
+    std::uint32_t AppendSubtreeCopy(const std::vector<Entity>& sourceEntities,
+                                    std::uint32_t sourceRootId, std::uint32_t parentId);
+
     // 物理ステップ（重力・移動・衝突解決・イベント収集）。
     void StepPhysics(float deltaTime);
     // 物理の1サブステップ。高速移動時のすり抜けを防ぐため、StepPhysicsが分割して呼ぶ。

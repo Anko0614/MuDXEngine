@@ -66,6 +66,7 @@ private:
         Collider,
         Rigidbody,
         Script,
+        Prefab,
         Count,
     };
     // コンポーネント欄のヘッダーを描く。開いていて本文を描くべき場合に true を返す。
@@ -173,6 +174,20 @@ private:
     std::string ImportAssetFile(const std::wstring& sourcePath);
     void ApplyAssetDrop(const std::string& relativePath, bool createEntity);
     void CreateEntityFromAsset(const std::string& relativePath);
+
+    // プレハブ関連。パスはプロジェクト基準の相対パス（'/'区切り）。
+    // プレハブファイルを読み込む（プロジェクトフォルダ基準）。
+    bool LoadPrefabText(const std::string& relativePath, std::string& outText);
+    // ネスト展開用のローダー（LoadPrefabText を束ねる）。
+    Engine::Scene::PrefabLoader MakePrefabLoader();
+    // プレハブを配置して選択する。worldPosition を渡すとワールド座標で置く。
+    void InstantiatePrefabAsset(const std::string& relativePath, std::uint32_t parentId,
+                                const Core::Vec3* worldPosition = nullptr);
+    // 選択ルートをプレハブとして保存し、リンクする（単一は保存ダイアログ、
+    // 複数は assets/ 配下へ名前で直接保存する）。
+    void CreatePrefabsFromSelection();
+    // Inspectorのプレハブ操作（Apply / Revert / Unpack）の保留実行。
+    void ExecutePendingPrefabAction();
     // エンティティ用のC#スクリプト雛形を assets/ に作って割り当てる。
     void CreateScriptForEntity(Engine::Entity& entity);
     // スクリプトファイルを既定のテキストエディタで開く。
@@ -225,6 +240,13 @@ private:
     std::uint32_t m_pendingCreateParent = 0;
     std::vector<std::uint32_t> m_pendingDeleteIds;    // 削除するエンティティID（描画後に実行）
     std::vector<std::uint32_t> m_pendingDuplicateIds; // 複製するエンティティID（描画後に実行）
+    bool m_pendingCreatePrefab = false;               // 選択からプレハブを作成する（描画後に実行）
+    std::string m_pendingInstantiatePrefabPath;       // 配置するプレハブ（空ならなし）
+    std::uint32_t m_pendingInstantiatePrefabParent = 0;
+    // Inspectorのプレハブ操作（描画中のエンティティ差し替えを避けるため保留する）。
+    enum class PrefabAction { None, Apply, Revert, Unpack };
+    PrefabAction m_pendingPrefabAction = PrefabAction::None;
+    std::uint32_t m_pendingPrefabRootId = 0;
     int m_gizmoOperation = 0; // 0:移動 1:回転 2:拡大（ImGuizmo::OPERATIONと対応）
     bool m_gizmoLocal = true; // true:ローカル軸、false:ワールド軸
 

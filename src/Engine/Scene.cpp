@@ -175,21 +175,30 @@ void Scene::RenameEntity(std::uint32_t id, const std::string& newName) {
     }
 }
 
-std::uint32_t Scene::DuplicateEntity(std::uint32_t id) {
-    if (!FindEntity(id)) {
+std::uint32_t Scene::AppendSubtreeCopy(const std::vector<Entity>& sourceEntities,
+                                       std::uint32_t sourceRootId, std::uint32_t parentId) {
+    const auto findSource = [&sourceEntities](std::uint32_t id) -> const Entity* {
+        for (const Entity& entity : sourceEntities) {
+            if (entity.id == id) {
+                return &entity;
+            }
+        }
+        return nullptr;
+    };
+    if (!findSource(sourceRootId)) {
         return 0;
     }
-    // 対象と子孫を集める（親が先に来る順序で）。
-    std::vector<std::uint32_t> sources{id};
+    // 対象と子孫を集める（親が先に来る順序で。循環でも重複で増えないよう防ぐ）。
+    std::vector<std::uint32_t> sources{sourceRootId};
     for (std::size_t i = 0; i < sources.size(); ++i) {
-        for (const Entity& entity : m_entities) {
+        for (const Entity& entity : sourceEntities) {
             if (entity.parentId == sources[i] &&
                 std::find(sources.begin(), sources.end(), entity.id) == sources.end()) {
                 sources.push_back(entity.id);
             }
         }
     }
-    // 新しいIDを割り当て、親子関係を張り替える。ルートの親は元の親のまま。
+    // 新しいIDを割り当て、親子関係を張り替える。ルートの親は指定された親にする。
     std::vector<std::pair<std::uint32_t, std::uint32_t>> idMap;
     for (std::uint32_t sourceId : sources) {
         idMap.emplace_back(sourceId, m_nextId++);
@@ -204,9 +213,9 @@ std::uint32_t Scene::DuplicateEntity(std::uint32_t id) {
     };
     std::vector<Entity> copies;
     for (std::uint32_t sourceId : sources) {
-        Entity copy = *FindEntity(sourceId);
+        Entity copy = *findSource(sourceId);
         copy.id = mapId(sourceId);
-        copy.parentId = mapId(copy.parentId);
+        copy.parentId = sourceId == sourceRootId ? parentId : mapId(copy.parentId);
         copies.push_back(std::move(copy));
     }
     // 複製側の名前を一意にする。同名のままだと名前参照（IK対象等）が
@@ -234,13 +243,20 @@ std::uint32_t Scene::DuplicateEntity(std::uint32_t id) {
             }
         }
     }
-    // 複製サブツリー内のエンティティを指していたIK対象を、複製側へ張り替える。
-    // 参照名は複製前のシーンで解決し、その解決先が複製対象に含まれる場合だけ張り替える。
+    // サブツリー内のエンティティを指していたIK対象を、複製側へ張り替える。
+    // 参照名は複製元の一覧で解決し、その解決先が複製対象に含まれる場合だけ張り替える
+    // （対象外への参照は名前のまま残し、配置先シーンで解決される）。
     const auto remapTargetName = [&](std::string& targetName) {
         if (targetName.empty()) {
             return;
         }
-        const Entity* resolved = FindEntityByName(targetName);
+        const Entity* resolved = nullptr;
+        for (const Entity& entity : sourceEntities) {
+            if (entity.name == targetName) {
+                resolved = &entity;
+                break;
+            }
+        }
         if (!resolved) {
             return;
         }
@@ -264,11 +280,20 @@ std::uint32_t Scene::DuplicateEntity(std::uint32_t id) {
             remapTargetName(chain.targetName);
         }
     }
-    const std::uint32_t newRootId = mapId(id);
+    const std::uint32_t newRootId = mapId(sourceRootId);
     for (Entity& copy : copies) {
         m_entities.push_back(std::move(copy));
     }
     return newRootId;
+}
+
+std::uint32_t Scene::DuplicateEntity(std::uint32_t id) {
+    const Entity* source = FindEntity(id);
+    if (!source) {
+        return 0;
+    }
+    // ルートの親は元の親のまま複製する。
+    return AppendSubtreeCopy(m_entities, id, source->parentId);
 }
 
 void Scene::DestroyEntity(std::uint32_t id) {
@@ -1038,254 +1063,634 @@ void Scene::StepPhysicsSubstep(
     }
 }
 
+namespace {
+
+// エンティティ1件をJSONへ変換する（シーン保存とプレハブ保存で共用）。
+Json EntityToJson(const Entity& entity) {
+    Json item;
+    item["id"] = entity.id;
+    item["name"] = entity.name;
+    item["parent"] = entity.parentId;
+    if (!entity.prefabPath.empty()) {
+        item["prefab"] = entity.prefabPath;
+    }
+    item["position"] = Vec3ToJson(entity.transform.position);
+    item["rotation"] = Vec3ToJson(entity.transform.rotation);
+    item["scale"] = Vec3ToJson(entity.transform.scale);
+    if (entity.meshRenderer) {
+        item["mesh"] = {
+            {"type", MeshTypeToString(entity.meshRenderer->mesh)},
+            {"color", ColorToJson(entity.meshRenderer->color)},
+            {"checker", entity.meshRenderer->checkerTexture},
+            {"uvRepeat", entity.meshRenderer->uvRepeat},
+            {"texture", entity.meshRenderer->texturePath},
+            {"model", entity.meshRenderer->modelPath},
+            {"materialRoughness", entity.meshRenderer->materialRoughness},
+            {"materialMetallic", entity.meshRenderer->materialMetallic},
+        };
+    }
+    if (entity.spriteRenderer) {
+        item["sprite"] = {
+            {"texture", entity.spriteRenderer->texturePath},
+            {"color", ColorToJson(entity.spriteRenderer->color)},
+            {"size", Vec2ToJson(entity.spriteRenderer->size)},
+            {"flipX", entity.spriteRenderer->flipX},
+            {"flipY", entity.spriteRenderer->flipY},
+            {"sortingOrder", entity.spriteRenderer->sortingOrder},
+        };
+    }
+    if (entity.textRenderer) {
+        item["text"] = {
+            {"text", entity.textRenderer->text},
+            {"font", entity.textRenderer->fontPath},
+            {"size", entity.textRenderer->size},
+            {"color", ColorToJson(entity.textRenderer->color)},
+            {"alignment", static_cast<int>(entity.textRenderer->alignment)},
+            {"sortingOrder", entity.textRenderer->sortingOrder},
+        };
+    }
+    if (entity.audioSource) {
+        item["audio"] = {
+            {"clip", entity.audioSource->clipPath},
+            {"volume", entity.audioSource->volume},
+            {"pitch", entity.audioSource->pitch},
+            {"loop", entity.audioSource->loop},
+            {"playOnStart", entity.audioSource->playOnStart},
+        };
+    }
+    if (entity.particleEmitter) {
+        const ParticleEmitterComponent& particle = *entity.particleEmitter;
+        item["particle"] = {
+            {"texture", particle.texturePath},
+            {"maxParticles", particle.maxParticles},
+            {"emissionRate", particle.emissionRate},
+            {"burstCount", particle.burstCount},
+            {"lifetimeMin", particle.lifetimeMin},
+            {"lifetimeMax", particle.lifetimeMax},
+            {"speedMin", particle.speedMin},
+            {"speedMax", particle.speedMax},
+            {"direction", Vec3ToJson(particle.direction)},
+            {"spreadAngle", particle.spreadAngle},
+            {"gravity", Vec3ToJson(particle.gravity)},
+            {"startSize", particle.startSize},
+            {"endSize", particle.endSize},
+            {"startColor", ColorToJson(particle.startColor)},
+            {"endColor", ColorToJson(particle.endColor)},
+            {"rotationSpeed", particle.rotationSpeed},
+            {"loop", particle.loop},
+            {"playOnStart", particle.playOnStart},
+            {"worldSpace", particle.worldSpace},
+            {"blendMode", static_cast<int>(particle.blendMode)},
+            {"sortingOrder", particle.sortingOrder},
+        };
+    }
+    if (entity.light) {
+        item["light"] = {
+            {"color", ColorToJson(entity.light->color)},
+            {"intensity", entity.light->intensity},
+            {"castShadow", entity.light->castShadow},
+            {"shadowStrength", entity.light->shadowStrength},
+            {"shadowDistance", entity.light->shadowDistance},
+            {"shadowMapSize", entity.light->shadowMapSize},
+            {"ambientStrength", entity.light->ambientStrength},
+        };
+    }
+    if (entity.camera) {
+        item["camera"] = {
+            {"fovY", entity.camera->fovY},
+            {"isMain", entity.camera->isMain},
+            {"orthographic", entity.camera->orthographic},
+            {"orthoHalfHeight", entity.camera->orthoHalfHeight},
+        };
+    }
+    if (entity.rotator) {
+        item["rotator"] = {
+            {"degreesPerSecond", Vec3ToJson(entity.rotator->degreesPerSecond)},
+        };
+    }
+    if (entity.collider) {
+        item["collider"] = {
+            {"shape", ColliderShapeToString(entity.collider->shape)},
+            {"size", Vec3ToJson(entity.collider->size)},
+            {"radius", entity.collider->radius},
+            {"offset", Vec3ToJson(entity.collider->offset)},
+            {"trigger", entity.collider->isTrigger},
+        };
+    }
+    if (entity.rigidbody) {
+        item["rigidbody"] = {
+            {"velocity", Vec3ToJson(entity.rigidbody->velocity)},
+            {"gravity", entity.rigidbody->useGravity},
+            {"bounciness", entity.rigidbody->bounciness},
+        };
+    }
+    if (entity.script) {
+        item["script"] = {
+            {"path", entity.script->scriptPath},
+        };
+    }
+    if (entity.animator) {
+        const AnimatorComponent& animator = *entity.animator;
+        Json animatorJson = {
+            {"idle", animator.idleEnabled},
+            {"speed", animator.speed},
+            {"blink", animator.blinkEnabled},
+            {"motion", animator.motionPath},
+            {"clip", animator.clipName},
+            {"loop", animator.loop},
+            {"playing", animator.playing},
+            {"idleWithClip", animator.idleWithClip},
+            {"springEnabled", animator.springEnabled},
+            {"lookAtEnabled", animator.lookAtEnabled},
+            {"lookAtTarget", animator.lookAtTargetName},
+            {"lookAtWeight", animator.lookAtWeight},
+            {"lookAtChestWeight", animator.lookAtChestWeight},
+            {"lookAtNeckWeight", animator.lookAtNeckWeight},
+            {"lookAtHeadWeight", animator.lookAtHeadWeight},
+            {"lookAtMaxAngle", animator.lookAtMaxAngle},
+            {"lookAtSmoothTime", animator.lookAtSmoothTime},
+            {"footIkEnabled", animator.footIkEnabled},
+            {"footRayLength", animator.footRayLength},
+            {"footHeightOffset", animator.footHeightOffset},
+            {"footPelvisAdjust", animator.footPelvisAdjust},
+            {"footPlantHeight", animator.footPlantHeight},
+            {"footPlantSpeed", animator.footPlantSpeed},
+            {"rootMotionMode", static_cast<int>(animator.rootMotionMode)},
+            {"rootMotionKeepY", animator.rootMotionKeepY},
+        };
+        if (!animator.ikChains.empty()) {
+            Json ikChains = Json::array();
+            for (const IkChain& chain : animator.ikChains) {
+                ikChains.push_back({
+                    {"root", chain.rootBoneName},
+                    {"mid", chain.midBoneName},
+                    {"end", chain.endBoneName},
+                    {"target", chain.targetName},
+                    {"weight", chain.weight},
+                    {"enabled", chain.enabled},
+                });
+            }
+            animatorJson["ikChains"] = std::move(ikChains);
+        }
+        if (!animator.springChains.empty() || !animator.springColliders.empty()) {
+            Json springChains = Json::array();
+            for (const SpringBoneChain& chain : animator.springChains) {
+                springChains.push_back({
+                    {"root", chain.rootBoneName},
+                    {"stiffness", chain.stiffness},
+                    {"damping", chain.damping},
+                    {"gravityScale", chain.gravityScale},
+                    {"radius", chain.radius},
+                    {"enabled", chain.enabled},
+                });
+            }
+            animatorJson["springChains"] = std::move(springChains);
+            Json springColliders = Json::array();
+            for (const SpringBoneCollider& collider : animator.springColliders) {
+                springColliders.push_back({
+                    {"bone", collider.boneName},
+                    {"offset", Vec3ToJson(collider.offset)},
+                    {"radius", collider.radius},
+                });
+            }
+            animatorJson["springColliders"] = std::move(springColliders);
+        }
+        if (animator.HasStateMachine() || !animator.parameters.empty()) {
+            animatorJson["defaultState"] = animator.defaultState;
+            Json parameters = Json::array();
+            for (const AnimatorParameter& parameter : animator.parameters) {
+                parameters.push_back({
+                    {"name", parameter.name},
+                    {"type", static_cast<int>(parameter.type)},
+                    {"float", parameter.defaultFloat},
+                    {"bool", parameter.defaultBool},
+                });
+            }
+            animatorJson["parameters"] = std::move(parameters);
+            Json states = Json::array();
+            for (const AnimationState& state : animator.states) {
+                Json stateJson = {
+                    {"name", state.name},
+                    {"motion", state.motionPath},
+                    {"clip", state.clipName},
+                    {"speed", state.speed},
+                    {"loop", state.loop},
+                };
+                if (state.rootMotionMode >= 0) {
+                    stateJson["rootMotionMode"] = state.rootMotionMode;
+                }
+                states.push_back(std::move(stateJson));
+            }
+            animatorJson["states"] = std::move(states);
+            Json transitions = Json::array();
+            for (const AnimationTransition& transition : animator.transitions) {
+                Json conditions = Json::array();
+                for (const TransitionCondition& condition : transition.conditions) {
+                    conditions.push_back({
+                        {"parameter", condition.parameter},
+                        {"kind", static_cast<int>(condition.kind)},
+                        {"threshold", condition.threshold},
+                    });
+                }
+                transitions.push_back({
+                    {"from", transition.fromState},
+                    {"to", transition.toState},
+                    {"conditions", std::move(conditions)},
+                    {"hasExitTime", transition.hasExitTime},
+                    {"exitTime", transition.exitTime},
+                    {"duration", transition.transitionDuration},
+                    {"canInterrupt", transition.canInterrupt},
+                });
+            }
+            animatorJson["transitions"] = std::move(transitions);
+        }
+        item["animator"] = std::move(animatorJson);
+    }
+    return item;
+}
+
+} // namespace
+
 std::string Scene::Serialize() const {
     Json root;
-    root["version"] = 16;
+    root["version"] = 17;
     root["name"] = name;
     root["entities"] = Json::array();
 
     for (const Entity& entity : m_entities) {
-        Json item;
-        item["id"] = entity.id;
-        item["name"] = entity.name;
-        item["parent"] = entity.parentId;
-        item["position"] = Vec3ToJson(entity.transform.position);
-        item["rotation"] = Vec3ToJson(entity.transform.rotation);
-        item["scale"] = Vec3ToJson(entity.transform.scale);
-        if (entity.meshRenderer) {
-            item["mesh"] = {
-                {"type", MeshTypeToString(entity.meshRenderer->mesh)},
-                {"color", ColorToJson(entity.meshRenderer->color)},
-                {"checker", entity.meshRenderer->checkerTexture},
-                {"uvRepeat", entity.meshRenderer->uvRepeat},
-                {"texture", entity.meshRenderer->texturePath},
-                {"model", entity.meshRenderer->modelPath},
-                {"materialRoughness", entity.meshRenderer->materialRoughness},
-                {"materialMetallic", entity.meshRenderer->materialMetallic},
-            };
-        }
-        if (entity.spriteRenderer) {
-            item["sprite"] = {
-                {"texture", entity.spriteRenderer->texturePath},
-                {"color", ColorToJson(entity.spriteRenderer->color)},
-                {"size", Vec2ToJson(entity.spriteRenderer->size)},
-                {"flipX", entity.spriteRenderer->flipX},
-                {"flipY", entity.spriteRenderer->flipY},
-                {"sortingOrder", entity.spriteRenderer->sortingOrder},
-            };
-        }
-        if (entity.textRenderer) {
-            item["text"] = {
-                {"text", entity.textRenderer->text},
-                {"font", entity.textRenderer->fontPath},
-                {"size", entity.textRenderer->size},
-                {"color", ColorToJson(entity.textRenderer->color)},
-                {"alignment", static_cast<int>(entity.textRenderer->alignment)},
-                {"sortingOrder", entity.textRenderer->sortingOrder},
-            };
-        }
-        if (entity.audioSource) {
-            item["audio"] = {
-                {"clip", entity.audioSource->clipPath},
-                {"volume", entity.audioSource->volume},
-                {"pitch", entity.audioSource->pitch},
-                {"loop", entity.audioSource->loop},
-                {"playOnStart", entity.audioSource->playOnStart},
-            };
-        }
-        if (entity.particleEmitter) {
-            const ParticleEmitterComponent& particle = *entity.particleEmitter;
-            item["particle"] = {
-                {"texture", particle.texturePath},
-                {"maxParticles", particle.maxParticles},
-                {"emissionRate", particle.emissionRate},
-                {"burstCount", particle.burstCount},
-                {"lifetimeMin", particle.lifetimeMin},
-                {"lifetimeMax", particle.lifetimeMax},
-                {"speedMin", particle.speedMin},
-                {"speedMax", particle.speedMax},
-                {"direction", Vec3ToJson(particle.direction)},
-                {"spreadAngle", particle.spreadAngle},
-                {"gravity", Vec3ToJson(particle.gravity)},
-                {"startSize", particle.startSize},
-                {"endSize", particle.endSize},
-                {"startColor", ColorToJson(particle.startColor)},
-                {"endColor", ColorToJson(particle.endColor)},
-                {"rotationSpeed", particle.rotationSpeed},
-                {"loop", particle.loop},
-                {"playOnStart", particle.playOnStart},
-                {"worldSpace", particle.worldSpace},
-                {"blendMode", static_cast<int>(particle.blendMode)},
-                {"sortingOrder", particle.sortingOrder},
-            };
-        }
-        if (entity.light) {
-            item["light"] = {
-                {"color", ColorToJson(entity.light->color)},
-                {"intensity", entity.light->intensity},
-                {"castShadow", entity.light->castShadow},
-                {"shadowStrength", entity.light->shadowStrength},
-                {"shadowDistance", entity.light->shadowDistance},
-                {"shadowMapSize", entity.light->shadowMapSize},
-                {"ambientStrength", entity.light->ambientStrength},
-            };
-        }
-        if (entity.camera) {
-            item["camera"] = {
-                {"fovY", entity.camera->fovY},
-                {"isMain", entity.camera->isMain},
-                {"orthographic", entity.camera->orthographic},
-                {"orthoHalfHeight", entity.camera->orthoHalfHeight},
-            };
-        }
-        if (entity.rotator) {
-            item["rotator"] = {
-                {"degreesPerSecond", Vec3ToJson(entity.rotator->degreesPerSecond)},
-            };
-        }
-        if (entity.collider) {
-            item["collider"] = {
-                {"shape", ColliderShapeToString(entity.collider->shape)},
-                {"size", Vec3ToJson(entity.collider->size)},
-                {"radius", entity.collider->radius},
-                {"offset", Vec3ToJson(entity.collider->offset)},
-                {"trigger", entity.collider->isTrigger},
-            };
-        }
-        if (entity.rigidbody) {
-            item["rigidbody"] = {
-                {"velocity", Vec3ToJson(entity.rigidbody->velocity)},
-                {"gravity", entity.rigidbody->useGravity},
-                {"bounciness", entity.rigidbody->bounciness},
-            };
-        }
-        if (entity.script) {
-            item["script"] = {
-                {"path", entity.script->scriptPath},
-            };
-        }
-        if (entity.animator) {
-            const AnimatorComponent& animator = *entity.animator;
-            Json animatorJson = {
-                {"idle", animator.idleEnabled},
-                {"speed", animator.speed},
-                {"blink", animator.blinkEnabled},
-                {"motion", animator.motionPath},
-                {"clip", animator.clipName},
-                {"loop", animator.loop},
-                {"playing", animator.playing},
-                {"idleWithClip", animator.idleWithClip},
-                {"springEnabled", animator.springEnabled},
-                {"lookAtEnabled", animator.lookAtEnabled},
-                {"lookAtTarget", animator.lookAtTargetName},
-                {"lookAtWeight", animator.lookAtWeight},
-                {"lookAtChestWeight", animator.lookAtChestWeight},
-                {"lookAtNeckWeight", animator.lookAtNeckWeight},
-                {"lookAtHeadWeight", animator.lookAtHeadWeight},
-                {"lookAtMaxAngle", animator.lookAtMaxAngle},
-                {"lookAtSmoothTime", animator.lookAtSmoothTime},
-                {"footIkEnabled", animator.footIkEnabled},
-                {"footRayLength", animator.footRayLength},
-                {"footHeightOffset", animator.footHeightOffset},
-                {"footPelvisAdjust", animator.footPelvisAdjust},
-                {"footPlantHeight", animator.footPlantHeight},
-                {"footPlantSpeed", animator.footPlantSpeed},
-                {"rootMotionMode", static_cast<int>(animator.rootMotionMode)},
-                {"rootMotionKeepY", animator.rootMotionKeepY},
-            };
-            if (!animator.ikChains.empty()) {
-                Json ikChains = Json::array();
-                for (const IkChain& chain : animator.ikChains) {
-                    ikChains.push_back({
-                        {"root", chain.rootBoneName},
-                        {"mid", chain.midBoneName},
-                        {"end", chain.endBoneName},
-                        {"target", chain.targetName},
-                        {"weight", chain.weight},
-                        {"enabled", chain.enabled},
-                    });
-                }
-                animatorJson["ikChains"] = std::move(ikChains);
-            }
-            if (!animator.springChains.empty() || !animator.springColliders.empty()) {
-                Json springChains = Json::array();
-                for (const SpringBoneChain& chain : animator.springChains) {
-                    springChains.push_back({
-                        {"root", chain.rootBoneName},
-                        {"stiffness", chain.stiffness},
-                        {"damping", chain.damping},
-                        {"gravityScale", chain.gravityScale},
-                        {"radius", chain.radius},
-                        {"enabled", chain.enabled},
-                    });
-                }
-                animatorJson["springChains"] = std::move(springChains);
-                Json springColliders = Json::array();
-                for (const SpringBoneCollider& collider : animator.springColliders) {
-                    springColliders.push_back({
-                        {"bone", collider.boneName},
-                        {"offset", Vec3ToJson(collider.offset)},
-                        {"radius", collider.radius},
-                    });
-                }
-                animatorJson["springColliders"] = std::move(springColliders);
-            }
-            if (animator.HasStateMachine() || !animator.parameters.empty()) {
-                animatorJson["defaultState"] = animator.defaultState;
-                Json parameters = Json::array();
-                for (const AnimatorParameter& parameter : animator.parameters) {
-                    parameters.push_back({
-                        {"name", parameter.name},
-                        {"type", static_cast<int>(parameter.type)},
-                        {"float", parameter.defaultFloat},
-                        {"bool", parameter.defaultBool},
-                    });
-                }
-                animatorJson["parameters"] = std::move(parameters);
-                Json states = Json::array();
-                for (const AnimationState& state : animator.states) {
-                    Json stateJson = {
-                        {"name", state.name},
-                        {"motion", state.motionPath},
-                        {"clip", state.clipName},
-                        {"speed", state.speed},
-                        {"loop", state.loop},
-                    };
-                    if (state.rootMotionMode >= 0) {
-                        stateJson["rootMotionMode"] = state.rootMotionMode;
-                    }
-                    states.push_back(std::move(stateJson));
-                }
-                animatorJson["states"] = std::move(states);
-                Json transitions = Json::array();
-                for (const AnimationTransition& transition : animator.transitions) {
-                    Json conditions = Json::array();
-                    for (const TransitionCondition& condition : transition.conditions) {
-                        conditions.push_back({
-                            {"parameter", condition.parameter},
-                            {"kind", static_cast<int>(condition.kind)},
-                            {"threshold", condition.threshold},
-                        });
-                    }
-                    transitions.push_back({
-                        {"from", transition.fromState},
-                        {"to", transition.toState},
-                        {"conditions", std::move(conditions)},
-                        {"hasExitTime", transition.hasExitTime},
-                        {"exitTime", transition.exitTime},
-                        {"duration", transition.transitionDuration},
-                        {"canInterrupt", transition.canInterrupt},
-                    });
-                }
-                animatorJson["transitions"] = std::move(transitions);
-            }
-            item["animator"] = std::move(animatorJson);
-        }
-        root["entities"].push_back(std::move(item));
+        root["entities"].push_back(EntityToJson(entity));
     }
     // 万一UTF-8でない文字列が混ざっても例外で落ちないよう、置換して出力する。
     return root.dump(2, ' ', false, Json::error_handler_t::replace);
 }
+
+namespace {
+
+// JSONからエンティティ1件を読み込む（シーン読み込みとプレハブ読み込みで共用）。
+// 型が合わない値では json ライブラリが例外を投げるため、呼び出し側で捕捉すること。
+void EntityFromJson(const Json& item, Entity& entity) {
+    entity.id = item.value("id", 0u);
+    entity.name = item.value("name", std::string("Entity"));
+    entity.parentId = item.value("parent", 0u);
+    // プレハブリンク（v17以降。旧形式には無いので空＝通常エンティティ）。
+    entity.prefabPath = StringFromJson(item, "prefab", std::string{});
+    entity.transform.position = Vec3FromJson(item.value("position", Json()), {});
+    entity.transform.rotation = Vec3FromJson(item.value("rotation", Json()), {});
+    entity.transform.scale = Vec3FromJson(item.value("scale", Json()), {1.0f, 1.0f, 1.0f});
+    if (item.contains("mesh")) {
+        MeshRendererComponent mesh;
+        mesh.mesh = MeshTypeFromString(item["mesh"].value("type", std::string("Cube")));
+        mesh.color = ColorFromJson(item["mesh"].value("color", Json()), {1.0f, 1.0f, 1.0f, 1.0f});
+        mesh.checkerTexture = item["mesh"].value("checker", false);
+        mesh.uvRepeat = item["mesh"].value("uvRepeat", 1.0f);
+        mesh.texturePath = item["mesh"].value("texture", std::string{});
+        mesh.modelPath = item["mesh"].value("model", std::string{});
+        // v15以前にはマテリアル上書きが無いため、既定値（-1）で読む。
+        mesh.materialRoughness = std::clamp(
+            FloatFromJson(item["mesh"], "materialRoughness", -1.0f), -1.0f, 1.0f);
+        mesh.materialMetallic = std::clamp(
+            FloatFromJson(item["mesh"], "materialMetallic", -1.0f), -1.0f, 1.0f);
+        entity.meshRenderer = mesh;
+    }
+    if (item.contains("sprite")) {
+        SpriteRendererComponent sprite;
+        sprite.texturePath = item["sprite"].value("texture", std::string{});
+        sprite.color = ColorFromJson(item["sprite"].value("color", Json()), {1.0f, 1.0f, 1.0f, 1.0f});
+        sprite.size = Vec2FromJson(item["sprite"].value("size", Json()), {1.0f, 1.0f});
+        sprite.flipX = item["sprite"].value("flipX", false);
+        sprite.flipY = item["sprite"].value("flipY", false);
+        sprite.sortingOrder = item["sprite"].value("sortingOrder", 0);
+        entity.spriteRenderer = sprite;
+    }
+    if (item.contains("text")) {
+        TextRendererComponent text;
+        text.text = item["text"].value("text", std::string{"Text"});
+        text.fontPath = item["text"].value("font", std::string{});
+        text.size = std::clamp(item["text"].value("size", 0.5f), 0.01f, 100.0f);
+        text.color = ColorFromJson(item["text"].value("color", Json()), {1.0f, 1.0f, 1.0f, 1.0f});
+        const int alignment = item["text"].value("alignment", 0);
+        text.alignment = alignment == 1 ? TextAlignment::Center
+                         : alignment == 2 ? TextAlignment::Right
+                                          : TextAlignment::Left;
+        text.sortingOrder = item["text"].value("sortingOrder", 0);
+        entity.textRenderer = text;
+    }
+    if (item.contains("audio")) {
+        AudioSourceComponent audio;
+        audio.clipPath = item["audio"].value("clip", std::string{});
+        audio.volume = std::clamp(item["audio"].value("volume", 1.0f), 0.0f, 4.0f);
+        audio.pitch = std::clamp(item["audio"].value("pitch", 1.0f), 0.25f, 4.0f);
+        audio.loop = item["audio"].value("loop", false);
+        audio.playOnStart = item["audio"].value("playOnStart", true);
+        entity.audioSource = audio;
+    }
+    if (item.contains("particle")) {
+        const Json& node = item["particle"];
+        ParticleEmitterComponent particle;
+        particle.texturePath = node.value("texture", std::string{});
+        particle.maxParticles = std::clamp(node.value("maxParticles", 500), 1, 10000);
+        particle.emissionRate = std::clamp(node.value("emissionRate", 20.0f), 0.0f, 10000.0f);
+        particle.burstCount = std::clamp(node.value("burstCount", 0), 0, 10000);
+        particle.lifetimeMin = std::clamp(node.value("lifetimeMin", 0.5f), 0.01f, 100.0f);
+        particle.lifetimeMax = std::clamp(node.value("lifetimeMax", 1.5f), particle.lifetimeMin, 100.0f);
+        particle.speedMin = std::clamp(node.value("speedMin", 1.0f), 0.0f, 1000.0f);
+        particle.speedMax = std::clamp(node.value("speedMax", 3.0f), particle.speedMin, 1000.0f);
+        particle.direction = Vec3FromJson(node.value("direction", Json()), {0.0f, 1.0f, 0.0f});
+        particle.spreadAngle = std::clamp(node.value("spreadAngle", 30.0f), 0.0f, 180.0f);
+        particle.gravity = Vec3FromJson(node.value("gravity", Json()), {0.0f, -2.0f, 0.0f});
+        particle.startSize = std::clamp(node.value("startSize", 0.3f), 0.0f, 100.0f);
+        particle.endSize = std::clamp(node.value("endSize", 0.0f), 0.0f, 100.0f);
+        particle.startColor = ColorFromJson(node.value("startColor", Json()), {1.0f, 0.85f, 0.3f, 1.0f});
+        particle.endColor = ColorFromJson(node.value("endColor", Json()), {1.0f, 0.4f, 0.1f, 0.0f});
+        particle.rotationSpeed = std::clamp(node.value("rotationSpeed", 0.0f), -3600.0f, 3600.0f);
+        particle.loop = node.value("loop", true);
+        particle.playOnStart = node.value("playOnStart", true);
+        particle.worldSpace = node.value("worldSpace", true);
+        particle.blendMode = node.value("blendMode", 1) == 0 ? ParticleBlendMode::Alpha
+                                                             : ParticleBlendMode::Additive;
+        particle.sortingOrder = node.value("sortingOrder", 10);
+        entity.particleEmitter = particle;
+    }
+    if (item.contains("light")) {
+        const Json& lightJson = item["light"];
+        LightComponent light;
+        light.color = ColorFromJson(
+            lightJson.is_object() ? lightJson.value("color", Json()) : Json(),
+            {1.0f, 1.0f, 1.0f, 1.0f});
+        light.intensity = std::clamp(FloatFromJson(lightJson, "intensity", 1.0f), 0.0f, 5.0f);
+        // v14以前のシーンには影設定が無いため、既定値（影あり）で読む。
+        light.castShadow = BoolFromJson(lightJson, "castShadow", true);
+        light.shadowStrength =
+            std::clamp(FloatFromJson(lightJson, "shadowStrength", 1.0f), 0.0f, 1.0f);
+        light.shadowDistance =
+            std::clamp(FloatFromJson(lightJson, "shadowDistance", 40.0f), 1.0f, 500.0f);
+        const int requestedMapSize = IntFromJson(lightJson, "shadowMapSize", 2048);
+        light.shadowMapSize = requestedMapSize <= 1024 ? 1024
+                              : requestedMapSize <= 2048 ? 2048
+                                                         : 4096;
+        light.ambientStrength =
+            std::clamp(FloatFromJson(lightJson, "ambientStrength", 1.0f), 0.0f, 3.0f);
+        entity.light = light;
+    }
+    if (item.contains("camera")) {
+        CameraComponent camera;
+        camera.fovY = item["camera"].value("fovY", 1.0471975f);
+        camera.isMain = item["camera"].value("isMain", false);
+        camera.orthographic = item["camera"].value("orthographic", false);
+        camera.orthoHalfHeight = item["camera"].value("orthoHalfHeight", 5.0f);
+        entity.camera = camera;
+    }
+    if (item.contains("rotator")) {
+        RotatorComponent rotator;
+        rotator.degreesPerSecond =
+            Vec3FromJson(item["rotator"].value("degreesPerSecond", Json()), {0.0f, 90.0f, 0.0f});
+        entity.rotator = rotator;
+    }
+    if (item.contains("collider")) {
+        ColliderComponent collider;
+        collider.shape =
+            ColliderShapeFromString(item["collider"].value("shape", std::string("Box")));
+        collider.size = Vec3FromJson(item["collider"].value("size", Json()), {1.0f, 1.0f, 1.0f});
+        collider.radius = item["collider"].value("radius", 0.5f);
+        collider.size = {std::max(collider.size.x, 0.0f),
+                         std::max(collider.size.y, 0.0f),
+                         std::max(collider.size.z, 0.0f)};
+        if (!std::isfinite(collider.radius) || collider.radius < 0.0f) {
+            collider.radius = 0.5f;
+        }
+        collider.offset = Vec3FromJson(item["collider"].value("offset", Json()), {});
+        collider.isTrigger = item["collider"].value("trigger", false);
+        entity.collider = collider;
+    }
+    if (item.contains("rigidbody")) {
+        RigidbodyComponent rigidbody;
+        rigidbody.velocity = Vec3FromJson(item["rigidbody"].value("velocity", Json()), {});
+        rigidbody.useGravity = item["rigidbody"].value("gravity", true);
+        rigidbody.bounciness = item["rigidbody"].value("bounciness", 0.0f);
+        if (!std::isfinite(rigidbody.bounciness)) {
+            rigidbody.bounciness = 0.0f;
+        }
+        rigidbody.bounciness = std::clamp(rigidbody.bounciness, 0.0f, 1.0f);
+        entity.rigidbody = rigidbody;
+    }
+    if (item.contains("script")) {
+        ScriptComponent script;
+        script.scriptPath = item["script"].value("path", std::string{});
+        entity.script = script;
+    }
+    if (item.contains("animator")) {
+        const Json& animatorJson = item["animator"];
+        AnimatorComponent animator;
+        animator.idleEnabled = animatorJson.value("idle", true);
+        animator.speed = std::clamp(animatorJson.value("speed", 1.0f), 0.0f, 10.0f);
+        if (!std::isfinite(animator.speed)) {
+            animator.speed = 1.0f; // clampはNaNを通すため個別に弾く
+        }
+        animator.blinkEnabled = animatorJson.value("blink", true);
+        animator.motionPath = animatorJson.value("motion", std::string{});
+        animator.clipName = animatorJson.value("clip", std::string{});
+        animator.loop = animatorJson.value("loop", true);
+        animator.playing = animatorJson.value("playing", true);
+        animator.idleWithClip = animatorJson.value("idleWithClip", false);
+        // ステートマシン（v10以降。旧形式には無いので空のまま＝従来動作）。
+        animator.defaultState = animatorJson.value("defaultState", std::string{});
+        if (animatorJson.contains("parameters") &&
+            animatorJson["parameters"].is_array()) {
+            for (const Json& parameterJson : animatorJson["parameters"]) {
+                if (!parameterJson.is_object()) {
+                    continue;
+                }
+                AnimatorParameter parameter;
+                parameter.name = parameterJson.value("name", std::string{});
+                const int type = parameterJson.value("type", 0);
+                parameter.type =
+                    type == 1 ? AnimatorParameterType::Bool
+                    : type == 2 ? AnimatorParameterType::Trigger
+                                : AnimatorParameterType::Float;
+                parameter.defaultFloat = parameterJson.value("float", 0.0f);
+                if (!std::isfinite(parameter.defaultFloat)) {
+                    parameter.defaultFloat = 0.0f;
+                }
+                parameter.defaultBool = parameterJson.value("bool", false);
+                animator.parameters.push_back(std::move(parameter));
+            }
+        }
+        if (animatorJson.contains("states") && animatorJson["states"].is_array()) {
+            for (const Json& stateJson : animatorJson["states"]) {
+                if (!stateJson.is_object()) {
+                    continue;
+                }
+                AnimationState state;
+                state.name = stateJson.value("name", std::string{});
+                state.motionPath = stateJson.value("motion", std::string{});
+                state.clipName = stateJson.value("clip", std::string{});
+                state.speed =
+                    std::clamp(stateJson.value("speed", 1.0f), 0.0f, 10.0f);
+                if (!std::isfinite(state.speed)) {
+                    state.speed = 1.0f;
+                }
+                state.loop = stateJson.value("loop", true);
+                state.rootMotionMode = std::clamp(
+                    IntFromJson(stateJson, "rootMotionMode", -1), -1, 2);
+                animator.states.push_back(std::move(state));
+            }
+        }
+        if (animatorJson.contains("transitions") &&
+            animatorJson["transitions"].is_array()) {
+            for (const Json& transitionJson : animatorJson["transitions"]) {
+                if (!transitionJson.is_object()) {
+                    continue;
+                }
+                AnimationTransition transition;
+                transition.fromState =
+                    transitionJson.value("from", std::string{});
+                transition.toState = transitionJson.value("to", std::string{});
+                if (transitionJson.contains("conditions") &&
+                    transitionJson["conditions"].is_array()) {
+                    for (const Json& conditionJson :
+                         transitionJson["conditions"]) {
+                        if (!conditionJson.is_object()) {
+                            continue;
+                        }
+                        TransitionCondition condition;
+                        condition.parameter =
+                            conditionJson.value("parameter", std::string{});
+                        const int kind = conditionJson.value("kind", 4);
+                        condition.kind =
+                            kind == 0 ? TransitionConditionKind::FloatGreater
+                            : kind == 1 ? TransitionConditionKind::FloatLess
+                            : kind == 2 ? TransitionConditionKind::BoolTrue
+                            : kind == 3 ? TransitionConditionKind::BoolFalse
+                                        : TransitionConditionKind::Trigger;
+                        condition.threshold =
+                            conditionJson.value("threshold", 0.0f);
+                        if (!std::isfinite(condition.threshold)) {
+                            condition.threshold = 0.0f;
+                        }
+                        transition.conditions.push_back(std::move(condition));
+                    }
+                }
+                transition.hasExitTime =
+                    transitionJson.value("hasExitTime", false);
+                transition.exitTime = std::clamp(
+                    transitionJson.value("exitTime", 1.0f), 0.0f, 1.0f);
+                if (!std::isfinite(transition.exitTime)) {
+                    transition.exitTime = 1.0f;
+                }
+                transition.transitionDuration = std::clamp(
+                    transitionJson.value("duration", 0.2f), 0.0f, 5.0f);
+                if (!std::isfinite(transition.transitionDuration)) {
+                    transition.transitionDuration = 0.2f;
+                }
+                // 割り込み可否（v14以降。旧形式には無いので false）。
+                transition.canInterrupt =
+                    BoolFromJson(transitionJson, "canInterrupt", false);
+                animator.transitions.push_back(std::move(transition));
+            }
+        }
+        // スプリングボーン（v11以降。旧形式には無いので空のまま＝無効）。
+        animator.springEnabled = animatorJson.value("springEnabled", true);
+        if (animatorJson.contains("springChains") &&
+            animatorJson["springChains"].is_array()) {
+            for (const Json& chainJson : animatorJson["springChains"]) {
+                if (!chainJson.is_object()) {
+                    continue;
+                }
+                SpringBoneChain chain;
+                chain.rootBoneName = chainJson.value("root", std::string{});
+                chain.stiffness =
+                    std::clamp(chainJson.value("stiffness", 0.4f), 0.0f, 1.0f);
+                chain.damping =
+                    std::clamp(chainJson.value("damping", 0.25f), 0.0f, 1.0f);
+                chain.gravityScale = std::clamp(
+                    chainJson.value("gravityScale", 1.0f), -5.0f, 5.0f);
+                chain.radius =
+                    std::clamp(chainJson.value("radius", 0.02f), 0.0f, 1.0f);
+                chain.enabled = chainJson.value("enabled", true);
+                if (!std::isfinite(chain.stiffness) ||
+                    !std::isfinite(chain.damping) ||
+                    !std::isfinite(chain.gravityScale) ||
+                    !std::isfinite(chain.radius)) {
+                    continue;
+                }
+                animator.springChains.push_back(std::move(chain));
+            }
+        }
+        if (animatorJson.contains("springColliders") &&
+            animatorJson["springColliders"].is_array()) {
+            for (const Json& colliderJson : animatorJson["springColliders"]) {
+                if (!colliderJson.is_object()) {
+                    continue;
+                }
+                SpringBoneCollider collider;
+                collider.boneName = colliderJson.value("bone", std::string{});
+                collider.offset =
+                    Vec3FromJson(colliderJson.value("offset", Json()), {});
+                collider.radius =
+                    std::clamp(colliderJson.value("radius", 0.1f), 0.0f, 5.0f);
+                if (!std::isfinite(collider.radius)) {
+                    continue;
+                }
+                animator.springColliders.push_back(std::move(collider));
+            }
+        }
+        // IK（v12以降。旧形式には無いので既定値＝無効のまま）。
+        // 型が合わない値は既定値へ落とし、シーン全体を失敗させない。
+        animator.lookAtEnabled = BoolFromJson(animatorJson, "lookAtEnabled", false);
+        animator.lookAtTargetName =
+            StringFromJson(animatorJson, "lookAtTarget", std::string{});
+        animator.lookAtWeight =
+            std::clamp(FloatFromJson(animatorJson, "lookAtWeight", 1.0f), 0.0f, 1.0f);
+        animator.lookAtChestWeight = std::clamp(
+            FloatFromJson(animatorJson, "lookAtChestWeight", 0.2f), 0.0f, 1.0f);
+        animator.lookAtNeckWeight = std::clamp(
+            FloatFromJson(animatorJson, "lookAtNeckWeight", 0.3f), 0.0f, 1.0f);
+        animator.lookAtHeadWeight = std::clamp(
+            FloatFromJson(animatorJson, "lookAtHeadWeight", 0.5f), 0.0f, 1.0f);
+        animator.lookAtMaxAngle = std::clamp(
+            FloatFromJson(animatorJson, "lookAtMaxAngle", 60.0f), 0.0f, 180.0f);
+        // 視線平滑化と歩行足IKの閾値（v14以降。旧形式は既定値）。
+        animator.lookAtSmoothTime = std::clamp(
+            FloatFromJson(animatorJson, "lookAtSmoothTime", 0.15f), 0.0f, 5.0f);
+        animator.footIkEnabled = BoolFromJson(animatorJson, "footIkEnabled", false);
+        animator.footRayLength =
+            std::clamp(FloatFromJson(animatorJson, "footRayLength", 1.0f), 0.0f, 100.0f);
+        animator.footHeightOffset = std::clamp(
+            FloatFromJson(animatorJson, "footHeightOffset", 0.0f), -1.0f, 2.0f);
+        animator.footPelvisAdjust =
+            BoolFromJson(animatorJson, "footPelvisAdjust", true);
+        animator.footPlantHeight = std::clamp(
+            FloatFromJson(animatorJson, "footPlantHeight", 0.15f), 0.0f, 2.0f);
+        animator.footPlantSpeed = std::clamp(
+            FloatFromJson(animatorJson, "footPlantSpeed", 0.5f), 0.0f, 20.0f);
+        // ルートモーションモードも型確認付きで読む
+        // （型違いの手書きJSONでシーン全体を落とさない）。
+        animator.rootMotionMode = static_cast<RootMotionMode>(std::clamp(
+            IntFromJson(animatorJson, "rootMotionMode", 0), 0, 2));
+        animator.rootMotionKeepY =
+            BoolFromJson(animatorJson, "rootMotionKeepY", true);
+        if (animatorJson.contains("ikChains") &&
+            animatorJson["ikChains"].is_array()) {
+            for (const Json& chainJson : animatorJson["ikChains"]) {
+                if (!chainJson.is_object()) {
+                    continue;
+                }
+                IkChain chain;
+                chain.rootBoneName = StringFromJson(chainJson, "root", std::string{});
+                chain.midBoneName = StringFromJson(chainJson, "mid", std::string{});
+                chain.endBoneName = StringFromJson(chainJson, "end", std::string{});
+                chain.targetName = StringFromJson(chainJson, "target", std::string{});
+                chain.weight = std::clamp(
+                    FloatFromJson(chainJson, "weight", 1.0f), 0.0f, 1.0f);
+                chain.enabled = BoolFromJson(chainJson, "enabled", true);
+                animator.ikChains.push_back(std::move(chain));
+            }
+        }
+        entity.animator = animator;
+    }
+}
+
+} // namespace
 
 bool Scene::Deserialize(const std::string& jsonText) {
     Json root = Json::parse(jsonText, nullptr, false);
@@ -1302,363 +1707,7 @@ bool Scene::Deserialize(const std::string& jsonText) {
         if (root.contains("entities") && root["entities"].is_array()) {
             for (const Json& item : root["entities"]) {
                 Entity entity;
-                entity.id = item.value("id", 0u);
-                entity.name = item.value("name", std::string("Entity"));
-                entity.parentId = item.value("parent", 0u);
-                entity.transform.position = Vec3FromJson(item.value("position", Json()), {});
-                entity.transform.rotation = Vec3FromJson(item.value("rotation", Json()), {});
-                entity.transform.scale = Vec3FromJson(item.value("scale", Json()), {1.0f, 1.0f, 1.0f});
-                if (item.contains("mesh")) {
-                    MeshRendererComponent mesh;
-                    mesh.mesh = MeshTypeFromString(item["mesh"].value("type", std::string("Cube")));
-                    mesh.color = ColorFromJson(item["mesh"].value("color", Json()), {1.0f, 1.0f, 1.0f, 1.0f});
-                    mesh.checkerTexture = item["mesh"].value("checker", false);
-                    mesh.uvRepeat = item["mesh"].value("uvRepeat", 1.0f);
-                    mesh.texturePath = item["mesh"].value("texture", std::string{});
-                    mesh.modelPath = item["mesh"].value("model", std::string{});
-                    // v15以前にはマテリアル上書きが無いため、既定値（-1）で読む。
-                    mesh.materialRoughness = std::clamp(
-                        FloatFromJson(item["mesh"], "materialRoughness", -1.0f), -1.0f, 1.0f);
-                    mesh.materialMetallic = std::clamp(
-                        FloatFromJson(item["mesh"], "materialMetallic", -1.0f), -1.0f, 1.0f);
-                    entity.meshRenderer = mesh;
-                }
-                if (item.contains("sprite")) {
-                    SpriteRendererComponent sprite;
-                    sprite.texturePath = item["sprite"].value("texture", std::string{});
-                    sprite.color = ColorFromJson(item["sprite"].value("color", Json()), {1.0f, 1.0f, 1.0f, 1.0f});
-                    sprite.size = Vec2FromJson(item["sprite"].value("size", Json()), {1.0f, 1.0f});
-                    sprite.flipX = item["sprite"].value("flipX", false);
-                    sprite.flipY = item["sprite"].value("flipY", false);
-                    sprite.sortingOrder = item["sprite"].value("sortingOrder", 0);
-                    entity.spriteRenderer = sprite;
-                }
-                if (item.contains("text")) {
-                    TextRendererComponent text;
-                    text.text = item["text"].value("text", std::string{"Text"});
-                    text.fontPath = item["text"].value("font", std::string{});
-                    text.size = std::clamp(item["text"].value("size", 0.5f), 0.01f, 100.0f);
-                    text.color = ColorFromJson(item["text"].value("color", Json()), {1.0f, 1.0f, 1.0f, 1.0f});
-                    const int alignment = item["text"].value("alignment", 0);
-                    text.alignment = alignment == 1 ? TextAlignment::Center
-                                     : alignment == 2 ? TextAlignment::Right
-                                                      : TextAlignment::Left;
-                    text.sortingOrder = item["text"].value("sortingOrder", 0);
-                    entity.textRenderer = text;
-                }
-                if (item.contains("audio")) {
-                    AudioSourceComponent audio;
-                    audio.clipPath = item["audio"].value("clip", std::string{});
-                    audio.volume = std::clamp(item["audio"].value("volume", 1.0f), 0.0f, 4.0f);
-                    audio.pitch = std::clamp(item["audio"].value("pitch", 1.0f), 0.25f, 4.0f);
-                    audio.loop = item["audio"].value("loop", false);
-                    audio.playOnStart = item["audio"].value("playOnStart", true);
-                    entity.audioSource = audio;
-                }
-                if (item.contains("particle")) {
-                    const Json& node = item["particle"];
-                    ParticleEmitterComponent particle;
-                    particle.texturePath = node.value("texture", std::string{});
-                    particle.maxParticles = std::clamp(node.value("maxParticles", 500), 1, 10000);
-                    particle.emissionRate = std::clamp(node.value("emissionRate", 20.0f), 0.0f, 10000.0f);
-                    particle.burstCount = std::clamp(node.value("burstCount", 0), 0, 10000);
-                    particle.lifetimeMin = std::clamp(node.value("lifetimeMin", 0.5f), 0.01f, 100.0f);
-                    particle.lifetimeMax = std::clamp(node.value("lifetimeMax", 1.5f), particle.lifetimeMin, 100.0f);
-                    particle.speedMin = std::clamp(node.value("speedMin", 1.0f), 0.0f, 1000.0f);
-                    particle.speedMax = std::clamp(node.value("speedMax", 3.0f), particle.speedMin, 1000.0f);
-                    particle.direction = Vec3FromJson(node.value("direction", Json()), {0.0f, 1.0f, 0.0f});
-                    particle.spreadAngle = std::clamp(node.value("spreadAngle", 30.0f), 0.0f, 180.0f);
-                    particle.gravity = Vec3FromJson(node.value("gravity", Json()), {0.0f, -2.0f, 0.0f});
-                    particle.startSize = std::clamp(node.value("startSize", 0.3f), 0.0f, 100.0f);
-                    particle.endSize = std::clamp(node.value("endSize", 0.0f), 0.0f, 100.0f);
-                    particle.startColor = ColorFromJson(node.value("startColor", Json()), {1.0f, 0.85f, 0.3f, 1.0f});
-                    particle.endColor = ColorFromJson(node.value("endColor", Json()), {1.0f, 0.4f, 0.1f, 0.0f});
-                    particle.rotationSpeed = std::clamp(node.value("rotationSpeed", 0.0f), -3600.0f, 3600.0f);
-                    particle.loop = node.value("loop", true);
-                    particle.playOnStart = node.value("playOnStart", true);
-                    particle.worldSpace = node.value("worldSpace", true);
-                    particle.blendMode = node.value("blendMode", 1) == 0 ? ParticleBlendMode::Alpha
-                                                                         : ParticleBlendMode::Additive;
-                    particle.sortingOrder = node.value("sortingOrder", 10);
-                    entity.particleEmitter = particle;
-                }
-                if (item.contains("light")) {
-                    const Json& lightJson = item["light"];
-                    LightComponent light;
-                    light.color = ColorFromJson(
-                        lightJson.is_object() ? lightJson.value("color", Json()) : Json(),
-                        {1.0f, 1.0f, 1.0f, 1.0f});
-                    light.intensity = std::clamp(FloatFromJson(lightJson, "intensity", 1.0f), 0.0f, 5.0f);
-                    // v14以前のシーンには影設定が無いため、既定値（影あり）で読む。
-                    light.castShadow = BoolFromJson(lightJson, "castShadow", true);
-                    light.shadowStrength =
-                        std::clamp(FloatFromJson(lightJson, "shadowStrength", 1.0f), 0.0f, 1.0f);
-                    light.shadowDistance =
-                        std::clamp(FloatFromJson(lightJson, "shadowDistance", 40.0f), 1.0f, 500.0f);
-                    const int requestedMapSize = IntFromJson(lightJson, "shadowMapSize", 2048);
-                    light.shadowMapSize = requestedMapSize <= 1024 ? 1024
-                                          : requestedMapSize <= 2048 ? 2048
-                                                                     : 4096;
-                    light.ambientStrength =
-                        std::clamp(FloatFromJson(lightJson, "ambientStrength", 1.0f), 0.0f, 3.0f);
-                    entity.light = light;
-                }
-                if (item.contains("camera")) {
-                    CameraComponent camera;
-                    camera.fovY = item["camera"].value("fovY", 1.0471975f);
-                    camera.isMain = item["camera"].value("isMain", false);
-                    camera.orthographic = item["camera"].value("orthographic", false);
-                    camera.orthoHalfHeight = item["camera"].value("orthoHalfHeight", 5.0f);
-                    entity.camera = camera;
-                }
-                if (item.contains("rotator")) {
-                    RotatorComponent rotator;
-                    rotator.degreesPerSecond =
-                        Vec3FromJson(item["rotator"].value("degreesPerSecond", Json()), {0.0f, 90.0f, 0.0f});
-                    entity.rotator = rotator;
-                }
-                if (item.contains("collider")) {
-                    ColliderComponent collider;
-                    collider.shape =
-                        ColliderShapeFromString(item["collider"].value("shape", std::string("Box")));
-                    collider.size = Vec3FromJson(item["collider"].value("size", Json()), {1.0f, 1.0f, 1.0f});
-                    collider.radius = item["collider"].value("radius", 0.5f);
-                    collider.size = {std::max(collider.size.x, 0.0f),
-                                     std::max(collider.size.y, 0.0f),
-                                     std::max(collider.size.z, 0.0f)};
-                    if (!std::isfinite(collider.radius) || collider.radius < 0.0f) {
-                        collider.radius = 0.5f;
-                    }
-                    collider.offset = Vec3FromJson(item["collider"].value("offset", Json()), {});
-                    collider.isTrigger = item["collider"].value("trigger", false);
-                    entity.collider = collider;
-                }
-                if (item.contains("rigidbody")) {
-                    RigidbodyComponent rigidbody;
-                    rigidbody.velocity = Vec3FromJson(item["rigidbody"].value("velocity", Json()), {});
-                    rigidbody.useGravity = item["rigidbody"].value("gravity", true);
-                    rigidbody.bounciness = item["rigidbody"].value("bounciness", 0.0f);
-                    if (!std::isfinite(rigidbody.bounciness)) {
-                        rigidbody.bounciness = 0.0f;
-                    }
-                    rigidbody.bounciness = std::clamp(rigidbody.bounciness, 0.0f, 1.0f);
-                    entity.rigidbody = rigidbody;
-                }
-                if (item.contains("script")) {
-                    ScriptComponent script;
-                    script.scriptPath = item["script"].value("path", std::string{});
-                    entity.script = script;
-                }
-                if (item.contains("animator")) {
-                    const Json& animatorJson = item["animator"];
-                    AnimatorComponent animator;
-                    animator.idleEnabled = animatorJson.value("idle", true);
-                    animator.speed = std::clamp(animatorJson.value("speed", 1.0f), 0.0f, 10.0f);
-                    if (!std::isfinite(animator.speed)) {
-                        animator.speed = 1.0f; // clampはNaNを通すため個別に弾く
-                    }
-                    animator.blinkEnabled = animatorJson.value("blink", true);
-                    animator.motionPath = animatorJson.value("motion", std::string{});
-                    animator.clipName = animatorJson.value("clip", std::string{});
-                    animator.loop = animatorJson.value("loop", true);
-                    animator.playing = animatorJson.value("playing", true);
-                    animator.idleWithClip = animatorJson.value("idleWithClip", false);
-                    // ステートマシン（v10以降。旧形式には無いので空のまま＝従来動作）。
-                    animator.defaultState = animatorJson.value("defaultState", std::string{});
-                    if (animatorJson.contains("parameters") &&
-                        animatorJson["parameters"].is_array()) {
-                        for (const Json& parameterJson : animatorJson["parameters"]) {
-                            if (!parameterJson.is_object()) {
-                                continue;
-                            }
-                            AnimatorParameter parameter;
-                            parameter.name = parameterJson.value("name", std::string{});
-                            const int type = parameterJson.value("type", 0);
-                            parameter.type =
-                                type == 1 ? AnimatorParameterType::Bool
-                                : type == 2 ? AnimatorParameterType::Trigger
-                                            : AnimatorParameterType::Float;
-                            parameter.defaultFloat = parameterJson.value("float", 0.0f);
-                            if (!std::isfinite(parameter.defaultFloat)) {
-                                parameter.defaultFloat = 0.0f;
-                            }
-                            parameter.defaultBool = parameterJson.value("bool", false);
-                            animator.parameters.push_back(std::move(parameter));
-                        }
-                    }
-                    if (animatorJson.contains("states") && animatorJson["states"].is_array()) {
-                        for (const Json& stateJson : animatorJson["states"]) {
-                            if (!stateJson.is_object()) {
-                                continue;
-                            }
-                            AnimationState state;
-                            state.name = stateJson.value("name", std::string{});
-                            state.motionPath = stateJson.value("motion", std::string{});
-                            state.clipName = stateJson.value("clip", std::string{});
-                            state.speed =
-                                std::clamp(stateJson.value("speed", 1.0f), 0.0f, 10.0f);
-                            if (!std::isfinite(state.speed)) {
-                                state.speed = 1.0f;
-                            }
-                            state.loop = stateJson.value("loop", true);
-                            state.rootMotionMode = std::clamp(
-                                IntFromJson(stateJson, "rootMotionMode", -1), -1, 2);
-                            animator.states.push_back(std::move(state));
-                        }
-                    }
-                    if (animatorJson.contains("transitions") &&
-                        animatorJson["transitions"].is_array()) {
-                        for (const Json& transitionJson : animatorJson["transitions"]) {
-                            if (!transitionJson.is_object()) {
-                                continue;
-                            }
-                            AnimationTransition transition;
-                            transition.fromState =
-                                transitionJson.value("from", std::string{});
-                            transition.toState = transitionJson.value("to", std::string{});
-                            if (transitionJson.contains("conditions") &&
-                                transitionJson["conditions"].is_array()) {
-                                for (const Json& conditionJson :
-                                     transitionJson["conditions"]) {
-                                    if (!conditionJson.is_object()) {
-                                        continue;
-                                    }
-                                    TransitionCondition condition;
-                                    condition.parameter =
-                                        conditionJson.value("parameter", std::string{});
-                                    const int kind = conditionJson.value("kind", 4);
-                                    condition.kind =
-                                        kind == 0 ? TransitionConditionKind::FloatGreater
-                                        : kind == 1 ? TransitionConditionKind::FloatLess
-                                        : kind == 2 ? TransitionConditionKind::BoolTrue
-                                        : kind == 3 ? TransitionConditionKind::BoolFalse
-                                                    : TransitionConditionKind::Trigger;
-                                    condition.threshold =
-                                        conditionJson.value("threshold", 0.0f);
-                                    if (!std::isfinite(condition.threshold)) {
-                                        condition.threshold = 0.0f;
-                                    }
-                                    transition.conditions.push_back(std::move(condition));
-                                }
-                            }
-                            transition.hasExitTime =
-                                transitionJson.value("hasExitTime", false);
-                            transition.exitTime = std::clamp(
-                                transitionJson.value("exitTime", 1.0f), 0.0f, 1.0f);
-                            if (!std::isfinite(transition.exitTime)) {
-                                transition.exitTime = 1.0f;
-                            }
-                            transition.transitionDuration = std::clamp(
-                                transitionJson.value("duration", 0.2f), 0.0f, 5.0f);
-                            if (!std::isfinite(transition.transitionDuration)) {
-                                transition.transitionDuration = 0.2f;
-                            }
-                            // 割り込み可否（v14以降。旧形式には無いので false）。
-                            transition.canInterrupt =
-                                BoolFromJson(transitionJson, "canInterrupt", false);
-                            animator.transitions.push_back(std::move(transition));
-                        }
-                    }
-                    // スプリングボーン（v11以降。旧形式には無いので空のまま＝無効）。
-                    animator.springEnabled = animatorJson.value("springEnabled", true);
-                    if (animatorJson.contains("springChains") &&
-                        animatorJson["springChains"].is_array()) {
-                        for (const Json& chainJson : animatorJson["springChains"]) {
-                            if (!chainJson.is_object()) {
-                                continue;
-                            }
-                            SpringBoneChain chain;
-                            chain.rootBoneName = chainJson.value("root", std::string{});
-                            chain.stiffness =
-                                std::clamp(chainJson.value("stiffness", 0.4f), 0.0f, 1.0f);
-                            chain.damping =
-                                std::clamp(chainJson.value("damping", 0.25f), 0.0f, 1.0f);
-                            chain.gravityScale = std::clamp(
-                                chainJson.value("gravityScale", 1.0f), -5.0f, 5.0f);
-                            chain.radius =
-                                std::clamp(chainJson.value("radius", 0.02f), 0.0f, 1.0f);
-                            chain.enabled = chainJson.value("enabled", true);
-                            if (!std::isfinite(chain.stiffness) ||
-                                !std::isfinite(chain.damping) ||
-                                !std::isfinite(chain.gravityScale) ||
-                                !std::isfinite(chain.radius)) {
-                                continue;
-                            }
-                            animator.springChains.push_back(std::move(chain));
-                        }
-                    }
-                    if (animatorJson.contains("springColliders") &&
-                        animatorJson["springColliders"].is_array()) {
-                        for (const Json& colliderJson : animatorJson["springColliders"]) {
-                            if (!colliderJson.is_object()) {
-                                continue;
-                            }
-                            SpringBoneCollider collider;
-                            collider.boneName = colliderJson.value("bone", std::string{});
-                            collider.offset =
-                                Vec3FromJson(colliderJson.value("offset", Json()), {});
-                            collider.radius =
-                                std::clamp(colliderJson.value("radius", 0.1f), 0.0f, 5.0f);
-                            if (!std::isfinite(collider.radius)) {
-                                continue;
-                            }
-                            animator.springColliders.push_back(std::move(collider));
-                        }
-                    }
-                    // IK（v12以降。旧形式には無いので既定値＝無効のまま）。
-                    // 型が合わない値は既定値へ落とし、シーン全体を失敗させない。
-                    animator.lookAtEnabled = BoolFromJson(animatorJson, "lookAtEnabled", false);
-                    animator.lookAtTargetName =
-                        StringFromJson(animatorJson, "lookAtTarget", std::string{});
-                    animator.lookAtWeight =
-                        std::clamp(FloatFromJson(animatorJson, "lookAtWeight", 1.0f), 0.0f, 1.0f);
-                    animator.lookAtChestWeight = std::clamp(
-                        FloatFromJson(animatorJson, "lookAtChestWeight", 0.2f), 0.0f, 1.0f);
-                    animator.lookAtNeckWeight = std::clamp(
-                        FloatFromJson(animatorJson, "lookAtNeckWeight", 0.3f), 0.0f, 1.0f);
-                    animator.lookAtHeadWeight = std::clamp(
-                        FloatFromJson(animatorJson, "lookAtHeadWeight", 0.5f), 0.0f, 1.0f);
-                    animator.lookAtMaxAngle = std::clamp(
-                        FloatFromJson(animatorJson, "lookAtMaxAngle", 60.0f), 0.0f, 180.0f);
-                    // 視線平滑化と歩行足IKの閾値（v14以降。旧形式は既定値）。
-                    animator.lookAtSmoothTime = std::clamp(
-                        FloatFromJson(animatorJson, "lookAtSmoothTime", 0.15f), 0.0f, 5.0f);
-                    animator.footIkEnabled = BoolFromJson(animatorJson, "footIkEnabled", false);
-                    animator.footRayLength =
-                        std::clamp(FloatFromJson(animatorJson, "footRayLength", 1.0f), 0.0f, 100.0f);
-                    animator.footHeightOffset = std::clamp(
-                        FloatFromJson(animatorJson, "footHeightOffset", 0.0f), -1.0f, 2.0f);
-                    animator.footPelvisAdjust =
-                        BoolFromJson(animatorJson, "footPelvisAdjust", true);
-                    animator.footPlantHeight = std::clamp(
-                        FloatFromJson(animatorJson, "footPlantHeight", 0.15f), 0.0f, 2.0f);
-                    animator.footPlantSpeed = std::clamp(
-                        FloatFromJson(animatorJson, "footPlantSpeed", 0.5f), 0.0f, 20.0f);
-                    // ルートモーションモードも型確認付きで読む
-                    // （型違いの手書きJSONでシーン全体を落とさない）。
-                    animator.rootMotionMode = static_cast<RootMotionMode>(std::clamp(
-                        IntFromJson(animatorJson, "rootMotionMode", 0), 0, 2));
-                    animator.rootMotionKeepY =
-                        BoolFromJson(animatorJson, "rootMotionKeepY", true);
-                    if (animatorJson.contains("ikChains") &&
-                        animatorJson["ikChains"].is_array()) {
-                        for (const Json& chainJson : animatorJson["ikChains"]) {
-                            if (!chainJson.is_object()) {
-                                continue;
-                            }
-                            IkChain chain;
-                            chain.rootBoneName = StringFromJson(chainJson, "root", std::string{});
-                            chain.midBoneName = StringFromJson(chainJson, "mid", std::string{});
-                            chain.endBoneName = StringFromJson(chainJson, "end", std::string{});
-                            chain.targetName = StringFromJson(chainJson, "target", std::string{});
-                            chain.weight = std::clamp(
-                                FloatFromJson(chainJson, "weight", 1.0f), 0.0f, 1.0f);
-                            chain.enabled = BoolFromJson(chainJson, "enabled", true);
-                            animator.ikChains.push_back(std::move(chain));
-                        }
-                    }
-                    entity.animator = animator;
-                }
+                EntityFromJson(item, entity);
                 maxId = std::max(maxId, entity.id);
                 loaded.push_back(std::move(entity));
             }
@@ -1716,6 +1765,409 @@ bool Scene::Deserialize(const std::string& jsonText) {
         Core::LogError("Scene deserialize failed: invalid value types");
         return false;
     }
+}
+
+namespace {
+
+// プレハブパスの比較用正規化（区切りを '/' に統一し、小文字化する）。
+std::string NormalizePrefabPath(const std::string& path) {
+    std::string result = path;
+    for (char& c : result) {
+        if (c == '\\') {
+            c = '/';
+        } else if (c >= 'A' && c <= 'Z') {
+            c = static_cast<char>(c - 'A' + 'a');
+        }
+    }
+    return result;
+}
+
+// 保存用に区切りだけ '/' へ統一する（大文字小文字は保持）。
+std::string UnifyPrefabPathSeparators(const std::string& path) {
+    std::string result = path;
+    for (char& c : result) {
+        if (c == '\\') {
+            c = '/';
+        }
+    }
+    return result;
+}
+
+// 一覧からサブツリーのIDを親が先に来る順序で集める（循環でも止まる）。
+std::vector<std::uint32_t> CollectSubtreeIds(const std::vector<Entity>& entities,
+                                             std::uint32_t rootId) {
+    std::vector<std::uint32_t> ids{rootId};
+    for (std::size_t i = 0; i < ids.size(); ++i) {
+        for (const Entity& entity : entities) {
+            if (entity.parentId == ids[i] &&
+                std::find(ids.begin(), ids.end(), entity.id) == ids.end()) {
+                ids.push_back(entity.id);
+            }
+        }
+    }
+    return ids;
+}
+
+const Entity* FindInList(const std::vector<Entity>& entities, std::uint32_t id) {
+    for (const Entity& entity : entities) {
+        if (entity.id == id) {
+            return &entity;
+        }
+    }
+    return nullptr;
+}
+
+// プレハブJSONをエンティティ一覧へ変換する。ルートは親なしの1件でなければならない。
+// ルート自身のプレハブリンクは外す（プレハブが自分自身を指す形にしないため）。
+// 存在しない親を指すエンティティはルートの子として扱う。
+bool ParsePrefabEntities(const std::string& jsonText, std::vector<Entity>& outEntities,
+                         std::uint32_t& outRootId) {
+    Json root = Json::parse(jsonText, nullptr, false);
+    if (root.is_discarded() || !root.is_object() || !root.contains("entities") ||
+        !root["entities"].is_array()) {
+        Core::LogError("Prefab parse failed: invalid JSON");
+        return false;
+    }
+    try {
+        std::vector<Entity> loaded;
+        for (const Json& item : root["entities"]) {
+            if (!item.is_object()) {
+                continue;
+            }
+            Entity entity;
+            EntityFromJson(item, entity);
+            loaded.push_back(std::move(entity));
+        }
+        if (loaded.empty()) {
+            Core::LogError("Prefab parse failed: no entities");
+            return false;
+        }
+        // IDの重複・欠落（0）は親子関係を壊すため失敗として扱う
+        // （プレハブファイルはエディタが生成する前提）。
+        std::uint32_t rootId = 0;
+        for (const Entity& entity : loaded) {
+            if (entity.id == 0) {
+                Core::LogError("Prefab parse failed: entity with id 0");
+                return false;
+            }
+            int sameIdCount = 0;
+            for (const Entity& other : loaded) {
+                if (other.id == entity.id) {
+                    ++sameIdCount;
+                }
+            }
+            if (sameIdCount > 1) {
+                Core::LogError("Prefab parse failed: duplicated entity id");
+                return false;
+            }
+            if (entity.parentId == 0) {
+                if (rootId != 0) {
+                    Core::LogError("Prefab parse failed: multiple roots");
+                    return false;
+                }
+                rootId = entity.id;
+            }
+        }
+        if (rootId == 0) {
+            Core::LogError("Prefab parse failed: no root entity");
+            return false;
+        }
+        // 親子関係を検証する。循環は失敗、存在しない親はルートの子に落とす。
+        for (Entity& entity : loaded) {
+            if (entity.id == rootId) {
+                entity.prefabPath.clear();
+                continue;
+            }
+            if (entity.parentId == 0 || !FindInList(loaded, entity.parentId)) {
+                entity.parentId = rootId;
+                continue;
+            }
+            std::vector<std::uint32_t> chain{entity.id};
+            const Entity* cursor = FindInList(loaded, entity.parentId);
+            bool cyclic = false;
+            while (cursor) {
+                if (std::find(chain.begin(), chain.end(), cursor->id) != chain.end()) {
+                    cyclic = true;
+                    break;
+                }
+                chain.push_back(cursor->id);
+                cursor = cursor->parentId != 0 ? FindInList(loaded, cursor->parentId) : nullptr;
+            }
+            if (cyclic) {
+                Core::LogError("Prefab parse failed: cyclic parent link");
+                return false;
+            }
+        }
+        outEntities = std::move(loaded);
+        outRootId = rootId;
+        return true;
+    } catch (const std::exception&) {
+        Core::LogError("Prefab parse failed: invalid value types");
+        return false;
+    }
+}
+
+// ネストしたプレハブインスタンスを展開する。展開したインスタンスのルートは
+// リンクを保持したまま残す（Apply / Revert の対象になるため）。
+// stack は展開中のプレハブパス（循環検出用）。
+bool ExpandNestedPrefabs(std::vector<Entity>& entities, const Scene::PrefabLoader& loader,
+                         std::vector<std::string> stack, int depth) {
+    if (depth > 32) {
+        Core::LogError("Prefab expand failed: nesting too deep");
+        return false;
+    }
+    std::set<std::uint32_t> expandedRoots;
+    for (int guard = 0; guard < 1000; ++guard) {
+        // 未展開のインスタンス（プレハブリンク持ち）を探す。
+        const Entity* candidate = nullptr;
+        for (const Entity& entity : entities) {
+            if (!entity.prefabPath.empty() &&
+                expandedRoots.find(entity.id) == expandedRoots.end()) {
+                candidate = &entity;
+                break;
+            }
+        }
+        if (!candidate) {
+            return true;
+        }
+        const std::string linkPath = candidate->prefabPath;
+        const std::string normalized = NormalizePrefabPath(linkPath);
+        if (std::find(stack.begin(), stack.end(), normalized) != stack.end()) {
+            Core::LogError("Prefab expand failed: cyclic prefab reference: " + linkPath);
+            return false;
+        }
+        if (!loader) {
+            Core::LogError("Prefab expand failed: no loader for nested prefab: " + linkPath);
+            return false;
+        }
+        std::string nestedJson;
+        if (!loader(linkPath, nestedJson)) {
+            Core::LogError("Prefab expand failed: could not load nested prefab: " + linkPath);
+            return false;
+        }
+        std::vector<Entity> nested;
+        std::uint32_t nestedRootId = 0;
+        if (!ParsePrefabEntities(nestedJson, nested, nestedRootId)) {
+            return false;
+        }
+        std::vector<std::string> nestedStack = stack;
+        nestedStack.push_back(normalized);
+        if (!ExpandNestedPrefabs(nested, loader, nestedStack, depth + 1)) {
+            return false;
+        }
+
+        // インスタンス側の配置情報（名前・親・Transform・リンク）を保持して置き換える。
+        const std::uint32_t candidateId = candidate->id;
+        const std::string keptName = candidate->name;
+        const std::uint32_t keptParentId = candidate->parentId;
+        const TransformComponent keptTransform = candidate->transform;
+        const std::vector<std::uint32_t> oldSubtree = CollectSubtreeIds(entities, candidateId);
+        std::erase_if(entities, [&oldSubtree](const Entity& entity) {
+            return std::find(oldSubtree.begin(), oldSubtree.end(), entity.id) != oldSubtree.end();
+        });
+
+        // 展開先の一覧内でIDが衝突しないよう新しいIDを割り当てる。
+        std::uint32_t nextId = 1;
+        for (const Entity& entity : entities) {
+            nextId = std::max(nextId, entity.id + 1);
+        }
+        std::vector<std::pair<std::uint32_t, std::uint32_t>> idMap;
+        for (const Entity& entity : nested) {
+            idMap.emplace_back(entity.id, nextId++);
+        }
+        const auto mapId = [&idMap](std::uint32_t oldId) {
+            for (const auto& [oldId2, newId] : idMap) {
+                if (oldId2 == oldId) {
+                    return newId;
+                }
+            }
+            return oldId;
+        };
+        // 名前解決用に、展開前の名前→新しいIDの対応を残す。
+        std::vector<std::pair<std::string, std::uint32_t>> nameToNewId;
+        for (const Entity& entity : nested) {
+            nameToNewId.emplace_back(entity.name, mapId(entity.id));
+        }
+        std::vector<Entity> inserted;
+        for (const Entity& source : nested) {
+            Entity copy = source;
+            copy.id = mapId(source.id);
+            if (source.id == nestedRootId) {
+                copy.parentId = keptParentId;
+                copy.name = keptName;
+                copy.transform = keptTransform;
+                copy.prefabPath = UnifyPrefabPathSeparators(linkPath);
+            } else {
+                copy.parentId = mapId(copy.parentId);
+            }
+            inserted.push_back(std::move(copy));
+        }
+        // 名前を一覧内で一意にし、展開内を指すIK対象を張り替える。
+        for (Entity& copy : inserted) {
+            const auto nameTaken = [&](const std::string& name) {
+                for (const Entity& other : entities) {
+                    if (other.name == name) {
+                        return true;
+                    }
+                }
+                for (const Entity& other : inserted) {
+                    if (&other != &copy && other.name == name) {
+                        return true;
+                    }
+                }
+                return false;
+            };
+            if (nameTaken(copy.name)) {
+                const std::string baseName = copy.name;
+                for (int suffix = 1;; ++suffix) {
+                    const std::string renamed = baseName + " (" + std::to_string(suffix) + ")";
+                    if (!nameTaken(renamed)) {
+                        copy.name = renamed;
+                        break;
+                    }
+                }
+            }
+        }
+        const auto remapTargetName = [&](std::string& targetName) {
+            if (targetName.empty()) {
+                return;
+            }
+            for (const auto& [name, newId] : nameToNewId) {
+                if (name != targetName) {
+                    continue;
+                }
+                for (const Entity& copy : inserted) {
+                    if (copy.id == newId) {
+                        targetName = copy.name;
+                        return;
+                    }
+                }
+                return;
+            }
+        };
+        for (Entity& copy : inserted) {
+            if (!copy.animator) {
+                continue;
+            }
+            remapTargetName(copy.animator->lookAtTargetName);
+            for (IkChain& chain : copy.animator->ikChains) {
+                remapTargetName(chain.targetName);
+            }
+        }
+        const std::uint32_t insertedRootId = mapId(nestedRootId);
+        for (Entity& copy : inserted) {
+            entities.push_back(std::move(copy));
+        }
+        if (entities.size() > 20000) {
+            Core::LogError("Prefab expand failed: too many entities");
+            return false;
+        }
+        expandedRoots.insert(insertedRootId);
+    }
+    Core::LogError("Prefab expand failed: too many nested instances");
+    return false;
+}
+
+} // namespace
+
+std::string Scene::SerializePrefab(std::uint32_t rootId) const {
+    const Entity* root = FindEntity(rootId);
+    if (!root) {
+        return {};
+    }
+    Json prefab;
+    prefab["version"] = 1;
+    prefab["name"] = root->name;
+    prefab["entities"] = Json::array();
+    for (std::uint32_t id : CollectSubtreeIds(m_entities, rootId)) {
+        Entity copy = *FindEntity(id);
+        if (id == rootId) {
+            copy.parentId = 0;
+            copy.prefabPath.clear();
+        }
+        prefab["entities"].push_back(EntityToJson(copy));
+    }
+    return prefab.dump(2, ' ', false, Json::error_handler_t::replace);
+}
+
+std::uint32_t Scene::InstantiatePrefab(const std::string& prefabJsonText,
+                                       const std::string& prefabPath, std::uint32_t parentId,
+                                       const PrefabLoader& loader) {
+    std::vector<Entity> entities;
+    std::uint32_t rootId = 0;
+    if (!ParsePrefabEntities(prefabJsonText, entities, rootId)) {
+        return 0;
+    }
+    if (!ExpandNestedPrefabs(entities, loader, {NormalizePrefabPath(prefabPath)}, 0)) {
+        return 0;
+    }
+    const std::uint32_t newRootId = AppendSubtreeCopy(entities, rootId, parentId);
+    if (newRootId == 0) {
+        return 0;
+    }
+    if (Entity* placed = FindEntity(newRootId)) {
+        placed->prefabPath = UnifyPrefabPathSeparators(prefabPath);
+    }
+    return newRootId;
+}
+
+std::uint32_t Scene::ReplacePrefabInstance(std::uint32_t instanceRootId,
+                                           const std::string& prefabJsonText,
+                                           const PrefabLoader& loader) {
+    const Entity* current = FindEntity(instanceRootId);
+    if (!current || current->prefabPath.empty()) {
+        return 0;
+    }
+    // 置き換えに失敗しても元のインスタンスを残せるよう、先に展開まで済ませる。
+    std::vector<Entity> entities;
+    std::uint32_t rootId = 0;
+    if (!ParsePrefabEntities(prefabJsonText, entities, rootId)) {
+        return 0;
+    }
+    const std::string prefabPath = current->prefabPath;
+    if (!ExpandNestedPrefabs(entities, loader, {NormalizePrefabPath(prefabPath)}, 0)) {
+        return 0;
+    }
+    const std::string keptName = current->name;
+    const std::uint32_t keptParentId = current->parentId;
+    const TransformComponent keptTransform = current->transform;
+
+    DestroyEntity(instanceRootId);
+    const std::uint32_t newRootId = AppendSubtreeCopy(entities, rootId, keptParentId);
+    if (newRootId == 0) {
+        return 0;
+    }
+    if (Entity* placed = FindEntity(newRootId)) {
+        placed->name = keptName;
+        placed->transform = keptTransform;
+        placed->prefabPath = prefabPath;
+    }
+    return newRootId;
+}
+
+bool Scene::UnpackPrefabInstance(std::uint32_t instanceRootId) {
+    Entity* entity = FindEntity(instanceRootId);
+    if (!entity || entity->prefabPath.empty()) {
+        return false;
+    }
+    entity->prefabPath.clear();
+    return true;
+}
+
+std::uint32_t Scene::FindPrefabInstanceRoot(std::uint32_t id) const {
+    std::vector<std::uint32_t> visited;
+    const Entity* current = FindEntity(id);
+    while (current) {
+        if (std::find(visited.begin(), visited.end(), current->id) != visited.end()) {
+            break;
+        }
+        visited.push_back(current->id);
+        if (!current->prefabPath.empty()) {
+            return current->id;
+        }
+        current = current->parentId != 0 ? FindEntity(current->parentId) : nullptr;
+    }
+    return 0;
 }
 
 void Scene::CreateDefaultScene() {
