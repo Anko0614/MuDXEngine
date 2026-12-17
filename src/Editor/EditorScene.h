@@ -9,6 +9,7 @@
 
 #include "AssetTree.h"
 #include "HierarchySearch.h"
+#include "PlayEditCopy.h"
 #include "SelectionMath.h"
 #include "ThumbnailCache.h"
 
@@ -162,6 +163,17 @@ private:
     // エディタカメラのビュー/投影行列（2D表示では平行投影の正面ビュー）。
     Core::Mat4 GetEditorView() const;
     Core::Mat4 GetEditorProjection(float aspect) const;
+    // Viewport表示に使うビュー/投影行列。Play中はメインカメラ、
+    // それ以外（メインカメラ無しを含む）はエディタカメラを使う。
+    // orthographic には平行投影かどうかを返す（ギズモ・ピッキング用）。
+    void GetViewportViewProjection(float aspect, Core::Mat4& outView,
+                                   Core::Mat4& outProjection, bool& outOrthographic) const;
+    // Play中の選択値を編集シーンへ書き戻せるか
+    // （Play開始時のシーンのままである場合だけ。遷移先シーンでは対応が取れない）。
+    bool CanCopyToEditScene() const;
+    // 選択エンティティの現在の値を編集シーン（Stopで復元される側）へ書き戻す。
+    // 書き戻し自体はUndo可能（Stop後のCtrl+Zで書き戻し前に戻る）。
+    void CopySelectionToEditScene();
     // マウスがViewport画像の範囲内にあるか。
     bool IsMouseInViewport() const;
 
@@ -282,6 +294,7 @@ private:
     std::wstring m_projectPath; // project.json のパス（空ならプロジェクト未オープン）
     Engine::ProjectSettings m_projectSettings;
     std::string m_playScenePath; // Play中の現在シーン（プロジェクト基準の相対パス）
+    std::string m_playInitialScenePath; // Play開始時のシーン（書き戻しの対応付け用）
 
     // Undo/Redo履歴（シーンJSONのスナップショット）。
     std::vector<std::string> m_undoStack;
