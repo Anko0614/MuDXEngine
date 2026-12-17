@@ -252,24 +252,112 @@ inline Mat4 Mat4Inverse(const Mat4& m) {
 }
 
 // ワールド行列を位置・回転（Euler角）・拡大へ分解する。
-// Mat4ComposeTRS の逆変換。せん断（shear）を含む行列には対応しない。
+// Mat4ComposeTRS の逆変換。せん断（shear）を含む行列は、行を直交化して
+// 「位置と回転を優先し、拡縮は近似」の形に落とす。直交化した回転で再合成
+// すると行が直交になるため、分解→再合成を繰り返しても誤差が発散しない。
 inline void Mat4DecomposeTRS(const Mat4& m, Vec3& outPosition, Vec3& outRotationEuler,
                              Vec3& outScale) {
     outPosition = {m.m[3][0], m.m[3][1], m.m[3][2]};
 
-    Vec3 row0{m.m[0][0], m.m[0][1], m.m[0][2]};
-    Vec3 row1{m.m[1][0], m.m[1][1], m.m[1][2]};
-    Vec3 row2{m.m[2][0], m.m[2][1], m.m[2][2]};
-    outScale = {row0.Length(), row1.Length(), row2.Length()};
-
-    // 行列式が負の場合は鏡像を含むため、X軸の拡大を負にして回転を取り出す。
-    const float det = Vec3Dot(row0, Vec3Cross(row1, row2));
-    if (det < 0.0f) {
-        outScale.x = -outScale.x;
+    Vec3 rows[3] = {{m.m[0][0], m.m[0][1], m.m[0][2]},
+                    {m.m[1][0], m.m[1][1], m.m[1][2]},
+                    {m.m[2][0], m.m[2][1], m.m[2][2]}};
+    // 長さは二乗和のあふれを避けるため double で求める。
+    float lengths[3];
+    for (int i = 0; i < 3; ++i) {
+        const double x = rows[i].x, y = rows[i].y, z = rows[i].z;
+        lengths[i] = static_cast<float>(std::sqrt(x * x + y * y + z * z));
     }
-    if (outScale.x != 0.0f) row0 = row0 * (1.0f / outScale.x);
-    if (outScale.y != 0.0f) row1 = row1 * (1.0f / outScale.y);
-    if (outScale.z != 0.0f) row2 = row2 * (1.0f / outScale.z);
+    const float det = Vec3Dot(rows[0], Vec3Cross(rows[1], rows[2]));
+
+    // 潰れた行（長さ≈0）は方向が失われているため、他2行の外積で方向だけ
+    // 復元する（拡縮0は保つ）。これにより scale(0,1,1) 等でも回転が残り、
+    // 再合成誤差はほぼ0になる。2行以上潰れている場合は残った行に直交する
+    // 任意の軸で補う（潰れた軸は再合成で0倍されるため誤差にならない）。
+    constexpr float kCollapsedLength = 1e-8f;
+    const bool collapsed[3] = {lengths[0] <= kCollapsedLength,
+                               lengths[1] <= kCollapsedLength,
+                               lengths[2] <= kCollapsedLength};
+    const int collapsedCount = (collapsed[0] ? 1 : 0) + (collapsed[1] ? 1 : 0) +
+                               (collapsed[2] ? 1 : 0);
+
+    Vec3 row0{};
+    Vec3 row1{};
+    Vec3 row2{};
+    if (collapsedCount >= 2) {
+        // 残った行（あれば）の方向を保ち、他は直交する任意の軸で補う。
+        outScale = {0.0f, 0.0f, 0.0f};
+        if (collapsedCount == 3) {
+            row0 = {1.0f, 0.0f, 0.0f};
+            row1 = {0.0f, 1.0f, 0.0f};
+            row2 = {0.0f, 0.0f, 1.0f};
+        } else {
+            const int alive = collapsed[0] ? (collapsed[1] ? 2 : 1) : 0;
+            const Vec3 a = rows[alive] * (1.0f / lengths[alive]);
+            const Vec3 seed =
+                (std::abs(a.x) <= std::abs(a.y) && std::abs(a.x) <= std::abs(a.z))
+                    ? Vec3{1.0f, 0.0f, 0.0f}
+                    : (std::abs(a.y) <= std::abs(a.z) ? Vec3{0.0f, 1.0f, 0.0f}
+                                                      : Vec3{0.0f, 0.0f, 1.0f});
+            const Vec3 other = Vec3Cross(a, seed).Normalized();
+            // 巡回順（row2 = row0 × row1 等）を保つよう残りの2軸を割り当てる。
+            if (alive == 0) {
+                row0 = a;
+                row1 = other;
+                row2 = Vec3Cross(row0, row1);
+                outScale.x = lengths[0];
+            } else if (alive == 1) {
+                row1 = a;
+                row2 = other;
+                row0 = Vec3Cross(row1, row2);
+                outScale.y = lengths[1];
+            } else {
+                row2 = a;
+                row0 = other;
+                row1 = Vec3Cross(row2, row0);
+                outScale.z = lengths[2];
+            }
+        }
+    } else {
+        // Gram-Schmidt（QR分解）で直交化してから回転を取り出す。
+        // 拡縮は行長そのものではなく直交化後の残差長にする。行長を使うと
+        // せん断分まで拡縮に取り込まれ、再合成→再分解のたびに増幅して
+        // 発散する。残差長では再合成した行列の分解が不動点になる。
+        Vec3 r0 = rows[0];
+        Vec3 r1 = rows[1];
+        const Vec3 r2 = rows[2];
+        if (collapsed[0]) {
+            r0 = Vec3Cross(r1, r2);
+        }
+        if (collapsed[1]) {
+            r1 = Vec3Cross(r2, r0);
+        }
+        float scaleX = collapsed[0] ? 0.0f : lengths[0];
+        row0 = r0.Length() > 0.0f ? r0 * (1.0f / r0.Length()) : Vec3{1.0f, 0.0f, 0.0f};
+        Vec3 residual1 = r1 - row0 * Vec3Dot(r1, row0);
+        float scaleY = collapsed[1] ? 0.0f : residual1.Length();
+        if (residual1.Length() <= 1e-8f) {
+            // Y軸がX軸とほぼ平行（極端なせん断）な場合はZ軸側から復元する。
+            residual1 = Vec3Cross(r2, row0);
+        }
+        if (residual1.Length() <= 1e-8f) {
+            const Vec3 seed = std::abs(row0.x) <= std::abs(row0.y)
+                                  ? Vec3{1.0f, 0.0f, 0.0f}
+                                  : Vec3{0.0f, 1.0f, 0.0f};
+            residual1 = Vec3Cross(row0, seed);
+        }
+        row1 = residual1.Normalized();
+        row2 = Vec3Cross(row0, row1);
+        float scaleZ = Vec3Dot(r2, row2);
+        if (det < 0.0f) {
+            // 鏡像はX軸の負スケールで表す（従来と同じ規約）。
+            scaleX = -scaleX;
+            row0 = row0 * -1.0f;
+            row2 = Vec3Cross(row0, row1);
+            scaleZ = Vec3Dot(r2, row2);
+        }
+        outScale = {scaleX, scaleY, scaleZ};
+    }
 
     // R = Rx * Ry * Rz の形からEuler角を取り出す（Mat4ComposeTRS と同じ順序）。
     const float sinY = row0.z < -1.0f ? -1.0f : (row0.z > 1.0f ? 1.0f : row0.z);

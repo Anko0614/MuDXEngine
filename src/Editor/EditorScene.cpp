@@ -862,6 +862,7 @@ void EditorScene::SetSingleSelection(std::uint32_t id) {
 void EditorScene::ClearSelection() {
     m_selectedIds.clear();
     m_selectionAnchorId = 0;
+    m_hierarchyPendingCollapseId = 0;
 }
 
 void EditorScene::ToggleSelection(std::uint32_t id) {
@@ -878,6 +879,10 @@ void EditorScene::PruneSelection() {
                   [this](std::uint32_t id) { return m_scene.FindEntity(id) == nullptr; });
     if (m_selectionAnchorId != 0 && m_scene.FindEntity(m_selectionAnchorId) == nullptr) {
         m_selectionAnchorId = 0;
+    }
+    if (m_hierarchyPendingCollapseId != 0 &&
+        m_scene.FindEntity(m_hierarchyPendingCollapseId) == nullptr) {
+        m_hierarchyPendingCollapseId = 0;
     }
 }
 
@@ -1315,6 +1320,9 @@ void EditorScene::Update(float deltaTime) {
         std::string loadPath;
         if (m_scriptSystem.ConsumeSceneLoadRequest(loadPath)) {
             LoadSceneForPlay(loadPath);
+            // 遷移を消費したフレームは残りステップを実行しない
+            // （遷移先シーンが同フレームで進まないように）。
+            m_engine->StopRemainingStepsThisFrame();
         }
     }
 }
@@ -1776,7 +1784,10 @@ void EditorScene::StartPlay() {
 
 void EditorScene::StopPlay() {
     m_scriptSystem.Stop();
-    m_engine->GetAudio().StopAll(); // 一時停止状態も解除される
+    m_engine->GetAudio().StopAll();
+    // StopAll は一時停止状態を保持するため、Play終了時は明示的に解除する
+    // （編集プレビューや次回Playの音が無音で始まらないように）。
+    m_engine->GetAudio().ResumeAll();
     m_scene.Deserialize(m_playSnapshot);
     m_particleSystem.Reset(); // Play中の粒子状態を編集プレビューに持ち越さない。
     m_animationSystem.Reset();
@@ -1798,6 +1809,9 @@ void EditorScene::SetPlayPaused(bool paused) {
     }
     m_paused = paused;
     m_engine->SetPaused(paused);
+    // 一時停止・再開の操作（ボタンやショートカット）の入力がスクリプトへ
+    // 漏れないよう、マウス入力を物理的な離上まで抑止する。
+    m_engine->GetInput().SuppressMouseUntilRelease();
     // 音声も連動させる。再開時は続きから鳴る（ボイス位置を保持しているため）。
     if (paused) {
         m_engine->GetAudio().PauseAll();
@@ -1816,13 +1830,18 @@ void EditorScene::RequestStepFrame() {
     if (!m_paused) {
         SetPlayPaused(true);
     }
+    // Stepボタンの押し続けがスクリプトのマウス押下にならないよう抑止する。
+    m_engine->GetInput().SuppressMouseUntilRelease();
     m_engine->RequestStep();
 }
 
 bool EditorScene::CanCopyToEditScene() const {
     // 書き戻し先はPlay開始時のシーン。遷移先シーンではIDの対応が取れないため不可
     // （開始シーンへ戻る遷移・再読み込みではIDが安定するため可）。
-    return m_playing && m_playScenePath == m_playInitialScenePath;
+    // パス表記の揺れ（区切り文字や "./"）で同一シーンを別物と誤判定しないよう
+    // 正規化してから比較する。
+    return m_playing &&
+           NormalizePlayScenePath(m_playScenePath) == NormalizePlayScenePath(m_playInitialScenePath);
 }
 
 void EditorScene::CopySelectionToEditScene() {
@@ -1844,13 +1863,20 @@ void EditorScene::CopySelectionToEditScene() {
     if (result.copied == 0) {
         return;
     }
+    const std::string copiedJson = editScene.Serialize();
+    if (copiedJson == m_playSnapshot) {
+        // 値が変わっていないコピーではUndo履歴に触らない
+        // （無駄な履歴追加とRedoの消去を避ける）。
+        Core::LogInfo("Editor: copy to edit scene made no changes");
+        return;
+    }
     // 書き戻し前の編集シーンをUndo履歴へ積む（Stop後のCtrl+Zで戻せる）。
     m_undoStack.push_back(m_playSnapshot);
     if (m_undoStack.size() > 100) {
         m_undoStack.erase(m_undoStack.begin());
     }
     m_redoStack.clear();
-    m_playSnapshot = editScene.Serialize();
+    m_playSnapshot = copiedJson;
     m_lastEditJson = m_playSnapshot;
     Core::LogInfo("Editor: copied " + std::to_string(result.copied) +
                   " entit(ies) to the edit scene");
@@ -2970,24 +2996,35 @@ void EditorScene::DrawHierarchyNode(Engine::Entity& entity, const HierarchyFilte
             ImGui::SetTooltip("Prefab: %s", entity.prefabPath.c_str());
         }
     }
-    if (!filter.filtering && ImGui::IsItemToggledOpen()) {
+    const bool toggledOpen = !filter.filtering && ImGui::IsItemToggledOpen();
+    if (toggledOpen) {
         if (open) {
             m_hierarchyOpenIds.insert(entity.id);
         } else {
             m_hierarchyOpenIds.erase(entity.id);
         }
     }
-    if (ImGui::IsItemClicked()) {
+    // 開閉矢印のクリックでは選択を変えない（開閉だけを行う）。
+    if (!toggledOpen && ImGui::IsItemClicked()) {
         // 通常クリックは単一選択、Ctrl+クリックは追加/解除、
         // Shift+クリックはアンカーからの範囲選択（表示順）。
         const ImGuiIO& io = ImGui::GetIO();
         if (io.KeyShift && m_selectionAnchorId != 0) {
+            m_hierarchyPendingCollapseId = 0;
             m_selectedIds =
                 ComputeRangeSelection(m_hierarchyDisplayOrder, m_selectionAnchorId, entity.id);
         } else if (io.KeyCtrl) {
+            m_hierarchyPendingCollapseId = 0;
             ToggleSelection(entity.id);
             m_selectionAnchorId = entity.id;
+        } else if (!m_playing && !filter.filtering && IsSelected(entity.id) &&
+                   m_selectedIds.size() > 1) {
+            // 選択済み行の押下では単一化を保留する。押下時点で畳むと
+            // 複数選択ドラッグが成立しないため、ドラッグ開始で破棄し、
+            // ドラッグせず離したら単一化する（Unity方式）。
+            m_hierarchyPendingCollapseId = entity.id;
         } else {
+            m_hierarchyPendingCollapseId = 0;
             SetSingleSelection(entity.id);
             m_selectionAnchorId = entity.id;
         }
@@ -2996,6 +3033,7 @@ void EditorScene::DrawHierarchyNode(Engine::Entity& entity, const HierarchyFilte
     // 選択中の行を掴むと選択全体を、選択外の行を掴むとその行だけを動かす。
     if (!m_playing && !filter.filtering && ImGui::BeginDragDropSource()) {
         ImGui::SetDragDropPayload("MUDX_ENTITY", &entity.id, sizeof(entity.id));
+        m_hierarchyPendingCollapseId = 0; // ドラッグ開始で単一化の保留を破棄する
         if (!IsSelected(entity.id)) {
             SetSingleSelection(entity.id);
             m_selectionAnchorId = entity.id;
@@ -3005,6 +3043,13 @@ void EditorScene::DrawHierarchyNode(Engine::Entity& entity, const HierarchyFilte
             ImGui::TextDisabled("(+%zu more)", m_hierarchyDragIds.size() - 1);
         }
         ImGui::EndDragDropSource();
+    }
+    // 保留中の単一化は、ドラッグせずに左ボタンを離したら実行する。
+    if (m_hierarchyPendingCollapseId == entity.id &&
+        ImGui::IsMouseReleased(ImGuiMouseButton_Left)) {
+        SetSingleSelection(entity.id);
+        m_selectionAnchorId = entity.id;
+        m_hierarchyPendingCollapseId = 0;
     }
     if (ImGui::BeginPopupContextItem("EntityContext")) {
         // 右クリック対象が選択に含まれていれば選択全体を、含まれていなければ
@@ -4513,6 +4558,9 @@ void EditorScene::DrawInspectorPanel() {
             if (m_playing && (loopChanged || playOnStartChanged)) {
                 m_engine->GetAudio().RestartSceneSource(m_scene, entity->id);
             }
+            // Play中はシーン音源の再生と競合するためプレビュー操作を無効化する
+            // （Stop All でシーン音源まで止めてしまうのを防ぐ）。
+            ImGui::BeginDisabled(m_playing);
             if (ImGui::Button("Preview Play")) {
                 m_engine->GetAudio().Play(entity->audioSource->clipPath,
                                           entity->audioSource->volume, entity->audioSource->loop,
@@ -4522,6 +4570,7 @@ void EditorScene::DrawInspectorPanel() {
             if (ImGui::Button("Stop All")) {
                 m_engine->GetAudio().StopAll();
             }
+            ImGui::EndDisabled();
         }
         if (removeAudioSource) {
             entity->audioSource.reset();
@@ -5384,6 +5433,16 @@ void EditorScene::DrawInspectorPanel() {
                 }
             }
             bool isMain = entity->camera->isMain;
+            // 最後のメインカメラのチェックは外せないようにする
+            // （メインが0件のシーンを作らないため。切り替えは他のカメラ側で行う）。
+            int mainCount = 0;
+            for (const Engine::Entity& other : m_scene.GetEntities()) {
+                if (other.camera && other.camera->isMain) {
+                    ++mainCount;
+                }
+            }
+            const bool isLastMain = isMain && mainCount <= 1;
+            ImGui::BeginDisabled(isLastMain);
             if (ImGui::Checkbox("Main Camera", &isMain)) {
                 if (isMain) {
                     for (Engine::Entity& other : m_scene.GetEntities()) {
@@ -5393,6 +5452,11 @@ void EditorScene::DrawInspectorPanel() {
                     }
                 }
                 entity->camera->isMain = isMain;
+            }
+            ImGui::EndDisabled();
+            if (isLastMain && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+                ImGui::SetTooltip(
+                    "The last main camera cannot be unset. Set another camera as main first.");
             }
         }
         if (removeCamera) {
@@ -5591,9 +5655,13 @@ void EditorScene::OpenLogSource(const Core::LogEntry& entry) {
     if (!entry.HasSource()) {
         return;
     }
+    // ログ追加でエントリ参照が無効化されても安全なよう、先に値を写す。
+    const std::string sourcePath = entry.sourcePath;
+    const int sourceLine = entry.sourceLine;
+    const int sourceColumn = entry.sourceColumn;
     const std::string projectDir = fs::path(GetProjectDirectory()).string();
     const std::vector<std::string> candidates =
-        ConsoleSourcePathCandidates(entry.sourcePath, projectDir, projectDir);
+        ConsoleSourcePathCandidates(sourcePath, projectDir, projectDir);
     fs::path resolved;
     for (const std::string& candidate : candidates) {
         std::error_code error;
@@ -5604,27 +5672,44 @@ void EditorScene::OpenLogSource(const Core::LogEntry& entry) {
         }
     }
     if (resolved.empty()) {
-        Core::LogError("Console: source file not found: " + entry.sourcePath);
+        Core::LogError("Console: source file not found: " + sourcePath);
         return;
     }
 
-    // VS Code があれば行ジャンプ付きで開く（code コマンドの有無を SearchPath で確認）。
-    wchar_t codePath[MAX_PATH] = {};
-    const DWORD codeFound = SearchPathW(nullptr, L"code.cmd", nullptr, MAX_PATH, codePath, nullptr);
-    if (codeFound > 0) {
+    // VS Code があれば行ジャンプ付きで開く。code.cmd 経由（cmd.exe の引用符
+    // 解釈に依存する）はやめ、Code.exe を直接起動する。code.cmd の場所から
+    // 親フォルダの Code.exe を探す。
+    fs::path codeExe;
+    wchar_t codeCmdPath[MAX_PATH] = {};
+    if (SearchPathW(nullptr, L"code.cmd", nullptr, MAX_PATH, codeCmdPath, nullptr) > 0) {
+        const fs::path candidate = fs::path(codeCmdPath).parent_path().parent_path() / L"Code.exe";
+        std::error_code error;
+        if (fs::is_regular_file(candidate, error)) {
+            codeExe = candidate;
+        }
+    }
+    if (codeExe.empty()) {
+        wchar_t directPath[MAX_PATH] = {};
+        if (SearchPathW(nullptr, L"Code.exe", nullptr, MAX_PATH, directPath, nullptr) > 0) {
+            codeExe = fs::path(directPath);
+        }
+    }
+    if (!codeExe.empty()) {
         std::wstring gotoArg = resolved.wstring();
-        if (entry.sourceLine > 0) {
-            gotoArg += L":" + std::to_wstring(entry.sourceLine);
-            if (entry.sourceColumn > 0) {
-                gotoArg += L":" + std::to_wstring(entry.sourceColumn);
+        if (sourceLine > 0) {
+            gotoArg += L":" + std::to_wstring(sourceLine);
+            if (sourceColumn > 0) {
+                gotoArg += L":" + std::to_wstring(sourceColumn);
             }
         }
-        std::wstring commandLine = L"cmd.exe /C code -g \"" + gotoArg + L"\"";
+        // Windowsのパスには引用符を含められないため、単純な引用で安全に渡せる。
+        std::wstring commandLine =
+            L"\"" + codeExe.wstring() + L"\" -g \"" + gotoArg + L"\"";
         STARTUPINFOW startup{};
         startup.cb = sizeof(startup);
         PROCESS_INFORMATION process{};
-        if (CreateProcessW(nullptr, commandLine.data(), nullptr, nullptr, FALSE,
-                           CREATE_NO_WINDOW, nullptr, nullptr, &startup, &process)) {
+        if (CreateProcessW(codeExe.wstring().c_str(), commandLine.data(), nullptr, nullptr,
+                           FALSE, 0, nullptr, nullptr, &startup, &process)) {
             CloseHandle(process.hThread);
             CloseHandle(process.hProcess);
             return;
@@ -5637,10 +5722,12 @@ void EditorScene::OpenLogSource(const Core::LogEntry& entry) {
         ShellExecuteW(nullptr, L"open", resolved.wstring().c_str(), nullptr, nullptr,
                       SW_SHOWNORMAL));
     if (result <= 32) {
+        // メモ帳へ渡すパスは空白で割れないよう引用符で囲む。
+        const std::wstring quotedPath = L"\"" + resolved.wstring() + L"\"";
         const auto fallback = reinterpret_cast<std::intptr_t>(ShellExecuteW(
-            nullptr, L"open", L"notepad.exe", resolved.wstring().c_str(), nullptr, SW_SHOWNORMAL));
+            nullptr, L"open", L"notepad.exe", quotedPath.c_str(), nullptr, SW_SHOWNORMAL));
         if (fallback <= 32) {
-            Core::LogError("Console: could not open source file: " + entry.sourcePath);
+            Core::LogError("Console: could not open source file: " + sourcePath);
         }
     }
 }
@@ -5667,7 +5754,9 @@ void EditorScene::DrawConsolePanel() {
     ImGui::SameLine();
     ImGui::Checkbox("Collapse", &m_consoleFilter.collapseDuplicates);
     ImGui::SameLine();
-    ImGui::Checkbox("Auto Scroll", &m_consoleAutoScroll);
+    if (ImGui::Checkbox("Auto Scroll", &m_consoleAutoScroll) && m_consoleAutoScroll) {
+        m_consoleScrollFollowing = true; // 明示的に有効化したら追従を再開する
+    }
     ImGui::SameLine();
     if (ImGui::Button("Clear")) {
         Core::ClearLogEntries();
@@ -5685,27 +5774,30 @@ void EditorScene::DrawConsolePanel() {
     const bool hasNewEntries = latestSequence != m_consoleLastSequence;
     m_consoleLastSequence = latestSequence;
 
-    const Core::LogEntry* selectedEntry = nullptr;
-    for (const Core::LogEntry& entry : entries) {
-        if (entry.sequence == m_consoleSelectedSequence) {
-            selectedEntry = &entry;
-            break;
-        }
-    }
+    // 選択中エントリは通し番号から引き直す（上限破棄で消えていれば詳細を出さない）。
+    const Core::LogEntry* selectedEntry =
+        FindConsoleEntry(entries, m_consoleSelectedSequence);
     const float detailHeight = selectedEntry ? 92.0f : 0.0f;
 
     ImGui::BeginChild("LogScroll", ImVec2(0.0f, -detailHeight));
-    // ユーザーが上へスクロールしたら追従を止め、末尾へ戻したら再開する。
+    // 追従は「明示的に外した」状態（チェック）と「スクロールで止めた」状態を
+    // 分けて管理する。上へスクロールしたら追従だけ止め、末尾へ戻したら再開する。
     const bool atBottom = ImGui::GetScrollY() >= ImGui::GetScrollMaxY() - 1.0f;
-    if (m_consoleAutoScroll && !atBottom && !hasNewEntries) {
-        m_consoleAutoScroll = false;
+    if (!atBottom && !hasNewEntries) {
+        m_consoleScrollFollowing = false;
     }
-    if (!m_consoleAutoScroll && atBottom && hasNewEntries) {
-        m_consoleAutoScroll = true;
+    if (atBottom) {
+        m_consoleScrollFollowing = true;
     }
+    const bool followScroll = m_consoleAutoScroll && m_consoleScrollFollowing;
 
     for (const ConsoleRow& row : rows) {
-        const Core::LogEntry& entry = *row.entry;
+        // 行は通し番号のみ保持しているため、描画時にエントリを解決する。
+        const Core::LogEntry* resolved = FindConsoleEntry(entries, row.sequence);
+        if (!resolved) {
+            continue;
+        }
+        const Core::LogEntry& entry = *resolved;
         ImVec4 color(0.85f, 0.85f, 0.85f, 1.0f);
         if (entry.level == Core::LogLevel::Warning) {
             color = ImVec4(1.0f, 0.85f, 0.35f, 1.0f);
@@ -5728,17 +5820,21 @@ void EditorScene::DrawConsolePanel() {
         }
         if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left) &&
             entry.HasSource()) {
-            OpenLogSource(entry);
+            // 描画中に開くとログ追加で表示中の参照が無効化されるため、
+            // 要求だけ記録して描画ループ終了後に実行する。
+            m_consolePendingOpenSequence = entry.sequence;
         }
         ImGui::PopID();
         ImGui::PopStyleColor();
     }
-    if (m_consoleAutoScroll && hasNewEntries) {
+    if (followScroll && hasNewEntries) {
         ImGui::SetScrollHereY(1.0f);
     }
     ImGui::EndChild();
 
     // 選択中エントリの詳細（本文全文・発生源・コピー・開く）。
+    // 描画直前に通し番号から引き直し、古い参照を使わない。
+    selectedEntry = FindConsoleEntry(Core::GetLogEntries(), m_consoleSelectedSequence);
     if (selectedEntry) {
         ImGui::Separator();
         ImGui::BeginChild("LogDetail", ImVec2(0.0f, 0.0f), ImGuiChildFlags_Borders);
@@ -5752,12 +5848,23 @@ void EditorScene::DrawConsolePanel() {
         if (selectedEntry->HasSource()) {
             ImGui::SameLine();
             if (ImGui::Button("Open")) {
-                OpenLogSource(*selectedEntry);
+                m_consolePendingOpenSequence = selectedEntry->sequence;
             }
         }
         ImGui::EndChild();
     }
     ImGui::End();
+
+    // 発生源を開く処理は描画ループ終了後に実行する（ログ追加が表示中の
+    // 参照を無効化しないように）。通し番号から改めて解決する。
+    if (m_consolePendingOpenSequence != 0) {
+        const std::uint64_t openSequence = m_consolePendingOpenSequence;
+        m_consolePendingOpenSequence = 0;
+        if (const Core::LogEntry* openEntry =
+                FindConsoleEntry(Core::GetLogEntries(), openSequence)) {
+            OpenLogSource(*openEntry);
+        }
+    }
 }
 
 bool EditorScene::IsSceneDirty() const {

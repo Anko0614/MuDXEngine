@@ -150,9 +150,13 @@ Core::Color ParticleSystem::EvaluateColor(const ParticleEmitterComponent& emitte
 }
 
 void ParticleSystem::Update(const Scene& scene, float deltaTime) {
-    if (deltaTime <= 0.0f) {
+    if (!std::isfinite(deltaTime) || deltaTime <= 0.0f) {
         return;
     }
+    // 時間進行は固定ステップ（1/60秒）以下のチャンクに分割して進める。
+    // 一括で進めると大きなdtで放出と寿命判定が飛び、物理時間とずれるため。
+    // 上限1秒は SimulationClock のステップ上限（60ステップ）に対応する。
+    deltaTime = std::min(deltaTime, 1.0f);
     for (const Entity& entity : scene.GetEntities()) {
         if (!entity.particleEmitter) {
             continue;
@@ -183,6 +187,9 @@ void ParticleSystem::Update(const Scene& scene, float deltaTime) {
                 if (emitter.burstCount > 0) {
                     EmitBurst(scene, entity, state, emitter.burstCount);
                 }
+            } else {
+                // Play On Start を外したら放出も止める（音声側の停止と揃える）。
+                state.emitting = false;
             }
         }
         // 最大数を下げた場合は古い粒子から間引く（新しい放出は SpawnParticle 側で止まる）。
@@ -194,28 +201,35 @@ void ParticleSystem::Update(const Scene& scene, float deltaTime) {
                                   state.particles.begin() + static_cast<std::ptrdiff_t>(excess));
         }
 
-        if (state.emitting && emitter.loop) {
-            state.emissionAccumulator += emitter.emissionRate * deltaTime;
-            const int count = static_cast<int>(state.emissionAccumulator);
-            if (count > 0) {
-                state.emissionAccumulator -= static_cast<float>(count);
-                EmitBurst(scene, entity, state, count);
+        // 放出と粒子更新はチャンクごとに進める（大きなdtでも寿命判定が飛ばない）。
+        constexpr float kChunkDt = 1.0f / 60.0f;
+        float remaining = deltaTime;
+        while (remaining > 0.0f) {
+            const float dt = std::min(remaining, kChunkDt);
+            remaining -= dt;
+            if (state.emitting && emitter.loop) {
+                state.emissionAccumulator += emitter.emissionRate * dt;
+                const int count = static_cast<int>(state.emissionAccumulator);
+                if (count > 0) {
+                    state.emissionAccumulator -= static_cast<float>(count);
+                    EmitBurst(scene, entity, state, count);
+                }
             }
-        }
 
-        const Core::Vec3 gravity = emitter.gravity;
-        for (Particle& particle : state.particles) {
-            particle.age += deltaTime;
-            particle.velocity = particle.velocity + gravity * deltaTime;
-            particle.position = particle.position + particle.velocity * deltaTime;
-            particle.rotation += particle.rotationSpeed * deltaTime;
+            const Core::Vec3 gravity = emitter.gravity;
+            for (Particle& particle : state.particles) {
+                particle.age += dt;
+                particle.velocity = particle.velocity + gravity * dt;
+                particle.position = particle.position + particle.velocity * dt;
+                particle.rotation += particle.rotationSpeed * dt;
+            }
+            state.particles.erase(
+                std::remove_if(state.particles.begin(), state.particles.end(),
+                               [](const Particle& particle) {
+                                   return particle.age >= particle.lifetime;
+                               }),
+                state.particles.end());
         }
-        state.particles.erase(
-            std::remove_if(state.particles.begin(), state.particles.end(),
-                           [](const Particle& particle) {
-                               return particle.age >= particle.lifetime;
-                           }),
-            state.particles.end());
     }
 }
 

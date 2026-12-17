@@ -33,6 +33,7 @@ public static unsafe class Host
     }
 
     private static ScriptLoadContext? _context;
+    private static Assembly? _scriptAssembly;
     private static Dictionary<string, Type> _behaviourTypes = new();
     private static readonly Dictionary<int, BehaviourEntry> _behaviours = new();
     private static int _nextHandle = 1;
@@ -92,6 +93,7 @@ public static unsafe class Host
                 ? _context.LoadFromStream(new MemoryStream(assemblyBytes),
                     new MemoryStream(File.ReadAllBytes(pdbPath)))
                 : _context.LoadFromStream(new MemoryStream(assemblyBytes));
+            _scriptAssembly = assembly;
             _behaviourTypes = new Dictionary<string, Type>();
             foreach (Type type in assembly.GetTypes())
             {
@@ -131,7 +133,15 @@ public static unsafe class Host
         }
         catch (Exception ex)
         {
-            Native.LogError($"Script create failed: {ex}");
+            string message = $"Script create failed: {ex}";
+            if (TryExtractScriptSource(ex, out string? sourcePath, out int line, out int column))
+            {
+                Native.LogWithSource(message, sourcePath, line, column, 2);
+            }
+            else
+            {
+                Native.LogError(message);
+            }
             return -1;
         }
     }
@@ -175,6 +185,7 @@ public static unsafe class Host
     {
         _behaviours.Clear();
         _behaviourTypes.Clear();
+        _scriptAssembly = null;
         if (_context != null)
         {
             _context.Unload();
@@ -215,8 +226,10 @@ public static unsafe class Host
     }
 
     /// <summary>
-    /// 例外のスタックトレースから、最初に現れる .cs ファイルの位置を取り出す。
-    /// pdbが読み込まれていない場合はファイル情報が無いため false を返す。
+    /// 例外のスタックトレースから、ユーザースクリプト側の最初の位置を取り出す。
+    /// 候補は宣言アセンブリがスクリプトアセンブリ（GameScripts）のフレームだけに
+    /// 限定する。ライブラリ内部で発生した例外でも、スクリプト側の呼び出し位置を
+    /// 指せるようにするため。pdbが読み込まれていない場合は false を返す。
     /// </summary>
     private static bool TryExtractScriptSource(Exception ex, out string? sourcePath,
         out int line, out int column)
@@ -224,9 +237,25 @@ public static unsafe class Host
         sourcePath = null;
         line = 0;
         column = 0;
-        var trace = new System.Diagnostics.StackTrace(ex, true);
-        foreach (System.Diagnostics.StackFrame frame in trace.GetFrames())
+        // Activator 経由のコンストラクタ例外や静的初期化例外は包まれて届くため、
+        // 内側の例外を辿ってから抽出する。
+        Exception current = ex;
+        while ((current is TargetInvocationException || current is TypeInitializationException) &&
+               current.InnerException != null)
         {
+            current = current.InnerException;
+        }
+        var trace = new System.Diagnostics.StackTrace(current, true);
+        System.Diagnostics.StackFrame[] frames = trace.GetFrames();
+        for (int i = 0; i < frames.Length; i++)
+        {
+            System.Diagnostics.StackFrame frame = frames[i];
+            System.Reflection.MethodBase? method = frame.GetMethod();
+            if (method == null || method.DeclaringType == null ||
+                method.DeclaringType.Assembly != _scriptAssembly)
+            {
+                continue;
+            }
             string? fileName = frame.GetFileName();
             if (string.IsNullOrEmpty(fileName) ||
                 !fileName.EndsWith(".cs", StringComparison.OrdinalIgnoreCase))

@@ -25,6 +25,10 @@ public:
     struct AdvanceResult {
         int steps = 0;              // このフレームで実行する固定ステップ数
         float simulationTime = 0.0f; // フレーム単位システム向けの経過時間（秒）
+        // このフレームのステップ用入力（エッジ・マウス移動量）を破棄するか。
+        // Advance 時点の一時停止状態で決まるため、FrameUpdate 内で再開しても
+        // 一時停止中に溜まった入力はステップへ漏れない。倍率0の間も破棄する。
+        bool discardStepInput = false;
     };
 
     void SetFixedDeltaTime(float fixedDeltaTime) {
@@ -34,9 +38,13 @@ public:
     }
     float GetFixedDeltaTime() const { return m_fixedDeltaTime; }
 
-    // 時間倍率（1.0で通常速度）。負値・NaNは0（停止）として扱う。
+    // 時間倍率（1.0で通常速度）。非有限値（NaN・無限大）は無効値として
+    // 無視し現在値を保つ。有限値は0〜4へ丸める（負値は0＝停止）。
     void SetTimeScale(float timeScale) {
-        m_timeScale = std::isfinite(timeScale) ? std::clamp(timeScale, 0.0f, 4.0f) : 0.0f;
+        if (!std::isfinite(timeScale)) {
+            return;
+        }
+        m_timeScale = std::clamp(timeScale, 0.0f, 4.0f);
     }
     float GetTimeScale() const { return m_timeScale; }
 
@@ -78,25 +86,46 @@ public:
         }
         if (m_paused) {
             // 一時停止中は実時間を溜め込まない。進むのはコマ送り要求分だけ。
+            // 上限で実行しきれなかった要求は捨てず、次フレームへ残す。
             m_accumulator = 0.0f;
             result.steps = std::min(m_pendingSteps, kMaxStepsPerFrame);
-            m_pendingSteps = 0;
+            m_pendingSteps -= result.steps;
             result.simulationTime = static_cast<float>(result.steps) * m_fixedDeltaTime;
+            result.discardStepInput = true;
             return result;
         }
         m_pendingSteps = 0; // 一時停止外のコマ送り要求は残さない
         const float scaledTime = frameTime * m_timeScale;
-        m_accumulator += scaledTime;
-        int steps = static_cast<int>(m_accumulator / m_fixedDeltaTime);
-        if (steps > kMaxStepsPerFrame) {
-            // 上限を超えた分は捨て、次フレーム以降へ持ち越さない。
+        // int への変換前に上限と比較する（巨大な蓄積でも未定義動作にならない）。
+        const double totalTime = static_cast<double>(m_accumulator) + scaledTime;
+        const double stepCount = totalTime / static_cast<double>(m_fixedDeltaTime);
+        int steps = 0;
+        double discardedTime = 0.0;
+        if (stepCount >= static_cast<double>(kMaxStepsPerFrame)) {
             steps = kMaxStepsPerFrame;
-            m_accumulator = 0.0f;
+            // 上限を超えたステップ分は捨てるが、1ステップ未満の端数は残す。
+            const double remainder =
+                totalTime - std::floor(stepCount) * static_cast<double>(m_fixedDeltaTime);
+            discardedTime = totalTime - static_cast<double>(steps) * m_fixedDeltaTime - remainder;
+            m_accumulator = static_cast<float>(remainder);
         } else {
-            m_accumulator -= static_cast<float>(steps) * m_fixedDeltaTime;
+            steps = static_cast<int>(stepCount);
+            m_accumulator =
+                static_cast<float>(totalTime - static_cast<double>(steps) * m_fixedDeltaTime);
+        }
+        if (m_accumulator < 0.0f) {
+            m_accumulator = 0.0f; // 丸めで負にならないようにする
         }
         result.steps = steps;
-        result.simulationTime = scaledTime;
+        // 上限で切り捨てた分は simulationTime からも引く。引かないと
+        // アニメーション時間だけが物理時間より恒久的に先行してしまう。
+        result.simulationTime = scaledTime - static_cast<float>(discardedTime);
+        if (result.simulationTime < 0.0f) {
+            result.simulationTime = 0.0f;
+        }
+        // 倍率0の間はステップが走らないため、一時停止中と同じく入力を破棄する
+        // （倍率を戻したときに古いエッジが一気に適用されないように）。
+        result.discardStepInput = m_timeScale <= 0.0f;
         return result;
     }
 

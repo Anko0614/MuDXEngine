@@ -154,6 +154,9 @@ void AudioSystem::PlayInternal(const std::string& relativePath, float volume, bo
     }
     if (!freeVoice) {
         if (static_cast<int>(m_impl->voices.size()) >= kMaxVoices) {
+            // 一時停止中に溜まった単発音などで上限に達した場合は、
+            // 無言で捨てずログに残す（鳴らない原因が追えるように）。
+            Core::LogWarning("Audio voice limit reached; playback dropped: " + relativePath);
             return;
         }
         m_impl->voices.push_back(Impl::Voice{});
@@ -192,8 +195,10 @@ void AudioSystem::PlayInternal(const std::string& relativePath, float volume, bo
 }
 
 void AudioSystem::StopAll() {
-    // 停止したら一時停止状態も解除する（次回の再生が無音で始まらないように）。
-    m_paused = false;
+    // ボイスを止めるだけにし、一時停止状態は保持する。スクリプトの
+    // StopAll でエディタの一時停止が解除されたり、シーン遷移で遷移先の
+    // 音が一瞬鳴ったりしないようにするため。一時停止の解除は
+    // ResumeAll（Play終了時など）が明示的に行う。
 #if defined(_WIN32)
     for (Impl::Voice& voice : m_impl->voices) {
         if (voice.voice) {
@@ -282,6 +287,9 @@ void AudioSystem::RestartSceneSource(const Scene& scene, std::uint32_t entityId)
 #endif
     const Entity* entity = scene.FindEntity(entityId);
     if (entity && entity->audioSource && entity->audioSource->playOnStart) {
+        // Inspectorでクリップを差し替えた直後でも鳴るよう、対象パスの
+        // 読み込み失敗記録を消してから再生し直す（ファイル追加後の再試行用）。
+        m_failedPaths.erase(entity->audioSource->clipPath);
         PlayInternal(entity->audioSource->clipPath, entity->audioSource->volume,
                      entity->audioSource->loop, entity->audioSource->pitch, entityId);
     }

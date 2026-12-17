@@ -126,7 +126,9 @@ inline std::vector<std::uint32_t> DragRoots(
 }
 
 // ドラッグ対象が移動可能か（プレハブ内部のエンティティは動かせない）。
-// インスタンスのルート自体と、プレハブ外のエンティティだけが動かせる。
+// 動かせるのは、プレハブ外のエンティティと、祖先に別のインスタンスを
+// 持たないインスタンスのルートだけ。ネストしたインスタンスのルートは
+// 抜き取ると外側のインスタンスが壊れる（Revertで二重化する）ため動かせない。
 inline bool AreDragRootsMovable(
     const std::unordered_map<std::uint32_t, const HierarchyDragEntityInfo*>& index,
     const std::vector<std::uint32_t>& roots) {
@@ -136,8 +138,28 @@ inline bool AreDragRootsMovable(
             return false;
         }
         const std::uint32_t prefabRootId = it->second->prefabRootId;
-        if (prefabRootId != 0 && prefabRootId != id) {
+        if (prefabRootId == 0) {
+            continue; // プレハブ外
+        }
+        if (prefabRootId != id) {
             return false; // インスタンス内部（Apply/Revertで壊れるため）
+        }
+        // インスタンスのルート。祖先に別のインスタンスがあればネストした
+        // ルートなので動かせない（祖先の所属ルートが0でない時点で判定できる）。
+        std::unordered_set<std::uint32_t> visited{id};
+        std::uint32_t cursor = it->second->parentId;
+        while (cursor != 0) {
+            const auto ancestorIt = index.find(cursor);
+            if (ancestorIt == index.end()) {
+                break;
+            }
+            if (ancestorIt->second->prefabRootId != 0) {
+                return false;
+            }
+            if (!visited.insert(cursor).second) {
+                break;
+            }
+            cursor = ancestorIt->second->parentId;
         }
     }
     return true;

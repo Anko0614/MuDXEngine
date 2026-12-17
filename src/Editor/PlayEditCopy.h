@@ -2,8 +2,10 @@
 
 #include <cstdint>
 #include <optional>
+#include <string>
 #include <vector>
 
+#include "../Core/Log.h"
 #include "../Engine/Scene.h"
 
 namespace MuDX::Editor {
@@ -29,7 +31,55 @@ void CopyComponentIfBoth(std::optional<Component>& destination,
     }
 }
 
+// IK対象名の解決先が編集シーンに無ければ空へ落として警告する
+// （Play中に生成されたエンティティへの参照を持ち帰って宙に浮かせない）。
+inline void DropDanglingIkTargetNames(Engine::Scene& editScene, Engine::Entity& destination) {
+    if (!destination.animator) {
+        return;
+    }
+    Engine::AnimatorComponent& animator = *destination.animator;
+    const auto dropIfDangling = [&editScene, &destination](std::string& targetName) {
+        if (!targetName.empty() && editScene.FindEntityByName(targetName) == nullptr) {
+            Core::LogWarning("Editor: copy to edit scene dropped IK target '" + targetName +
+                             "' of entity '" + destination.name +
+                             "' (not found in the edit scene)");
+            targetName.clear();
+        }
+    };
+    dropIfDangling(animator.lookAtTargetName);
+    for (Engine::IkChain& chain : animator.ikChains) {
+        dropIfDangling(chain.targetName);
+    }
+}
+
 } // namespace detail
+
+// シーンパス比較用の正規化。区切り文字を '/' へ揃え、"./" と重複した
+// 区切りを取り除く（"assets/./a.json" と "assets/a.json" を同一視する）。
+inline std::string NormalizePlayScenePath(const std::string& path) {
+    std::string normalized;
+    normalized.reserve(path.size());
+    for (char c : path) {
+        normalized.push_back(c == '\\' ? '/' : c);
+    }
+    std::string result;
+    result.reserve(normalized.size());
+    std::size_t i = 0;
+    while (i < normalized.size()) {
+        if (normalized.compare(i, 2, "./") == 0 &&
+            (result.empty() || result.back() == '/')) {
+            i += 2; // "./" セグメントを取り除く
+            continue;
+        }
+        if (normalized[i] == '/' && !result.empty() && result.back() == '/') {
+            ++i; // 重複した区切りを取り除く
+            continue;
+        }
+        result.push_back(normalized[i]);
+        ++i;
+    }
+    return result;
+}
 
 // playScene の指定エンティティの値を editScene の同IDエンティティへ書き戻す。
 // IDはシーンJSONの往復と同一シーンファイルの再読み込みで安定するため、
@@ -38,6 +88,9 @@ inline PlayEditCopyResult CopyPlayValuesToEditScene(Engine::Scene& editScene,
                                                     const Engine::Scene& playScene,
                                                     const std::vector<std::uint32_t>& entityIds) {
     PlayEditCopyResult result;
+    // コピー前のメインカメラを覚えておく（メインが0件になった場合の復元用）。
+    const Engine::Entity* preCopyMain = editScene.FindMainCamera();
+    const std::uint32_t preCopyMainId = preCopyMain ? preCopyMain->id : 0;
     for (std::uint32_t id : entityIds) {
         const Engine::Entity* source = playScene.FindEntity(id);
         Engine::Entity* destination = editScene.FindEntity(id);
@@ -58,6 +111,7 @@ inline PlayEditCopyResult CopyPlayValuesToEditScene(Engine::Scene& editScene,
         detail::CopyComponentIfBoth(destination->audioSource, source->audioSource);
         detail::CopyComponentIfBoth(destination->particleEmitter, source->particleEmitter);
         detail::CopyComponentIfBoth(destination->animator, source->animator);
+        detail::DropDanglingIkTargetNames(editScene, *destination);
         // メインカメラは1件だけという不変条件を保つ
         // （Play中に切り替えたメインカメラを持ち帰っても二重にならないように）。
         if (destination->camera && destination->camera->isMain) {
@@ -68,6 +122,28 @@ inline PlayEditCopyResult CopyPlayValuesToEditScene(Engine::Scene& editScene,
             }
         }
         ++result.copied;
+    }
+    // 降格された旧メインだけをコピーした場合などにメインが0件になったら、
+    // Playシーンのメインカメラに対応する編集側エンティティをメインにする。
+    // 対応が無ければコピー前のメインを維持する（カメラがあるのに
+    // メインが0件のシーンを作らない）。
+    if (editScene.FindMainCamera() == nullptr) {
+        bool restored = false;
+        if (const Engine::Entity* playMain = playScene.FindMainCamera()) {
+            if (Engine::Entity* counterpart = editScene.FindEntity(playMain->id)) {
+                if (counterpart->camera) {
+                    counterpart->camera->isMain = true;
+                    restored = true;
+                }
+            }
+        }
+        if (!restored && preCopyMainId != 0) {
+            if (Engine::Entity* previous = editScene.FindEntity(preCopyMainId)) {
+                if (previous->camera) {
+                    previous->camera->isMain = true;
+                }
+            }
+        }
     }
     return result;
 }

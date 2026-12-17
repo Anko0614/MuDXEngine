@@ -392,15 +392,18 @@ public:
     // 親が変わる場合はワールド変換を保つようローカル変換を再計算する
     // （せん断を含む場合は位置と回転を優先し、拡縮は近似になる）。
     // 循環する移動や無効な指定では失敗し、シーンを変更しない。
-    // 実際に変化があった場合のみ true を返す。
+    // プレハブ境界を越える移動（インスタンス内部の抜き取り・ネストした
+    // ルートの抜き取り・外部の内部への子化）と、変換計算が非有限になる
+    // 移動も失敗する。実際に変化があった場合のみ true を返す。
     bool ReparentEntities(const std::vector<std::uint32_t>& ids, std::uint32_t newParentId,
                           std::uint32_t insertBeforeId);
 
-    // メインカメラとして指定されたエンティティ（なければ nullptr）。
+    // メインカメラとして指定されたエンティティ（複数あれば最小ID。なければ nullptr）。
+    // 選択は一覧順ではなくID順で決まるため、並び替えで結果が変わらない。
     const Entity* FindMainCamera() const;
-    // 最初のライトエンティティ（なければ nullptr）。
+    // ライトエンティティ（複数あれば最小ID。なければ nullptr）。
     const Entity* FindLight() const;
-    // 影を有効にした最初のライトエンティティ（なければ nullptr）。
+    // 影を有効にしたライトエンティティ（複数あれば最小ID。なければ nullptr）。
     const Entity* FindShadowLight() const;
     // メインカメラのビュー行列と投影行列を取得する。メインカメラがなければ false。
     // 投影はカメラの透視/平行設定と画面アスペクト比から作る。

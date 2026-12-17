@@ -92,9 +92,12 @@ inline void WriteLogToConsole(LogLevel level, std::string_view message) {
     const char* tag = LogLevelTag(level);
     std::FILE* out = level == LogLevel::Info ? stdout : stderr;
     std::fprintf(out, "%s%.*s\n", tag, static_cast<int>(message.size()), message.data());
-    OutputDebugStringA(tag);
-    OutputDebugStringA(message.data());
-    OutputDebugStringA("\n");
+    // OutputDebugStringA はNUL終端を前提とするため、string_view の中身を
+    // std::string へコピーしてから渡す（終端されていないバッファでも安全）。
+    std::string debugText(tag);
+    debugText.append(message);
+    debugText.push_back('\n');
+    OutputDebugStringA(debugText.c_str());
 }
 
 inline void LogInfo(std::string_view message) {

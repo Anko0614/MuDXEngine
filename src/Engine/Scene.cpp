@@ -5,6 +5,8 @@
 #include <cstdlib>
 #include <iterator>
 #include <limits>
+#include <unordered_map>
+#include <unordered_set>
 
 #include "../Core/Log.h"
 #include "nlohmann/json.hpp"
@@ -625,19 +627,25 @@ bool Scene::IsDescendantOf(std::uint32_t id, std::uint32_t ancestorId) const {
 
 bool Scene::ReparentEntities(const std::vector<std::uint32_t>& ids, std::uint32_t newParentId,
                              std::uint32_t insertBeforeId) {
+    // ID→一覧位置の対応表を先に作り、線形探索を減らす
+    // （大きなシーンでも対象数×一覧長の走査にならないようにする）。
+    std::unordered_map<std::uint32_t, std::size_t> indexById;
+    indexById.reserve(m_entities.size());
+    for (std::size_t i = 0; i < m_entities.size(); ++i) {
+        indexById.emplace(m_entities[i].id, i);
+    }
+    const auto findEntity = [this, &indexById](std::uint32_t id) -> Entity* {
+        const auto it = indexById.find(id);
+        return it == indexById.end() ? nullptr : &m_entities[it->second];
+    };
+    const std::unordered_set<std::uint32_t> requested(ids.begin(), ids.end());
+
     // 動かす対象を決める。存在しないIDは除き、祖先と子孫が混ざる場合は
     // 祖先だけを対象にする（子孫は親と一緒に付いてくるため二重に動かさない）。
     // 対象の相対順序はエンティティ一覧の順に揃える（複数移動でも並びが崩れない）。
     std::vector<std::uint32_t> roots;
     for (const Entity& entity : m_entities) {
-        bool requested = false;
-        for (std::uint32_t id : ids) {
-            if (id == entity.id) {
-                requested = true;
-                break;
-            }
-        }
-        if (!requested) {
+        if (requested.find(entity.id) == requested.end()) {
             continue;
         }
         bool hasRequestedAncestor = false;
@@ -654,13 +662,14 @@ bool Scene::ReparentEntities(const std::vector<std::uint32_t>& ids, std::uint32_
     if (roots.empty()) {
         return false;
     }
-    const auto isRoot = [&roots](std::uint32_t id) {
-        return std::find(roots.begin(), roots.end(), id) != roots.end();
+    const std::unordered_set<std::uint32_t> rootSet(roots.begin(), roots.end());
+    const auto isRoot = [&rootSet](std::uint32_t id) {
+        return rootSet.find(id) != rootSet.end();
     };
 
     // 移動先の検証。親は存在するかルート（0）で、対象自身やその子孫では
     // あってはならない（循環防止）。挿入位置はその親の子でなければならない。
-    if (newParentId != 0 && !FindEntity(newParentId)) {
+    if (newParentId != 0 && !findEntity(newParentId)) {
         return false;
     }
     for (std::uint32_t root : roots) {
@@ -669,10 +678,33 @@ bool Scene::ReparentEntities(const std::vector<std::uint32_t>& ids, std::uint32_
         }
     }
     if (insertBeforeId != 0) {
-        const Entity* before = FindEntity(insertBeforeId);
+        const Entity* before = findEntity(insertBeforeId);
         if (!before || before->parentId != newParentId || isRoot(insertBeforeId)) {
             return false;
         }
+    }
+
+    // プレハブ境界の検証（Hierarchy側の判定と同一条件をSceneでも守る）。
+    // インスタンス内部のエンティティの抜き取り、ネストしたインスタンス
+    // ルートの抜き取り、外部エンティティのインスタンス内部への子化を拒否する。
+    // 直接呼び出しでもApply/Revertで壊れる移動を通さないための防御。
+    for (std::uint32_t root : roots) {
+        const std::uint32_t prefabRootId = FindPrefabInstanceRoot(root);
+        if (prefabRootId != 0 && prefabRootId != root) {
+            return false; // インスタンス内部
+        }
+        if (prefabRootId == root) {
+            // ルート自身がインスタンスルートでも、祖先に別のインスタンスが
+            // あればネストしたルートであり、抜き取ると外側が壊れる。
+            const Entity* entity = findEntity(root);
+            if (entity && entity->parentId != 0 &&
+                FindPrefabInstanceRoot(entity->parentId) != 0) {
+                return false;
+            }
+        }
+    }
+    if (newParentId != 0 && FindPrefabInstanceRoot(newParentId) != 0) {
+        return false; // 移動先の親がインスタンス内部（ルート直下も内部）
     }
 
     // 変化があるか先に判定する。移動先の親の子どもの並びが変わらず、
@@ -703,7 +735,7 @@ bool Scene::ReparentEntities(const std::vector<std::uint32_t>& ids, std::uint32_
                         roots.begin(), roots.end());
     bool parentChanges = false;
     for (std::uint32_t root : roots) {
-        if (FindEntity(root)->parentId != newParentId) {
+        if (findEntity(root)->parentId != newParentId) {
             parentChanges = true;
             break;
         }
@@ -722,23 +754,53 @@ bool Scene::ReparentEntities(const std::vector<std::uint32_t>& ids, std::uint32_
     std::vector<PendingTransform> pendingTransforms;
     if (parentChanges) {
         Core::Mat4 parentWorld = Core::Mat4Identity();
-        if (const Entity* parent = FindEntity(newParentId)) {
+        if (const Entity* parent = findEntity(newParentId)) {
             parentWorld = GetWorldMatrix(*parent);
         }
-        // 親のワールド変換が潰れている（いずれかの軸の拡大がほぼ0）場合は
-        // 逆行列が作れないため、位置・回転・拡縮を成分ごとに近似する。
-        const Core::Vec3 parentRow0{parentWorld.m[0][0], parentWorld.m[0][1],
-                                    parentWorld.m[0][2]};
-        const Core::Vec3 parentRow1{parentWorld.m[1][0], parentWorld.m[1][1],
-                                    parentWorld.m[1][2]};
-        const Core::Vec3 parentRow2{parentWorld.m[2][0], parentWorld.m[2][1],
-                                    parentWorld.m[2][2]};
-        const bool parentSingular = parentRow0.Length() < 1e-6f ||
-                                    parentRow1.Length() < 1e-6f ||
-                                    parentRow2.Length() < 1e-6f;
+        // 親のワールド変換の条件を調べる。いずれかの軸が潰れている場合と、
+        // 正規化行列式（行列式÷行長積。1で直交、0で潰れ）が極端に小さい
+        // 場合は逆行列が不安定なため、直交化したフレームで近似する。
+        const Core::Vec3 parentRows[3] = {
+            {parentWorld.m[0][0], parentWorld.m[0][1], parentWorld.m[0][2]},
+            {parentWorld.m[1][0], parentWorld.m[1][1], parentWorld.m[1][2]},
+            {parentWorld.m[2][0], parentWorld.m[2][1], parentWorld.m[2][2]}};
+        const float parentLengths[3] = {parentRows[0].Length(), parentRows[1].Length(),
+                                        parentRows[2].Length()};
+        const float lengthProduct = parentLengths[0] * parentLengths[1] * parentLengths[2];
+        const float parentDet =
+            Core::Vec3Dot(parentRows[0], Core::Vec3Cross(parentRows[1], parentRows[2]));
+        const float normalizedDet =
+            lengthProduct > 0.0f ? std::fabs(parentDet) / lengthProduct : 0.0f;
+        const bool parentCollapsed = parentLengths[0] < 1e-6f || parentLengths[1] < 1e-6f ||
+                                     parentLengths[2] < 1e-6f;
+        // 軸は潰れていないのに正規化行列式が極端に小さい親（せん断の累積）は
+        // 条件が悪く、その下のTRS表現は浮動小数点誤差で往復のたびに発散する。
+        // 潰れた親（フォールバックで扱える）とは区別し、移動自体を失敗させる。
+        constexpr float kMinNormalizedDet = 0.01f;
+        if (!parentCollapsed && normalizedDet < kMinNormalizedDet) {
+            return false;
+        }
+        const bool parentSingular = parentCollapsed;
         const Core::Mat4 inverseParentWorld = Core::Mat4Inverse(parentWorld);
+
+        // 潰れた親向けの近似に使う、親ワールドを直交化したフレーム。
+        // 位置はこのフレームで変換し、潰れた軸成分だけ落とす（表現可能な
+        // 位置が跳ばない）。回転は親回転の逆を掛けて取り出す。
+        Core::Vec3 parentPosition{};
+        Core::Vec3 parentRotation{};
+        Core::Vec3 parentScale{};
+        Core::Mat4DecomposeTRS(parentWorld, parentPosition, parentRotation, parentScale);
+        const Core::Mat4 parentRotationMatrix =
+            Core::Mat4ComposeTRS({}, parentRotation, {1.0f, 1.0f, 1.0f});
+        Core::Mat4 parentRotationInverse = Core::Mat4Identity();
+        for (int i = 0; i < 3; ++i) {
+            for (int j = 0; j < 3; ++j) {
+                parentRotationInverse.m[i][j] = parentRotationMatrix.m[j][i];
+            }
+        }
+
         for (std::uint32_t root : roots) {
-            const Entity* entity = FindEntity(root);
+            const Entity* entity = findEntity(root);
             if (entity->parentId == newParentId) {
                 continue; // 親が変わらない対象の変換は触らない
             }
@@ -754,12 +816,35 @@ bool Scene::ReparentEntities(const std::vector<std::uint32_t>& ids, std::uint32_
                 Core::Vec3 worldRotation{};
                 Core::Vec3 worldScale{};
                 Core::Mat4DecomposeTRS(world, worldPosition, worldRotation, worldScale);
-                Core::Vec3 parentPosition{};
-                Core::Vec3 parentRotation{};
-                Core::Vec3 parentScale{};
-                Core::Mat4DecomposeTRS(parentWorld, parentPosition, parentRotation, parentScale);
-                local.position = worldPosition - parentPosition;
-                local.rotation = worldRotation;
+                // 位置: 親の直交フレームへ射影し、潰れた軸成分は落とす。
+                const Core::Vec3 delta = worldPosition - parentPosition;
+                const float frameComponents[3] = {
+                    Core::Vec3Dot(delta, {parentRotationMatrix.m[0][0],
+                                          parentRotationMatrix.m[0][1],
+                                          parentRotationMatrix.m[0][2]}),
+                    Core::Vec3Dot(delta, {parentRotationMatrix.m[1][0],
+                                          parentRotationMatrix.m[1][1],
+                                          parentRotationMatrix.m[1][2]}),
+                    Core::Vec3Dot(delta, {parentRotationMatrix.m[2][0],
+                                          parentRotationMatrix.m[2][1],
+                                          parentRotationMatrix.m[2][2]})};
+                const float parentScales[3] = {parentScale.x, parentScale.y, parentScale.z};
+                float localPosition[3];
+                for (int i = 0; i < 3; ++i) {
+                    localPosition[i] = std::fabs(parentScales[i]) > 1e-6f
+                                           ? frameComponents[i] / parentScales[i]
+                                           : 0.0f;
+                }
+                local.position = {localPosition[0], localPosition[1], localPosition[2]};
+                // 回転: ワールド回転 × 親回転の逆（転置）。
+                const Core::Mat4 worldRotationMatrix =
+                    Core::Mat4ComposeTRS({}, worldRotation, {1.0f, 1.0f, 1.0f});
+                const Core::Mat4 localRotationMatrix =
+                    Core::Mat4Multiply(worldRotationMatrix, parentRotationInverse);
+                Core::Vec3 ignoredPosition{};
+                Core::Vec3 ignoredScale{};
+                Core::Mat4DecomposeTRS(localRotationMatrix, ignoredPosition, local.rotation,
+                                       ignoredScale);
                 local.scale = {parentScale.x != 0.0f ? worldScale.x / parentScale.x
                                                       : worldScale.x,
                                parentScale.y != 0.0f ? worldScale.y / parentScale.y
@@ -769,14 +854,27 @@ bool Scene::ReparentEntities(const std::vector<std::uint32_t>& ids, std::uint32_
             }
             pendingTransforms.push_back(PendingTransform{root, local});
         }
+        // 計算結果に非有限値が混ざったら、シーンを変更せず失敗させる
+        // （NaNを保存すると0化されて情報が失われるため、ここで止める）。
+        for (const PendingTransform& pending : pendingTransforms) {
+            const TransformComponent& t = pending.transform;
+            const float values[] = {t.position.x, t.position.y, t.position.z, t.rotation.x,
+                                    t.rotation.y, t.rotation.z, t.scale.x,    t.scale.y,
+                                    t.scale.z};
+            for (float value : values) {
+                if (!std::isfinite(value)) {
+                    return false;
+                }
+            }
+        }
     }
 
     // 親と変換を適用する。
     for (std::uint32_t root : roots) {
-        FindEntity(root)->parentId = newParentId;
+        findEntity(root)->parentId = newParentId;
     }
     for (const PendingTransform& pending : pendingTransforms) {
-        FindEntity(pending.id)->transform = pending.transform;
+        findEntity(pending.id)->transform = pending.transform;
     }
 
     // 兄弟順を反映する。対象のエントリを一覧から抜き、挿入位置へ入れる
@@ -815,31 +913,39 @@ bool Scene::ReparentEntities(const std::vector<std::uint32_t>& ids, std::uint32_
     return true;
 }
 
+// ライトとメインカメラの選択はエンティティ一覧の順序ではなくID順（最小ID優先）
+// で決める。Hierarchyの並び替えで一覧順が変わっても見た目が変わらないように
+// するため。通常のシーンでは作成順＝ID順のため、従来の選択結果と同一になる。
 const Entity* Scene::FindMainCamera() const {
+    const Entity* best = nullptr;
     for (const Entity& entity : m_entities) {
-        if (entity.camera && entity.camera->isMain) {
-            return &entity;
+        if (entity.camera && entity.camera->isMain &&
+            (!best || entity.id < best->id)) {
+            best = &entity;
         }
     }
-    return nullptr;
+    return best;
 }
 
 const Entity* Scene::FindLight() const {
+    const Entity* best = nullptr;
     for (const Entity& entity : m_entities) {
-        if (entity.light) {
-            return &entity;
+        if (entity.light && (!best || entity.id < best->id)) {
+            best = &entity;
         }
     }
-    return nullptr;
+    return best;
 }
 
 const Entity* Scene::FindShadowLight() const {
+    const Entity* best = nullptr;
     for (const Entity& entity : m_entities) {
-        if (entity.light && entity.light->castShadow) {
-            return &entity;
+        if (entity.light && entity.light->castShadow &&
+            (!best || entity.id < best->id)) {
+            best = &entity;
         }
     }
-    return nullptr;
+    return best;
 }
 
 bool Scene::GetMainCameraProjection(float aspect, Core::Mat4& outView,

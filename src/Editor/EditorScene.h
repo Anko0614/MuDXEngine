@@ -316,8 +316,10 @@ private:
     ConsoleFilter m_consoleFilter;
     char m_consoleSearchBuffer[128] = {};
     std::uint64_t m_consoleSelectedSequence = 0; // 選択中ログの通し番号（0: なし）
-    bool m_consoleAutoScroll = true;             // 末尾追従（ユーザーが上へスクロールしたら止まる）
+    bool m_consoleAutoScroll = true;             // Auto Scrollチェック（明示的な有効/無効）
+    bool m_consoleScrollFollowing = true;        // 末尾追従中か（スクロールで止まる）
     std::uint64_t m_consoleLastSequence = 0;     // 前フレーム時点の最新通し番号
+    std::uint64_t m_consolePendingOpenSequence = 0; // 描画後に開くログの通し番号（0: なし）
     // Hierarchyで開いているエンティティID（検索の強制展開で開閉状態を壊さないため自前で保持）。
     std::unordered_set<std::uint32_t> m_hierarchyOpenIds;
     // Inspectorで閉じているコンポーネント欄（InspectorSection の値。入っていない欄は開いている）。
@@ -342,6 +344,9 @@ private:
     std::vector<HierarchyDragEntityInfo> m_hierarchyDragInfos;
     std::vector<std::uint32_t> m_hierarchyDragIds; // 実際に動かす対象（ルートのみ）
     bool m_hierarchyDragCanceled = false;          // Escで取り消されたか
+    // 選択済み行の押下で単一化を保留しているエンティティID（0: なし）。
+    // ドラッグ開始で破棄し、ドラッグせず離したら単一化する（複数選択ドラッグ用）。
+    std::uint32_t m_hierarchyPendingCollapseId = 0;
     // Inspectorのプレハブ操作（描画中のエンティティ差し替えを避けるため保留する）。
     enum class PrefabAction { None, Apply, Revert, Unpack };
     PrefabAction m_pendingPrefabAction = PrefabAction::None;
