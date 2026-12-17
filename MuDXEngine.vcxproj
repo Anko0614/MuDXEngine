@@ -156,6 +156,7 @@
     <ClInclude Include="src\Engine\SceneRenderer.h" />
     <ClInclude Include="src\Engine\ShadowMapMath.h" />
     <ClInclude Include="src\Engine\ShadingMath.h" />
+    <ClInclude Include="src\Engine\SimulationClock.h" />
     <ClInclude Include="src\Engine\ScriptSystem.h" />
     <ClInclude Include="src\Engine\Project.h" />
     <ClInclude Include="src\Engine\Font.h" />

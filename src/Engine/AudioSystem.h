@@ -30,6 +30,12 @@ public:
               float pitch = 1.0f);
     // 再生中の音声をすべて止める。
     void StopAll();
+    // 再生中の音声を一時停止する（ボイスの再生位置は保たれる）。
+    // 一時停止中に再生を始めた音声も、再開するまで鳴らない。
+    void PauseAll();
+    // 一時停止中の音声を続きから再開する。
+    void ResumeAll();
+    bool IsPaused() const { return m_paused; }
     // 全体の音量（0で無音）。
     void SetMasterVolume(float volume);
 
@@ -50,6 +56,7 @@ private:
     struct Impl;
     std::unique_ptr<Impl> m_impl;
     bool m_available = false;
+    bool m_paused = false; // 一時停止中か（PauseAll/ResumeAll）
     std::wstring m_assetBaseDirectory;
     std::set<std::string> m_failedPaths; // 読み込み失敗済み（ログ連発を防ぐ）
 };

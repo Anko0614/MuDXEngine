@@ -219,6 +219,10 @@ private:
     void LoadSceneForPlay(const std::string& relativePath);
     void StartPlay();
     void StopPlay();
+    // Playの一時停止を切り替える（音声も連動する）。
+    void SetPlayPaused(bool paused);
+    // コマ送り: 一時停止していなければ一時停止し、固定ステップを1回分進める。
+    void RequestStepFrame();
     void ShowResult(const std::string& title, const std::string& message);
 
     // Undo/Redo（シーンJSONスナップショット方式）。
@@ -239,6 +243,8 @@ private:
 
     bool m_initialized = false;
     bool m_playing = false;
+    bool m_paused = false;    // Playの一時停止中か（コマ送りで1ステップずつ進める）
+    float m_timeScale = 1.0f; // Playの時間倍率（0.1〜2.0）
     bool m_dockLayoutBuilt = false;
     unsigned int m_dockspaceId = 0;
     std::vector<std::uint32_t> m_selectedIds; // 選択中エンティティ（末尾が主選択）

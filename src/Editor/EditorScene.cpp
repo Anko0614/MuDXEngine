@@ -859,11 +859,15 @@ void EditorScene::FocusSelected() {
 }
 
 void EditorScene::FrameUpdate(float deltaTime) {
-    m_particleSystem.Update(m_scene, deltaTime);
+    // アニメーションとパーティクルはシミュレーション時間で進める。
+    // Play中は一時停止・コマ送り・時間倍率が効き（一時停止中は0、
+    // コマ送り時は1ステップ分）、編集プレビューでは実時間で進める。
+    const float simulationTime = m_playing ? m_engine->GetFrameSimulationTime() : deltaTime;
+    m_particleSystem.Update(m_scene, simulationTime);
     // ルートモーションのエンティティ移動はPlay中のみ適用する
     // （編集プレビューではその場再生として見せ、シーンを書き換えない）。
     m_animationSystem.SetApplyRootMotionToEntities(m_playing);
-    m_animationSystem.Update(m_scene, deltaTime);
+    m_animationSystem.Update(m_scene, simulationTime);
     if (!m_initialized) {
         return;
     }
@@ -884,6 +888,13 @@ void EditorScene::FrameUpdate(float deltaTime) {
             !ImGuizmo::IsUsing() &&
             m_engine->GetInput().IsMouseButtonPressed(Platform::MouseButton::Left)) {
             PickEntityAtMouse();
+        }
+        // Ctrl+Shift+P で一時停止を切り替える（Unity風）。
+        // 文字入力中はImGui側を優先する。
+        ImGuiIO& playIo = ImGui::GetIO();
+        if (!playIo.WantTextInput && playIo.KeyCtrl && playIo.KeyShift &&
+            ImGui::IsKeyPressed(ImGuiKey_P)) {
+            SetPlayPaused(!m_paused);
         }
         return;
     }
@@ -1055,6 +1066,9 @@ void EditorScene::LoadSceneForPlay(const std::string& relativePath) {
         m_particleSystem.StartScene(m_scene);
         m_animationSystem.StartScene(m_scene);
         m_engine->GetAudio().PlaySceneSources(m_scene);
+        if (m_paused) {
+            m_engine->GetAudio().PauseAll(); // 一時停止中は遷移先の音も止めておく
+        }
         m_scriptSystem.Start(m_scene, &m_engine->GetInput());
         return;
     }
@@ -1064,6 +1078,9 @@ void EditorScene::LoadSceneForPlay(const std::string& relativePath) {
     m_particleSystem.StartScene(m_scene);
     m_animationSystem.StartScene(m_scene);
     m_engine->GetAudio().PlaySceneSources(m_scene);
+    if (m_paused) {
+        m_engine->GetAudio().PauseAll(); // 一時停止中は遷移先の音も止めておく
+    }
     m_scriptSystem.Start(m_scene, &m_engine->GetInput());
     Core::LogInfo("Editor: scene loaded for play: " + target);
 }
@@ -1444,6 +1461,12 @@ void EditorScene::StartPlay() {
     }
     m_playInitialScenePath = m_playScenePath;
     m_gizmoDragging = false;
+    // 一時停止は解除して開始し、時間倍率は前回の設定を引き継ぐ。
+    // 前回のPlayの蓄積が残らないよう時計を初期化する。
+    m_paused = false;
+    m_engine->SetPaused(false);
+    m_engine->SetTimeScale(m_timeScale);
+    m_engine->ResetSimulationClock();
     // システム側の開始処理を先に済ませ、スクリプトのStart()での
     // アニメーションパラメータ設定等が初期化で消えないようにする。
     m_particleSystem.StartScene(m_scene);
@@ -1457,16 +1480,47 @@ void EditorScene::StartPlay() {
 
 void EditorScene::StopPlay() {
     m_scriptSystem.Stop();
-    m_engine->GetAudio().StopAll();
+    m_engine->GetAudio().StopAll(); // 一時停止状態も解除される
     m_scene.Deserialize(m_playSnapshot);
     m_particleSystem.Reset(); // Play中の粒子状態を編集プレビューに持ち越さない。
     m_animationSystem.Reset();
     m_lastEditJson = m_playSnapshot;
     m_playing = false;
+    // 一時停止中にStopしても正しく復元され、次回Playへ状態を持ち越さない。
+    m_paused = false;
+    m_engine->SetPaused(false);
+    m_engine->ResetSimulationClock();
     m_playInitialScenePath.clear();
     m_gizmoDragging = false;
     PruneSelection();
     Core::LogInfo("Editor: play stopped, scene restored");
+}
+
+void EditorScene::SetPlayPaused(bool paused) {
+    if (!m_playing || m_paused == paused) {
+        return;
+    }
+    m_paused = paused;
+    m_engine->SetPaused(paused);
+    // 音声も連動させる。再開時は続きから鳴る（ボイス位置を保持しているため）。
+    if (paused) {
+        m_engine->GetAudio().PauseAll();
+    } else {
+        m_engine->GetAudio().ResumeAll();
+    }
+    Core::LogInfo(paused ? "Editor: play paused" : "Editor: play resumed");
+}
+
+void EditorScene::RequestStepFrame() {
+    if (!m_playing) {
+        return;
+    }
+    // 再生中に押されたら、まず一時停止してから1ステップ進める（Unity風）。
+    // 音声はコマ送りでは進めない（無音のまま位置を保つ）。
+    if (!m_paused) {
+        SetPlayPaused(true);
+    }
+    m_engine->RequestStep();
 }
 
 bool EditorScene::CanCopyToEditScene() const {
@@ -2237,6 +2291,15 @@ void EditorScene::DrawMenuBar() {
                 FocusSelected();
             }
             ImGui::EndDisabled();
+            ImGui::Separator();
+            // Play制御（一時停止とコマ送り）はPlay中のみ有効。
+            if (ImGui::MenuItem(m_paused ? "Resume" : "Pause", "Ctrl+Shift+P", false,
+                                m_playing)) {
+                SetPlayPaused(!m_paused);
+            }
+            if (ImGui::MenuItem("Step One Frame", nullptr, false, m_playing)) {
+                RequestStepFrame();
+            }
             ImGui::EndMenu();
         }
         ImGui::Separator();
@@ -2244,7 +2307,39 @@ void EditorScene::DrawMenuBar() {
             if (ImGui::Button("Stop")) {
                 StopPlay();
             }
-            ImGui::TextColored({0.4f, 1.0f, 0.5f, 1.0f}, "Playing (main camera view)");
+            // 一時停止の切り替え（Ctrl+Shift+Pでも可）。一時停止中は強調表示する。
+            // クリックで m_paused が反転するため、Push/Pop の判定は描画前の値で揃える。
+            const bool pauseHighlighted = m_paused;
+            if (pauseHighlighted) {
+                ImGui::PushStyleColor(ImGuiCol_Button, {0.85f, 0.60f, 0.20f, 1.0f});
+            }
+            if (ImGui::Button(m_paused ? "Resume" : "Pause")) {
+                SetPlayPaused(!m_paused);
+            }
+            if (pauseHighlighted) {
+                ImGui::PopStyleColor();
+            }
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Pause / resume simulation (Ctrl+Shift+P)");
+            }
+            // コマ送り。押し続けると連続で進む（再生中に押すと一時停止して進む）。
+            ImGui::Button("Step");
+            if (ImGui::IsItemActive()) {
+                RequestStepFrame();
+            }
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Advance one fixed step (1/60s). Hold to keep stepping.");
+            }
+            // 時間倍率。固定ステップの蓄積とアニメーション進行に掛かる。
+            ImGui::SetNextItemWidth(90.0f);
+            if (ImGui::SliderFloat("Speed", &m_timeScale, 0.1f, 2.0f, "%.2fx")) {
+                m_engine->SetTimeScale(m_timeScale);
+            }
+            if (m_paused) {
+                ImGui::TextColored({1.0f, 0.75f, 0.3f, 1.0f}, "Paused");
+            } else {
+                ImGui::TextColored({0.4f, 1.0f, 0.5f, 1.0f}, "Playing (main camera view)");
+            }
             ImGui::Separator();
             // Play中もギズモで値を試せるよう、ツール切替とスナップを出す
             // （W/E/Rキーはゲーム入力と競合するためPlay中は使わない）。
@@ -3242,10 +3337,18 @@ void EditorScene::DrawInspectorPanel() {
     ImGui::Begin("Inspector");
     if (m_playing) {
         // Play中であることと、変更がStopで破棄されることを明示する。
-        ImGui::TextColored({0.4f, 1.0f, 0.5f, 1.0f}, "Playing");
-        ImGui::TextWrapped(
-            "Value edits apply immediately and are discarded on Stop. "
-            "Use Copy to Edit Scene to keep the selected values.");
+        if (m_paused) {
+            ImGui::TextColored({1.0f, 0.75f, 0.3f, 1.0f}, "Paused");
+            ImGui::TextWrapped(
+                "Simulation is paused. Value edits apply on the next step or resume "
+                "and are discarded on Stop. "
+                "Use Copy to Edit Scene to keep the selected values.");
+        } else {
+            ImGui::TextColored({0.4f, 1.0f, 0.5f, 1.0f}, "Playing");
+            ImGui::TextWrapped(
+                "Value edits apply immediately and are discarded on Stop. "
+                "Use Copy to Edit Scene to keep the selected values.");
+        }
         const bool canCopy = CanCopyToEditScene() && !m_selectedIds.empty();
         ImGui::BeginDisabled(!canCopy);
         if (ImGui::Button("Copy to Edit Scene")) {
