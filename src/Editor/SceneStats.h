@@ -69,6 +69,10 @@ using SceneStatsMeshResolver =
 // 参照を返せた場合は true（読み込み失敗でも resolved=false の参照を返す）。
 using SceneStatsTextureResolver = std::function<bool(
     const std::string& path, bool modelTexture, Engine::MeshTextureStatsRef&)>;
+// フォントのグリフアトラスの情報を解決する（空パスはOS標準フォント）。
+// 参照を返せた場合は true（読み込み失敗でも resolved=false の参照を返す）。
+using SceneStatsFontResolver =
+    std::function<bool(const std::string& fontPath, Engine::MeshTextureStatsRef&)>;
 
 // 組み込みプリミティブメッシュの頂点・三角形数
 // （SceneRenderer の生成コードと一致させること）。
@@ -111,10 +115,12 @@ inline Engine::MeshStatsInfo PrimitiveMeshStatsInfo(Engine::MeshType type) {
 }
 
 // シーン統計を集計する。topCount は重いエンティティ上位リストの件数。
+// fontResolver はテキストのフォントアトラス用（省略時は数えない）。
 inline SceneStats ComputeSceneStats(const Engine::Scene& scene,
                                     const SceneStatsMeshResolver& meshResolver,
                                     const SceneStatsTextureResolver& textureResolver,
-                                    std::size_t topCount = 8) {
+                                    std::size_t topCount = 8,
+                                    const SceneStatsFontResolver& fontResolver = nullptr) {
     SceneStats stats;
     std::uint32_t meshRendererCount = 0;
     std::uint32_t spriteRendererCount = 0;
@@ -164,12 +170,17 @@ inline SceneStats ComputeSceneStats(const Engine::Scene& scene,
         }
         if (entity.textRenderer) {
             ++textRendererCount;
+            // フォントアトラスは文字がある場合にだけ確保されるため、
+            // 空テキストのエンティティでは数えない。
+            if (fontResolver && !entity.textRenderer->text.empty()) {
+                Engine::MeshTextureStatsRef ref;
+                if (fontResolver(entity.textRenderer->fontPath, ref)) {
+                    addTextureRef(ref);
+                }
+            }
         }
         if (entity.light) {
             ++stats.lightCount;
-            if (entity.light->castShadow && entity.light->shadowStrength > 0.0f) {
-                ++stats.shadowLightCount;
-            }
         }
         if (entity.camera) {
             ++cameraCount;
@@ -224,6 +235,12 @@ inline SceneStats ComputeSceneStats(const Engine::Scene& scene,
         heavy.push_back(SceneStatsHeavyEntity{entity.id, entity.name, info.label,
                                               info.triangleCount, info.vertexCount});
     }
+
+    // 影を描くライトは描画側と同じ選択（castShadow の最小IDのライト）で決まる。
+    // そのライトの影の強さが0以下なら、他のライトが強くても影は描かれない。
+    const Engine::Entity* shadowLight = scene.FindShadowLight();
+    stats.shadowLightCount =
+        (shadowLight && shadowLight->light->shadowStrength > 0.0f) ? 1u : 0u;
 
     stats.uniqueMeshCount = static_cast<std::uint32_t>(uniqueMeshes.size());
     for (const auto& [key, info] : uniqueMeshes) {
@@ -323,6 +340,11 @@ inline std::uint64_t SceneStatsFingerprint(const Engine::Scene& scene) {
         if (entity.spriteRenderer) {
             mixString(entity.spriteRenderer->texturePath);
         }
+        if (entity.textRenderer) {
+            // フォントアトラスの有無・種類がテクスチャ推定に効く。
+            mixString(entity.textRenderer->fontPath);
+            mix(entity.textRenderer->text.empty() ? 0u : 1u);
+        }
         if (entity.particleEmitter) {
             mixString(entity.particleEmitter->texturePath);
         }
@@ -351,15 +373,18 @@ inline std::string FormatCount(std::uint64_t value) {
 }
 
 // バイト数を読みやすく整形する（例: 1536 -> "1.5 KB"）。
+// 丸めで 1024.0 になる境界（例: 1048575 -> "1024.0 KB"）は上の単位へ繰り上げる。
 inline std::string FormatBytes(std::uint64_t bytes) {
     char buffer[64];
     if (bytes < 1024) {
         std::snprintf(buffer, sizeof(buffer), "%llu B",
                       static_cast<unsigned long long>(bytes));
-    } else if (bytes < 1024ull * 1024ull) {
+    } else if (bytes < 1024ull * 1024ull &&
+               static_cast<double>(bytes) / 1024.0 < 1023.95) {
         std::snprintf(buffer, sizeof(buffer), "%.1f KB",
                       static_cast<double>(bytes) / 1024.0);
-    } else if (bytes < 1024ull * 1024ull * 1024ull) {
+    } else if (bytes < 1024ull * 1024ull * 1024ull &&
+               static_cast<double>(bytes) / (1024.0 * 1024.0) < 1023.95) {
         std::snprintf(buffer, sizeof(buffer), "%.1f MB",
                       static_cast<double>(bytes) / (1024.0 * 1024.0));
     } else {
@@ -376,8 +401,10 @@ public:
         : m_capacity(capacity == 0 ? 1 : capacity) {}
 
     // フレーム時間を1件記録する（非有限・0以下は無視する）。
+    // 1秒を超える値は停止・最小化・ウィンドウドラッグ等の異常値として無視し、
+    // FPSと最大値が長時間壊れないようにする。
     void AddSample(float frameTimeMs) {
-        if (!std::isfinite(frameTimeMs) || frameTimeMs <= 0.0f) {
+        if (!std::isfinite(frameTimeMs) || frameTimeMs <= 0.0f || frameTimeMs > 1000.0f) {
             return;
         }
         if (m_samples.size() < m_capacity) {

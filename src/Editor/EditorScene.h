@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <map>
 #include <string>
@@ -52,6 +53,9 @@ public:
     // 固定タイムステップの処理。Play中のシーン更新だけを行う。
     void Update(float deltaTime);
     void Render();
+    // メインウィンドウのPresent直後の処理。
+    // マルチビューポート有効時はプラットフォームウィンドウを描画する。
+    void AfterPresent();
 
 private:
     void BuildDefaultDockLayout(unsigned int dockspaceId);
@@ -215,6 +219,27 @@ private:
     void LoadShortcuts();
     void SaveShortcuts();
 
+    // エディタ設定（マルチビューポート有効/無効など）の読み込みと保存
+    // （%LOCALAPPDATA%\MuDXEditor\editor_settings.json）。
+    void LoadEditorSettings();
+    void SaveEditorSettings();
+
+    // マルチビューポート有効時の入力取得。
+    // プラットフォームウィンドウにフォーカスがある間はメインウィンドウへ
+    // 入力が届かないため、ImGui側のマウス・キー状態を併用する。
+    // 無効時は従来どおり Platform::Input の値をそのまま返す。
+    Core::Vec2 GetEditorMousePosition() const;
+    Core::Vec2 GetEditorMouseDelta() const;
+    float GetEditorMouseWheel() const;
+    bool IsEditorMouseDown(Platform::MouseButton button) const;
+    bool IsEditorMousePressed(Platform::MouseButton button) const;
+    bool IsEditorKeyDown(Platform::Key key) const;
+    // メインウィンドウがOSフォーカスを持っているか。
+    bool IsMainWindowForeground() const;
+    // Play中、プラットフォームウィンドウ内のViewportへフォーカスがあるときに
+    // ImGui側の入力をゲーム入力へ転送する（外のパネル操作は転送しない）。
+    void ForwardPlatformViewportInput();
+
     // 選択状態（複数選択）。末尾が主選択（Inspector・ギズモの基準）。
     std::uint32_t PrimarySelectedId() const {
         return m_selectedIds.empty() ? 0 : m_selectedIds.back();
@@ -339,6 +364,12 @@ private:
     Engine::Camera m_editorCamera;
 
     bool m_initialized = false;
+    // マルチビューポート（パネルをメインウィンドウ外へ出せる）。
+    // m_multiViewportSetting は保存された希望値、m_multiViewportEnabled は
+    // 今回の起動で実際に有効か（切替は次回起動から反映される）。
+    bool m_multiViewportSetting = true;
+    bool m_multiViewportEnabled = false;
+    bool m_platformWindowsPending = false; // Present後に描画すべきプラットフォームウィンドウがあるか
     // ショートカット割り当てと一覧ウィンドウの状態。
     ShortcutManager m_shortcuts;
     ShortcutWindowState m_shortcutWindowState;
@@ -349,6 +380,10 @@ private:
     std::uint64_t m_sceneStatsFingerprint = 0; // 前回集計時の指紋
     bool m_sceneStatsValid = false;
     FrameStatsAccumulator m_frameStats; // フレーム時間の実測（統計表示用）
+    // フレーム間隔の実測用（エンジン側dtは0.25秒でクランプされ、
+    // ヒッチの実測にならないため自前で測る）。
+    std::chrono::steady_clock::time_point m_lastFrameTime{};
+    bool m_hasLastFrameTime = false;
     bool m_playing = false;
     bool m_paused = false;    // Playの一時停止中か（コマ送りで1ステップずつ進める）
     float m_timeScale = 1.0f; // Playの時間倍率（0.1〜2.0）
@@ -422,6 +457,7 @@ private:
     float m_viewportWidth = 0.0f;
     float m_viewportHeight = 0.0f;
     bool m_viewportHovered = false;
+    bool m_viewportFocused = false; // Viewportパネルにフォーカスがあるか（Play入力転送用）
 
     // 2D表示モードのカメラ（XY平面の中心と平行投影の半分の高さ）。
     bool m_viewport2D = false;

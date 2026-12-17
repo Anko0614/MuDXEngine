@@ -240,6 +240,60 @@ void Input::SetMouseButtonState(MouseButton button, bool down) {
     UpdateCapture();
 }
 
+void Input::InjectKeyState(Key key, bool down) {
+    const int vk = KeyToVirtualKey(key);
+    if (vk <= 0 || vk >= 256 || m_down[vk] == down) {
+        return;
+    }
+    m_down[vk] = down;
+    // BeginFrame の後から呼ばれるため、今フレーム分とステップ用の
+    // 両方へ直接エッジを立てる（次フレームまで待たせない）。
+    if (down) {
+        m_framePressed[vk] = true;
+        m_stepPressed[vk] = true;
+    } else {
+        m_frameReleased[vk] = true;
+        m_stepReleased[vk] = true;
+    }
+    // 左右共通の修飾キーコードも合わせて更新する（SetKeyState と同じ扱い）。
+    if (vk == VK_LSHIFT || vk == VK_RSHIFT) {
+        m_down[VK_SHIFT] = m_down[VK_LSHIFT] || m_down[VK_RSHIFT];
+    } else if (vk == VK_LCONTROL || vk == VK_RCONTROL) {
+        m_down[VK_CONTROL] = m_down[VK_LCONTROL] || m_down[VK_RCONTROL];
+    } else if (vk == VK_LMENU || vk == VK_RMENU) {
+        m_down[VK_MENU] = m_down[VK_LMENU] || m_down[VK_RMENU];
+    }
+}
+
+void Input::InjectMouseButtonState(MouseButton button, bool down) {
+    const int vk = MouseButtonToVirtualKey(button);
+    if (m_down[vk] == down) {
+        return;
+    }
+    m_down[vk] = down;
+    if (down) {
+        m_framePressed[vk] = true;
+        // UI操作のクリック抑止中はスクリプト側へ押下を見せない。
+        if (!m_mouseSuppressed) {
+            m_stepPressed[vk] = true;
+        }
+    } else {
+        m_frameReleased[vk] = true;
+        if (!m_mouseSuppressed) {
+            m_stepReleased[vk] = true;
+        }
+    }
+    // マウスキャプチャはメインウィンドウのものなので触らない
+    // （プラットフォームウィンドウ側のキャプチャはImGuiバックエンドが扱う）。
+}
+
+void Input::InjectMouseDelta(Core::Vec2 delta) {
+    m_frameMouseDelta = m_frameMouseDelta + delta;
+    if (!m_mouseSuppressed) {
+        m_stepMouseDelta = m_stepMouseDelta + delta;
+    }
+}
+
 void Input::UpdateCapture() {
     if (!m_hwnd) {
         return;

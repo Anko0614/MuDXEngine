@@ -79,6 +79,9 @@ public:
     // resolved=false の参照を返す）。空パスは false。
     bool GetTextureStatsInfo(const std::string& relativePath, bool modelTexture,
                              MeshTextureStatsRef& out);
+    // フォントのグリフアトラスの統計情報を取得する（空パスはOS標準フォント）。
+    // 参照を返せた場合は true（読み込み失敗でも resolved=false の参照を返す）。
+    bool GetFontStatsInfo(const std::string& fontPath, MeshTextureStatsRef& out);
 
 private:
     struct Mesh {
@@ -165,17 +168,25 @@ private:
     void BindSkinning(const Mesh& mesh, const SkinningData* skinning,
                       SceneConstants& constants);
 
+    // ドローコールの分類（統計表示用）。
+    enum class DrawCallKind {
+        Main,
+        Shadow,
+        Outline,
+    };
     // useSubMeshTextures が true の場合、サブメッシュごとのテクスチャで描く
     // （texture はテクスチャ未設定サブメッシュの代替として使う）。
     // transparentPass が true の場合は半透明サブメッシュだけを描く（false はそれ以外）。
     // receiveShadow が false の場合は影を受けない（グリッド・ワイヤーフレーム用）。
     // materialRoughness / materialMetallic が0以上の場合はモデル側のマテリアル値を上書きする。
+    // drawCallKind はドローコール統計の分類（選択枠・コライダ枠は Outline）。
     void DrawMesh(Mesh& mesh, const Core::Mat4& world, const Core::Mat4& viewProjection,
                   Graphics::Texture& texture, const Core::Color& tint, float uvRepeat,
                   D3D11_PRIMITIVE_TOPOLOGY topology, bool useSubMeshTextures = false,
                   bool transparentPass = false, const SkinningData* skinning = nullptr,
                   bool receiveShadow = true, float materialRoughness = -1.0f,
-                  float materialMetallic = -1.0f);
+                  float materialMetallic = -1.0f,
+                  DrawCallKind drawCallKind = DrawCallKind::Main);
     // メッシュエンティティ1件分の描画情報（影・本体・半透明・輪郭で共通）。
     // スキニング入力は1回だけ作り、全パスで同じポーズを使う。
     struct RenderItem {
@@ -225,12 +236,6 @@ private:
     // フォントを取得する（空パスはOS標準フォント。キャッシュ付き）。
     FontEntry& GetFont(const std::string& relativePath);
 
-    // ドローコールの分類（統計表示用）。
-    enum class DrawCallKind {
-        Main,
-        Shadow,
-        Outline,
-    };
     // DrawIndexed を1回数える（Render() の実行中だけ数える）。
     void CountDrawCall(DrawCallKind kind);
 

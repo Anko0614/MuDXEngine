@@ -39,10 +39,15 @@ public:
     // 固定タイムステップの Update は、フレームにより0回または複数回呼ばれるため、
     // クリックやマウス移動量のようなフレーム単位の入力を扱う場所には向かない。
     using FrameUpdateCallback = std::function<void(float frameDeltaTime)>;
+    // メインウィンドウのPresent直後に呼ばれる処理。
+    // エディタのマルチビューポート（プラットフォームウィンドウの描画）のように、
+    // メインの表示が終わってから行う必要がある処理に使う。
+    using AfterPresentCallback = std::function<void()>;
 
     bool Initialize(const EngineConfig& config);
     int Run(const UpdateCallback& update, const RenderCallback& render,
-            const FrameUpdateCallback& frameUpdate = nullptr);
+            const FrameUpdateCallback& frameUpdate = nullptr,
+            const AfterPresentCallback& afterPresent = nullptr);
 
     // 次のフレームでゲームループを終了するよう要求する。
     void RequestExit() { m_exitRequested = true; }
