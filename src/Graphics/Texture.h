@@ -14,6 +14,10 @@ public:
     // srgb が true の場合はsRGBテクスチャとして作成し、サンプル時にリニアへ変換される
     // （拡散テクスチャ用）。法線・粗さ等のデータテクスチャは false（リニア）で読む。
     bool LoadFromFile(ID3D11Device* device, const std::wstring& path, bool srgb = false);
+    // 長辺が maxDimension 以下になるよう縮小して読み込む（サムネイル用）。
+    // 元画像が小さい場合はそのままの寸法で読み込む。
+    bool LoadThumbnailFromFile(ID3D11Device* device, const std::wstring& path,
+                               std::uint32_t maxDimension = 128, bool srgb = false);
     // メモリ上の画像データ（PNG/JPEGなど）から読み込む。FBX埋め込みテクスチャ用。
     bool LoadFromMemory(ID3D11Device* device, const std::uint8_t* data, std::size_t size,
                         bool srgb = false);

@@ -29,7 +29,7 @@ UnityやUnrealのように、エディタでシーンを作り、ゲームとし
 - **スクリプト**: C#スクリプトでゲームロジックを書ける（.NET 8以降のランタイムが必要）。`ScriptBehaviour` を継承したクラスを書き、クラス名はファイル名と一致させる。Inspectorの Script から「Create Script」で雛形を作成し「Open Script」で編集。`OnStart` / `OnUpdate(deltaTime)` / `OnCollision(other)` / `OnTrigger(other)`、`Entity.Move()` `Entity.Velocity`、`Input.GetKey(KeyCode.W)`、`Debug.Log()` などが使える。Play時に自動でコンパイルされ、エラーはConsoleに表示される。サンプル: `samples/PlayerMove.cs`（WASD移動＋ジャンプ）、`samples/SpinCollect.cs`（回転コイン）
 - **Viewport**: 中央のシーンビュー（レンダーターゲット表示）。左クリックで選択、W/E/Rキーでギズモ（移動・回転・拡大）を切り替えてドラッグ編集、右マウスを押しながらWASD/QEで飛行（Shiftで高速）、中マウスドラッグで平行移動、ホイールで前後移動。左上の「2D」チェックで2D表示（平行投影の正面ビュー、ドラッグでパン、ホイールでズーム）に切り替え
 - **スプライト**: GameObject > Create Sprite、または画像アセットをHierarchyへドロップして配置。Inspectorでテクスチャ・色（透明度含む）・大きさ・反転・重なり順（Sorting Order）を編集
-- **Project**: プロジェクト（またはシーンフォルダ）の `assets/` にあるアセットをフォルダツリーで表示（種類ごとに色付きラベル、検索ボックスで絞り込み可）。ドラッグ＆ドロップで配置・適用、ダブルクリックでも適用、右クリックで「Create Entity」も選べる。プロジェクトを開いている場合は `scenes/` のシーン一覧も上部に表示され、ダブルクリックで開ける
+- **Project**: プロジェクト（またはシーンフォルダ）の `assets/` にあるアセットを表示（種類ごとに色付きラベル、検索ボックスで絞り込み可）。リスト表示（フォルダツリー）とグリッド表示（サムネイルタイル）を切り替えられ、画像・モデル・フォントにはサムネイルが表示される（サイズ調整可）。ドラッグ＆ドロップで配置・適用、ダブルクリックでも適用、右クリックで「Create Entity」も選べる。プロジェクトを開いている場合は `scenes/` のシーン一覧も上部に表示され、ダブルクリックで開ける
 - **Console**: エンジンのログとFPS
 - **Play / Stop**: メニューバーのボタンでゲーム再生。メインカメラ視点で動き、Stopで編集状態に戻る。Play中のシーン遷移（`Scene.Load`）もここで確認できる
 - **File > New Project... / Open Project...**: プロジェクト（`project.json` + `scenes/` + `assets/`）を作成・開く。ゲームの名前・開始シーン・ウィンドウサイズ・アンチエイリアス（MSAA倍率）は「File > Project Settings...」で編集できる。未保存の変更がある状態でシーンやプロジェクトを開こうとすると、保存するか確認される

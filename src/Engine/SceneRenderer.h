@@ -43,6 +43,13 @@ public:
     // スキン付きモデルでない場合は nullptr。
     const ModelSkeleton* GetModelSkeleton(const Entity& entity);
 
+    // モデルをサムネイル用レンダーターゲットへ描く（エディタのProjectパネル用）。
+    // バウンディング球に合わせた固定カメラでバインドポーズを描き、
+    // 結果は target の表示用テクスチャへ解決済みの状態で返す。
+    // 描画前後の出力先・ビューポート・バインド状態は復元する。
+    bool RenderModelThumbnail(const std::string& relativePath,
+                              Graphics::GraphicsDevice::RenderTarget& target);
+
 private:
     struct Mesh {
         // マテリアルごとの描画範囲とテクスチャ（FBXのサブメッシュ）。
@@ -70,6 +77,10 @@ private:
         Graphics::VertexBuffer vertexBuffer;
         Graphics::IndexBuffer indexBuffer;
         std::vector<SubMesh> subMeshes;
+        // モデル空間のバウンディング球（サムネイルのカメラ計算用）。
+        Core::Vec3 boundsCenter{};
+        float boundsRadius = 0.5f;
+        bool boundsValid = false;
         // スキニング用（FBXの骨格とブレンドシェイプ。無い場合は skinned=false）。
         ModelSkeleton skeleton;
         bool skinned = false;

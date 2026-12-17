@@ -1,10 +1,12 @@
 #pragma once
 
 #include <cstdint>
+#include <map>
 #include <string>
 #include <vector>
 
 #include "AssetTree.h"
+#include "ThumbnailCache.h"
 
 #include "../Engine/Camera.h"
 #include "../Engine/Engine.h"
@@ -48,9 +50,39 @@ private:
     // 保留中の作成・削除を実行する（描画中のリスト変更を避けるため）。
     void ExecutePendingHierarchyAction();
     void DrawInspectorPanel();
+
+    // 生成済みサムネイル1件（画像・フォントはTexture、モデルはレンダーターゲット）。
+    struct AssetThumbnail {
+        Graphics::Texture texture;
+        Graphics::GraphicsDevice::RenderTarget modelTarget;
+        bool useModelTarget = false;
+        std::uint32_t width = 0;
+        std::uint32_t height = 0;
+        bool hasAlpha = false; // 透明部分があるか（市松背景の表示判定用）
+    };
+
     void DrawProjectPanel();
     // アセットツリーのノードを描く（forceOpen は検索中などにフォルダを強制展開する）。
     void DrawAssetTreeNode(const AssetTreeNode& node, bool forceOpen);
+    // グリッド表示: フォルダごとにタイルを並べる。
+    void DrawAssetGridNode(const AssetTreeNode& node);
+    // グリッド表示のタイル1件（サムネイル＋ファイル名）を描く。
+    void DrawAssetTile(const AssetTreeNode& node, float tileWidth, float tileHeight,
+                       float imageBoxSize);
+    // ファイル行の左端に小さなサムネイル（または種類バッジ）を描く。
+    void DrawAssetRowThumbnail(const AssetTreeNode& node, float size);
+    // アセット1件分の共通操作（選択・ダブルクリック・ドラッグ・右クリック）を処理する。
+    // 呼び出し直前に描いたアイテムに対して行う。
+    void HandleAssetItemInteraction(const AssetTreeNode& node);
+    // サムネイル生成待ちを少しずつ処理する（1フレームあたり最大2件、モデルは1件まで）。
+    void ProcessThumbnailQueue();
+    // サムネイル1件を生成する（失敗時は false）。
+    bool GenerateThumbnail(const std::string& relativePath, AssetThumbnail& out);
+    // 生成済みサムネイルのSRVを返す（未生成なら生成待ちへ登録して nullptr）。
+    ID3D11ShaderResourceView* GetOrRequestThumbnailView(const AssetTreeNode& node,
+                                                        std::uint32_t& outWidth,
+                                                        std::uint32_t& outHeight,
+                                                        bool& outHasAlpha);
     void DrawViewportPanel();
     void DrawConsolePanel();
     void DrawResultPopup();
@@ -179,6 +211,17 @@ private:
     std::string m_selectedAssetPath;
     std::string m_pendingAssetPath; // 描画後に適用するアセット（空ならなし）
     bool m_pendingAssetCreate = false; // true: エンティティ作成、false: 選択中へ適用
+
+    // Projectパネルのサムネイル表示。
+    enum class AssetViewMode {
+        List, // フォルダツリー＋行頭サムネイル
+        Grid, // サムネイルタイルのグリッド
+    };
+    AssetViewMode m_assetViewMode = AssetViewMode::Grid;
+    float m_thumbnailSize = 72.0f; // グリッドの画像表示枠（ピクセル）
+    ThumbnailWorkQueue m_thumbnailQueue;
+    std::map<std::string, AssetThumbnail> m_thumbnails;
+    std::map<std::string, ThumbnailFileStamp> m_assetStamps; // 現在の更新情報
 
     bool m_projectSettingsRequested = false;
     std::string m_settingsName;

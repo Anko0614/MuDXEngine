@@ -139,6 +139,7 @@
   <ItemGroup>
     <ClInclude Include="src\Core\Log.h" />
     <ClInclude Include="src\Core\Math.h" />
+    <ClInclude Include="src\Core\ThumbnailMath.h" />
     <ClInclude Include="src\Platform\Input.h" />
     <ClInclude Include="src\Platform\Window.h" />
     <ClInclude Include="src\Graphics\Buffer.h" />

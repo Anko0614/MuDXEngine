@@ -314,6 +314,93 @@ std::vector<Font::Quad> Font::LayoutText(const std::string& utf8Text, float size
     return quads;
 }
 
+bool Font::RenderTextPixels(const std::string& utf8Text, std::uint32_t width,
+                            std::uint32_t height, const Core::Color& background,
+                            const Core::Color& foreground,
+                            std::vector<std::uint8_t>& outPixels) {
+    outPixels.clear();
+    if (!m_loaded || width == 0 || height == 0) {
+        return false;
+    }
+    const std::vector<Quad> quads = LayoutText(utf8Text, 1.0f, Alignment::Center);
+    if (quads.empty()) {
+        return false;
+    }
+
+    // 文字列全体の範囲を求め、余白を残して画像へ収まる倍率にする。
+    float minX = quads.front().x0;
+    float maxX = quads.front().x1;
+    float minY = quads.front().y0;
+    float maxY = quads.front().y1;
+    for (const Quad& quad : quads) {
+        minX = std::min(minX, quad.x0);
+        maxX = std::max(maxX, quad.x1);
+        minY = std::min(minY, quad.y0);
+        maxY = std::max(maxY, quad.y1);
+    }
+    const float textWidth = maxX - minX;
+    const float textHeight = maxY - minY;
+    if (textWidth <= 0.0f || textHeight <= 0.0f) {
+        return false;
+    }
+    const float padding = std::min(static_cast<float>(width), static_cast<float>(height)) * 0.08f;
+    const float scale = std::min((static_cast<float>(width) - padding * 2.0f) / textWidth,
+                                 (static_cast<float>(height) - padding * 2.0f) / textHeight);
+    const float offsetX = (static_cast<float>(width) - textWidth * scale) * 0.5f;
+    const float offsetY = (static_cast<float>(height) - textHeight * scale) * 0.5f;
+
+    // アトラスのアルファを双線形で取り出す（縮小時のギザつきを抑える）。
+    const auto sampleAlpha = [this](float u, float v) {
+        const float atlasX = std::clamp(u, 0.0f, 1.0f) * static_cast<float>(kAtlasSize - 1);
+        const float atlasY = std::clamp(v, 0.0f, 1.0f) * static_cast<float>(kAtlasSize - 1);
+        const int x0 = static_cast<int>(atlasX);
+        const int y0 = static_cast<int>(atlasY);
+        const int x1 = std::min(x0 + 1, kAtlasSize - 1);
+        const int y1 = std::min(y0 + 1, kAtlasSize - 1);
+        const float fx = atlasX - static_cast<float>(x0);
+        const float fy = atlasY - static_cast<float>(y0);
+        const auto alphaAt = [this](int x, int y) {
+            const std::size_t index =
+                (static_cast<std::size_t>(y) * kAtlasSize + static_cast<std::size_t>(x)) * 4 + 3;
+            return static_cast<float>(m_atlas[index]) / 255.0f;
+        };
+        const float top = alphaAt(x0, y0) * (1.0f - fx) + alphaAt(x1, y0) * fx;
+        const float bottom = alphaAt(x0, y1) * (1.0f - fx) + alphaAt(x1, y1) * fx;
+        return top * (1.0f - fy) + bottom * fy;
+    };
+    const auto toByte = [](float value) {
+        return static_cast<std::uint8_t>(std::clamp(value, 0.0f, 1.0f) * 255.0f + 0.5f);
+    };
+
+    outPixels.assign(static_cast<std::size_t>(width) * height * 4, 0);
+    for (std::uint32_t y = 0; y < height; ++y) {
+        for (std::uint32_t x = 0; x < width; ++x) {
+            // 画像座標（左上原点、y下向き）をテキスト座標（y上向き）へ戻す。
+            const float textX = minX + (static_cast<float>(x) + 0.5f - offsetX) / scale;
+            const float textY = maxY - (static_cast<float>(y) + 0.5f - offsetY) / scale;
+            float alpha = 0.0f;
+            for (const Quad& quad : quads) {
+                if (textX < quad.x0 || textX > quad.x1 || textY < quad.y0 || textY > quad.y1) {
+                    continue;
+                }
+                const float u = quad.u0 + (textX - quad.x0) / (quad.x1 - quad.x0) *
+                                              (quad.u1 - quad.u0);
+                // テキストの上端（y1）がアトラスの上端（v0）に対応する。
+                const float v = quad.v0 + (quad.y1 - textY) / (quad.y1 - quad.y0) *
+                                              (quad.v1 - quad.v0);
+                alpha = std::max(alpha, sampleAlpha(u, v));
+            }
+            std::uint8_t* pixel =
+                &outPixels[(static_cast<std::size_t>(y) * width + x) * 4];
+            pixel[0] = toByte(foreground.r * alpha + background.r * (1.0f - alpha));
+            pixel[1] = toByte(foreground.g * alpha + background.g * (1.0f - alpha));
+            pixel[2] = toByte(foreground.b * alpha + background.b * (1.0f - alpha));
+            pixel[3] = 255;
+        }
+    }
+    return true;
+}
+
 bool Font::ConsumeAtlasDirty() {
     const bool dirty = m_atlasDirty;
     m_atlasDirty = false;

@@ -10,6 +10,7 @@
 
 #include "../Core/Log.h"
 #include "../Core/Math.h"
+#include "../Core/ThumbnailMath.h"
 #include "ModelLoader.h"
 
 namespace MuDX::Engine {
@@ -671,6 +672,112 @@ bool CreateFlatNormalTexture(Graphics::GraphicsDevice& graphics, Graphics::Textu
     const std::uint8_t pixel[] = {128, 128, 255, 255};
     return outTexture.CreateFromPixels(graphics.GetDevice(), pixel, 1, 1);
 }
+
+// サムネイル描画の前後で描画状態を退避・復元するための保持領域。
+// 出力先・ビューポート・シザー・ブレンド/深度/ラスタライザ状態・
+// シェーダとバインド（定数バッファ・SRV・サンプラー・頂点/インデックス）を戻す。
+struct SavedRenderState {
+    Microsoft::WRL::ComPtr<ID3D11RenderTargetView> renderTarget;
+    Microsoft::WRL::ComPtr<ID3D11DepthStencilView> depthStencil;
+    UINT viewportCount = 0;
+    D3D11_VIEWPORT viewports[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = {};
+    UINT scissorCount = 0;
+    D3D11_RECT scissors[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = {};
+    Microsoft::WRL::ComPtr<ID3D11BlendState> blendState;
+    float blendFactor[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    UINT sampleMask = 0xFFFFFFFF;
+    Microsoft::WRL::ComPtr<ID3D11DepthStencilState> depthStencilState;
+    UINT stencilRef = 0;
+    Microsoft::WRL::ComPtr<ID3D11RasterizerState> rasterizerState;
+    D3D11_PRIMITIVE_TOPOLOGY topology = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
+    Microsoft::WRL::ComPtr<ID3D11InputLayout> inputLayout;
+    Microsoft::WRL::ComPtr<ID3D11Buffer> vertexBuffer;
+    UINT vertexStride = 0;
+    UINT vertexOffset = 0;
+    Microsoft::WRL::ComPtr<ID3D11Buffer> indexBuffer;
+    DXGI_FORMAT indexFormat = DXGI_FORMAT_UNKNOWN;
+    UINT indexOffset = 0;
+    Microsoft::WRL::ComPtr<ID3D11VertexShader> vertexShader;
+    Microsoft::WRL::ComPtr<ID3D11PixelShader> pixelShader;
+    Microsoft::WRL::ComPtr<ID3D11Buffer> vertexConstantBuffer;
+    Microsoft::WRL::ComPtr<ID3D11Buffer> pixelConstantBuffer;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> pixelViews[9];
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> vertexViews[5];
+    Microsoft::WRL::ComPtr<ID3D11SamplerState> pixelSamplers[2];
+
+    void Save(ID3D11DeviceContext* context) {
+        context->OMGetRenderTargets(1, renderTarget.GetAddressOf(), depthStencil.GetAddressOf());
+        viewportCount = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+        context->RSGetViewports(&viewportCount, viewports);
+        scissorCount = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+        context->RSGetScissorRects(&scissorCount, scissors);
+        context->OMGetBlendState(blendState.GetAddressOf(), blendFactor, &sampleMask);
+        context->OMGetDepthStencilState(depthStencilState.GetAddressOf(), &stencilRef);
+        context->RSGetState(rasterizerState.GetAddressOf());
+        context->IAGetPrimitiveTopology(&topology);
+        context->IAGetInputLayout(inputLayout.GetAddressOf());
+        context->IAGetVertexBuffers(0, 1, vertexBuffer.GetAddressOf(), &vertexStride,
+                                    &vertexOffset);
+        context->IAGetIndexBuffer(indexBuffer.GetAddressOf(), &indexFormat, &indexOffset);
+        context->VSGetShader(vertexShader.GetAddressOf(), nullptr, nullptr);
+        context->PSGetShader(pixelShader.GetAddressOf(), nullptr, nullptr);
+        context->VSGetConstantBuffers(0, 1, vertexConstantBuffer.GetAddressOf());
+        context->PSGetConstantBuffers(0, 1, pixelConstantBuffer.GetAddressOf());
+        ID3D11ShaderResourceView* rawPixelViews[9] = {};
+        context->PSGetShaderResources(0, 9, rawPixelViews);
+        for (int i = 0; i < 9; ++i) {
+            pixelViews[i].Attach(rawPixelViews[i]);
+        }
+        ID3D11ShaderResourceView* rawVertexViews[5] = {};
+        context->VSGetShaderResources(0, 5, rawVertexViews);
+        for (int i = 0; i < 5; ++i) {
+            vertexViews[i].Attach(rawVertexViews[i]);
+        }
+        ID3D11SamplerState* rawSamplers[2] = {};
+        context->PSGetSamplers(0, 2, rawSamplers);
+        for (int i = 0; i < 2; ++i) {
+            pixelSamplers[i].Attach(rawSamplers[i]);
+        }
+    }
+
+    void Restore(ID3D11DeviceContext* context) {
+        if (renderTarget) {
+            context->OMSetRenderTargets(1, renderTarget.GetAddressOf(), depthStencil.Get());
+        } else {
+            context->OMSetRenderTargets(0, nullptr, depthStencil.Get());
+        }
+        if (viewportCount > 0) {
+            context->RSSetViewports(viewportCount, viewports);
+        }
+        if (scissorCount > 0) {
+            context->RSSetScissorRects(scissorCount, scissors);
+        }
+        context->OMSetBlendState(blendState.Get(), blendFactor, sampleMask);
+        context->OMSetDepthStencilState(depthStencilState.Get(), stencilRef);
+        context->RSSetState(rasterizerState.Get());
+        context->IASetPrimitiveTopology(topology);
+        context->IASetInputLayout(inputLayout.Get());
+        context->IASetVertexBuffers(0, 1, vertexBuffer.GetAddressOf(), &vertexStride,
+                                    &vertexOffset);
+        context->IASetIndexBuffer(indexBuffer.Get(), indexFormat, indexOffset);
+        context->VSSetShader(vertexShader.Get(), nullptr, 0);
+        context->PSSetShader(pixelShader.Get(), nullptr, 0);
+        context->VSSetConstantBuffers(0, 1, vertexConstantBuffer.GetAddressOf());
+        context->PSSetConstantBuffers(0, 1, pixelConstantBuffer.GetAddressOf());
+        ID3D11ShaderResourceView* rawPixelViews[9] = {};
+        for (int i = 0; i < 9; ++i) {
+            rawPixelViews[i] = pixelViews[i].Get();
+        }
+        context->PSSetShaderResources(0, 9, rawPixelViews);
+        ID3D11ShaderResourceView* rawVertexViews[5] = {};
+        for (int i = 0; i < 5; ++i) {
+            rawVertexViews[i] = vertexViews[i].Get();
+        }
+        context->VSSetShaderResources(0, 5, rawVertexViews);
+        ID3D11SamplerState* rawSamplers[2] = {pixelSamplers[0].Get(), pixelSamplers[1].Get()};
+        context->PSSetSamplers(0, 2, rawSamplers);
+    }
+};
 
 } // namespace
 
@@ -2046,6 +2153,57 @@ Graphics::Texture& SceneRenderer::GetModelTexture(const std::string& relativePat
     return m_modelTextureCache.emplace(relativePath, std::move(texture)).first->second;
 }
 
+bool SceneRenderer::RenderModelThumbnail(const std::string& relativePath,
+                                         Graphics::GraphicsDevice::RenderTarget& target) {
+    if (!m_graphics || relativePath.empty() || !target.renderTargetView ||
+        !target.shaderResourceView || target.width == 0 || target.height == 0) {
+        return false;
+    }
+    Mesh& mesh = GetModelMesh(relativePath);
+    if (m_failedAssets.count(relativePath) > 0 || !mesh.boundsValid) {
+        return false;
+    }
+
+    const float aspect = static_cast<float>(target.width) / static_cast<float>(target.height);
+    const Core::ModelBounds bounds{mesh.boundsCenter, mesh.boundsRadius, true};
+    const Core::ModelThumbnailCamera camera = Core::ComputeModelThumbnailCamera(bounds, aspect);
+    const Core::Mat4 view = Core::Mat4LookAtLH(camera.eye, camera.target, camera.up);
+    const Core::Mat4 projection =
+        Core::Mat4PerspectiveFovLH(camera.fovY, aspect, camera.nearZ, camera.farZ);
+
+    // モデルだけの小さなシーンを作る。Animatorを付けないため、
+    // スキンモデルはバインドポーズで描かれる。影は使わない。
+    Scene thumbnailScene;
+    {
+        Entity& light = thumbnailScene.CreateEntity("Thumbnail Light");
+        // カメラ側の右上から照らす向きにする。
+        light.transform.rotation = {0.9f, 0.5f, 0.0f};
+        light.light = LightComponent{};
+        light.light->castShadow = false;
+        light.light->intensity = 1.1f;
+    }
+    {
+        Entity& model = thumbnailScene.CreateEntity("Thumbnail Model");
+        model.meshRenderer = MeshRendererComponent{};
+        model.meshRenderer->mesh = MeshType::Custom;
+        model.meshRenderer->modelPath = relativePath;
+    }
+
+    ID3D11DeviceContext* context = m_graphics->GetContext();
+    SavedRenderState savedState;
+    savedState.Save(context);
+
+    m_graphics->BindRenderTarget(target);
+    // 背景はパネルに合う落ち着いた単色にする。
+    m_graphics->ClearRenderTarget(target, {0.16f, 0.18f, 0.22f, 1.0f});
+    Render(thumbnailScene, view, projection, 0, false, false, nullptr, nullptr);
+    // MSAA結果を表示用テクスチャへ解決してから状態を戻す。
+    m_graphics->ResolveRenderTarget(target);
+
+    savedState.Restore(context);
+    return true;
+}
+
 const ModelSkeleton* SceneRenderer::GetModelSkeleton(const Entity& entity) {
     if (!entity.meshRenderer || entity.meshRenderer->mesh != MeshType::Custom) {
         return nullptr;
@@ -2095,6 +2253,18 @@ SceneRenderer::Mesh& SceneRenderer::GetModelMesh(const std::string& relativePath
         vertices.push_back(vertex);
     }
     Mesh mesh;
+    {
+        // バインドポーズの頂点からバウンディング球を求める（サムネイル用）。
+        std::vector<Core::Vec3> positions;
+        positions.reserve(modelVertices.size());
+        for (const ModelVertex& v : modelVertices) {
+            positions.push_back(v.position);
+        }
+        const Core::ModelBounds bounds = Core::ComputeModelBounds(positions);
+        mesh.boundsCenter = bounds.center;
+        mesh.boundsRadius = bounds.radius;
+        mesh.boundsValid = bounds.valid;
+    }
     if (!CreateMesh(*m_graphics, vertices, indices, mesh.vertexBuffer, mesh.indexBuffer)) {
         Core::LogError("Model buffer creation failed: " + relativePath);
         m_failedAssets.insert(relativePath);

@@ -6,6 +6,8 @@
 #include <string>
 #include <vector>
 
+#include "../Core/Math.h"
+
 namespace MuDX::Engine {
 
 // テキスト描画用のフォント。TrueTypeフォント（.ttf/.ttc/.otf）を読み込み、
@@ -67,6 +69,12 @@ public:
                                  Alignment alignment);
     // 1行分の幅（size=1 のときの値）。
     float MeasureLineWidth(const std::string& utf8Line);
+
+    // サンプル文字列を指定サイズのRGBAピクセルへ描く（フォントのサムネイル用）。
+    // 文字列全体が収まるよう拡大縮小して中央に配置する。
+    bool RenderTextPixels(const std::string& utf8Text, std::uint32_t width, std::uint32_t height,
+                          const Core::Color& background, const Core::Color& foreground,
+                          std::vector<std::uint8_t>& outPixels);
 
     const std::vector<std::uint8_t>& GetAtlasPixels() const { return m_atlas; }
     int GetAtlasSize() const { return kAtlasSize; }

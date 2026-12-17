@@ -17,6 +17,8 @@
 #include <wrl/client.h>
 
 #include "../Core/Log.h"
+#include "../Core/ThumbnailMath.h"
+#include "../Engine/Font.h"
 
 // Dear ImGui（third_party/imgui）。Win32ハンドラはヘッダの指示通り前方宣言する。
 #include "imgui.h"
@@ -284,6 +286,115 @@ ImVec4 AssetKindColor(AssetKind kind) {
     case AssetKind::Other: return {0.70f, 0.70f, 0.70f, 1.0f};
     }
     return {0.70f, 0.70f, 0.70f, 1.0f};
+}
+
+// サムネイルを生成する種類か（画像・モデル・フォント）。
+bool AssetHasThumbnail(AssetKind kind) {
+    return kind == AssetKind::Model || kind == AssetKind::Texture || kind == AssetKind::Font;
+}
+
+// ファイルの更新情報（サムネイルの鮮度判定用）を取得する。
+ThumbnailFileStamp MakeThumbnailFileStamp(const std::filesystem::directory_entry& entry) {
+    std::error_code error;
+    const std::filesystem::file_time_type writeTime = entry.last_write_time(error);
+    if (error) {
+        return {};
+    }
+    const std::uintmax_t fileSize = entry.file_size(error);
+    if (error) {
+        return {};
+    }
+    ThumbnailFileStamp stamp;
+    stamp.writeTimeTicks = static_cast<std::int64_t>(writeTime.time_since_epoch().count());
+    stamp.fileSize = static_cast<std::uint64_t>(fileSize);
+    stamp.valid = true;
+    return stamp;
+}
+
+// 表示幅に収まるよう文字列を省略する（UTF-8の文字境界で切る）。
+std::string TruncateTextToWidth(const std::string& text, float maxWidth) {
+    if (ImGui::CalcTextSize(text.c_str()).x <= maxWidth) {
+        return text;
+    }
+    const std::string ellipsis = "...";
+    std::string result;
+    std::size_t i = 0;
+    while (i < text.size()) {
+        const unsigned char lead = static_cast<unsigned char>(text[i]);
+        std::size_t length = 1;
+        if (lead >= 0xF0) {
+            length = 4;
+        } else if (lead >= 0xE0) {
+            length = 3;
+        } else if (lead >= 0xC0) {
+            length = 2;
+        }
+        if (i + length > text.size()) {
+            break;
+        }
+        const std::string candidate = result + text.substr(i, length);
+        if (ImGui::CalcTextSize((candidate + ellipsis).c_str()).x > maxWidth) {
+            break;
+        }
+        result = candidate;
+        i += length;
+    }
+    return result + ellipsis;
+}
+
+// 透明部分が分かるよう市松模様を描く。
+void DrawCheckerboard(ImDrawList* drawList, ImVec2 minPos, ImVec2 maxPos) {
+    constexpr float kCell = 10.0f;
+    const ImU32 light = IM_COL32(74, 77, 86, 255);
+    const ImU32 dark = IM_COL32(52, 55, 63, 255);
+    int row = 0;
+    for (float y = minPos.y; y < maxPos.y; y += kCell, ++row) {
+        int column = 0;
+        for (float x = minPos.x; x < maxPos.x; x += kCell, ++column) {
+            const ImVec2 cellMax{std::min(x + kCell, maxPos.x), std::min(y + kCell, maxPos.y)};
+            drawList->AddRectFilled({x, y}, cellMax, ((row + column) % 2 == 0) ? light : dark);
+        }
+    }
+}
+
+// サムネイル画像を正方形の枠へ縦横比を保って描く。
+void DrawThumbnailImage(ImDrawList* drawList, ID3D11ShaderResourceView* view,
+                        std::uint32_t sourceWidth, std::uint32_t sourceHeight, ImVec2 boxMin,
+                        float boxSize, bool hasAlpha) {
+    const ImVec2 boxMax{boxMin.x + boxSize, boxMin.y + boxSize};
+    drawList->AddRectFilled(boxMin, boxMax, IM_COL32(24, 26, 32, 255), 3.0f);
+    if (hasAlpha) {
+        DrawCheckerboard(drawList, boxMin, boxMax);
+    }
+    if (view != nullptr && sourceWidth > 0 && sourceHeight > 0) {
+        const Core::ThumbnailFitRect fit = Core::FitThumbnailRect(
+            static_cast<float>(sourceWidth), static_cast<float>(sourceHeight), boxSize, boxSize);
+        const ImVec2 imageMin{boxMin.x + fit.offsetX, boxMin.y + fit.offsetY};
+        const ImVec2 imageMax{imageMin.x + fit.width, imageMin.y + fit.height};
+        drawList->AddImage(reinterpret_cast<ImTextureID>(view), imageMin, imageMax);
+    }
+    drawList->AddRect(boxMin, boxMax, IM_COL32(90, 95, 110, 255), 3.0f);
+}
+
+// サムネイルが無い種類・生成待ちのときに種類ラベルを枠へ描く。
+void DrawKindBadge(ImDrawList* drawList, AssetKind kind, ImVec2 boxMin, float boxSize,
+                   bool pending) {
+    const ImVec2 boxMax{boxMin.x + boxSize, boxMin.y + boxSize};
+    drawList->AddRectFilled(boxMin, boxMax, IM_COL32(24, 26, 32, 255), 3.0f);
+    const char* label = AssetKindLabel(kind);
+    const ImVec2 textSize = ImGui::CalcTextSize(label);
+    const ImVec2 textPos{boxMin.x + (boxSize - textSize.x) * 0.5f,
+                         boxMin.y + (boxSize - textSize.y) * 0.5f -
+                             (pending ? textSize.y * 0.5f : 0.0f)};
+    drawList->AddText(textPos, ImGui::GetColorU32(AssetKindColor(kind)), label);
+    if (pending) {
+        const char* dots = "...";
+        const ImVec2 dotsSize = ImGui::CalcTextSize(dots);
+        drawList->AddText({boxMin.x + (boxSize - dotsSize.x) * 0.5f,
+                           textPos.y + textSize.y},
+                          IM_COL32(160, 165, 180, 255), dots);
+    }
+    drawList->AddRect(boxMin, boxMax, IM_COL32(90, 95, 110, 255), 3.0f);
 }
 
 } // namespace
@@ -1177,6 +1288,11 @@ std::wstring EditorScene::GetProjectDirectory() const {
 }
 
 void EditorScene::RefreshAssetBaseDirectory() {
+    // 基準フォルダが変わると同じ相対パスでも実体が違うため、サムネイルを作り直す。
+    m_thumbnails.clear();
+    m_thumbnailQueue = ThumbnailWorkQueue{};
+    m_assetStamps.clear();
+    m_cachedAssetPaths.clear();
     m_sceneRenderer.SetAssetBaseDirectory(GetProjectDirectory());
     m_scriptSystem.SetAssetBaseDirectory(GetProjectDirectory());
     m_animationSystem.SetAssetBaseDirectory(GetProjectDirectory());
@@ -1811,6 +1927,21 @@ void EditorScene::DrawProjectPanel() {
         }
     }
     const std::string searchText = m_assetSearchBuffer;
+
+    // 表示モード（リスト / グリッド）とサムネイルサイズ。
+    ImGui::TextDisabled("View:");
+    ImGui::SameLine();
+    int viewMode = m_assetViewMode == AssetViewMode::Grid ? 1 : 0;
+    if (ImGui::RadioButton("List", &viewMode, 0)) {
+        m_assetViewMode = AssetViewMode::List;
+    }
+    ImGui::SameLine();
+    if (ImGui::RadioButton("Grid", &viewMode, 1)) {
+        m_assetViewMode = AssetViewMode::Grid;
+    }
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(120.0f);
+    ImGui::SliderFloat("Thumbnail Size", &m_thumbnailSize, 48.0f, 128.0f, "%.0f");
     ImGui::Separator();
 
     // プロジェクトのシーン一覧（ダブルクリックで開く。開始シーンには印を付ける）。
@@ -1872,7 +2003,9 @@ void EditorScene::DrawProjectPanel() {
     }
 
     // アセットパスを収集し、変化があったときだけツリーを作り直す。
+    // サムネイル対象は更新情報（更新時刻＋サイズ）も集める。
     std::vector<std::string> assetPaths;
+    std::map<std::string, ThumbnailFileStamp> stamps;
     std::error_code error;
     for (auto it = fs::recursive_directory_iterator(assetsDir, error);
          !error && it != fs::recursive_directory_iterator(); it.increment(error)) {
@@ -1886,11 +2019,28 @@ void EditorScene::DrawProjectPanel() {
             continue;
         }
         assetPaths.push_back(relative);
+        if (AssetHasThumbnail(kind)) {
+            stamps[relative] = MakeThumbnailFileStamp(*it);
+        }
     }
     if (assetPaths != m_cachedAssetPaths) {
         m_cachedAssetPaths = assetPaths;
         m_assetTree = BuildAssetTree(assetPaths);
     }
+
+    // 消えた・変わったアセットのサムネイルを整理し、生成待ちを少しずつ処理する。
+    m_assetStamps = stamps;
+    m_thumbnailQueue.Prune(m_assetStamps);
+    for (auto it = m_thumbnails.begin(); it != m_thumbnails.end();) {
+        const auto stampIt = m_assetStamps.find(it->first);
+        if (stampIt == m_assetStamps.end() ||
+            !m_thumbnailQueue.IsReady(it->first, stampIt->second)) {
+            it = m_thumbnails.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    ProcessThumbnailQueue();
 
     const AssetTreeNode filteredTree = FilterAssetTree(m_assetTree, searchText);
     const int totalCount = static_cast<int>(CountAssetFiles(m_assetTree));
@@ -1904,6 +2054,8 @@ void EditorScene::DrawProjectPanel() {
         ImGui::TextDisabled("No assets yet. Import a texture or OBJ model.");
     } else if (shownCount == 0) {
         ImGui::TextDisabled("No assets match the search.");
+    } else if (m_assetViewMode == AssetViewMode::Grid) {
+        DrawAssetGridNode(filteredTree);
     } else {
         for (const AssetTreeNode& child : filteredTree.children) {
             DrawAssetTreeNode(child, !searchText.empty());
@@ -1943,13 +2095,32 @@ void EditorScene::DrawAssetTreeNode(const AssetTreeNode& node, bool forceOpen) {
     }
 
     ImGui::PushID(node.path.c_str());
+    constexpr float kRowThumbnailSize = 28.0f;
+    DrawAssetRowThumbnail(node, kRowThumbnailSize);
+    ImGui::SameLine();
+    // サムネイルの高さに合わせて文字を中央へ寄せる。
+    ImGui::SetCursorPosY(ImGui::GetCursorPosY() +
+                         (kRowThumbnailSize - ImGui::GetTextLineHeight()) * 0.5f);
     ImGui::TextColored(AssetKindColor(node.kind), "%s", AssetKindLabel(node.kind));
     ImGui::SameLine();
     if (ImGui::Selectable(node.name.c_str(), node.path == m_selectedAssetPath)) {
         m_selectedAssetPath = node.path;
     }
+    HandleAssetItemInteraction(node);
+    ImGui::PopID();
+}
+
+void EditorScene::HandleAssetItemInteraction(const AssetTreeNode& node) {
     if (ImGui::IsItemHovered()) {
-        ImGui::SetTooltip("%s\n%s", node.path.c_str(), AssetKindName(node.kind));
+        const auto stampIt = m_assetStamps.find(node.path);
+        const bool pending = stampIt != m_assetStamps.end() &&
+                             m_thumbnailQueue.IsPending(node.path, stampIt->second);
+        if (pending) {
+            ImGui::SetTooltip("%s\n%s\nGenerating thumbnail...", node.path.c_str(),
+                              AssetKindName(node.kind));
+        } else {
+            ImGui::SetTooltip("%s\n%s", node.path.c_str(), AssetKindName(node.kind));
+        }
         if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
             m_pendingAssetPath = node.path;
             m_pendingAssetCreate = false;
@@ -1957,6 +2128,15 @@ void EditorScene::DrawAssetTreeNode(const AssetTreeNode& node, bool forceOpen) {
     }
     if (ImGui::BeginDragDropSource()) {
         ImGui::SetDragDropPayload("MUDX_ASSET", node.path.c_str(), node.path.size() + 1);
+        std::uint32_t thumbWidth = 0;
+        std::uint32_t thumbHeight = 0;
+        bool thumbHasAlpha = false;
+        if (ID3D11ShaderResourceView* view =
+                GetOrRequestThumbnailView(node, thumbWidth, thumbHeight, thumbHasAlpha)) {
+            const Core::ThumbnailFitRect fit = Core::FitThumbnailRect(
+                static_cast<float>(thumbWidth), static_cast<float>(thumbHeight), 48.0f, 48.0f);
+            ImGui::Image(reinterpret_cast<ImTextureID>(view), {fit.width, fit.height});
+        }
         ImGui::TextUnformatted(node.path.c_str());
         ImGui::EndDragDropSource();
     }
@@ -1972,7 +2152,223 @@ void EditorScene::DrawAssetTreeNode(const AssetTreeNode& node, bool forceOpen) {
         }
         ImGui::EndPopup();
     }
+}
+
+void EditorScene::DrawAssetRowThumbnail(const AssetTreeNode& node, float size) {
+    const ImVec2 boxMin = ImGui::GetCursorScreenPos();
+    std::uint32_t thumbWidth = 0;
+    std::uint32_t thumbHeight = 0;
+    bool thumbHasAlpha = false;
+    ID3D11ShaderResourceView* view =
+        GetOrRequestThumbnailView(node, thumbWidth, thumbHeight, thumbHasAlpha);
+    ImDrawList* drawList = ImGui::GetWindowDrawList();
+    if (view != nullptr) {
+        DrawThumbnailImage(drawList, view, thumbWidth, thumbHeight, boxMin, size, thumbHasAlpha);
+    } else {
+        const auto stampIt = m_assetStamps.find(node.path);
+        const bool pending = stampIt != m_assetStamps.end() &&
+                             m_thumbnailQueue.IsPending(node.path, stampIt->second);
+        DrawKindBadge(drawList, node.kind, boxMin, size, pending);
+    }
+    ImGui::Dummy({size, size});
+}
+
+void EditorScene::DrawAssetGridNode(const AssetTreeNode& node) {
+    if (!node.path.empty()) {
+        // フォルダ見出し（パスと配下ファイル数）。
+        ImGui::SeparatorText(node.path.c_str());
+    }
+    const float imageBoxSize = m_thumbnailSize;
+    const float tileWidth = imageBoxSize + 12.0f;
+    const float tileHeight = imageBoxSize + ImGui::GetTextLineHeight() * 2.0f + 14.0f;
+    const float spacing = ImGui::GetStyle().ItemSpacing.x;
+    const int columns =
+        Core::ComputeThumbnailGridColumns(ImGui::GetContentRegionAvail().x, tileWidth, spacing);
+
+    int column = 0;
+    bool drewFolder = false;
+    bool drewRootHeader = false;
+    for (const AssetTreeNode& child : node.children) {
+        if (child.isFolder) {
+            column = 0;
+            drewFolder = true;
+            DrawAssetGridNode(child);
+            continue;
+        }
+        if (node.path.empty() && drewFolder && !drewRootHeader) {
+            // ルート直下のファイルにも見出しを付けて区切る。
+            ImGui::SeparatorText("assets");
+            drewRootHeader = true;
+            column = 0;
+        }
+        if (column > 0) {
+            ImGui::SameLine(0.0f, spacing);
+        }
+        DrawAssetTile(child, tileWidth, tileHeight, imageBoxSize);
+        ++column;
+        if (column >= columns) {
+            column = 0;
+        }
+    }
+}
+
+void EditorScene::DrawAssetTile(const AssetTreeNode& node, float tileWidth, float tileHeight,
+                                float imageBoxSize) {
+    ImGui::PushID(node.path.c_str());
+    const bool selected = node.path == m_selectedAssetPath;
+    if (ImGui::InvisibleButton("##AssetTile", {tileWidth, tileHeight})) {
+        m_selectedAssetPath = node.path;
+    }
+    const ImVec2 tileMin = ImGui::GetItemRectMin();
+    const ImVec2 tileMax = ImGui::GetItemRectMax();
+    const bool hovered = ImGui::IsItemHovered();
+
+    ImDrawList* drawList = ImGui::GetWindowDrawList();
+    const ImU32 background = selected ? IM_COL32(38, 74, 120, 255)
+                                      : (hovered ? IM_COL32(48, 52, 62, 255)
+                                                 : IM_COL32(32, 35, 42, 255));
+    drawList->AddRectFilled(tileMin, tileMax, background, 4.0f);
+    drawList->AddRect(tileMin, tileMax, IM_COL32(80, 86, 100, 255), 4.0f);
+
+    const ImVec2 imageMin{tileMin.x + (tileWidth - imageBoxSize) * 0.5f, tileMin.y + 6.0f};
+    std::uint32_t thumbWidth = 0;
+    std::uint32_t thumbHeight = 0;
+    bool thumbHasAlpha = false;
+    ID3D11ShaderResourceView* view =
+        GetOrRequestThumbnailView(node, thumbWidth, thumbHeight, thumbHasAlpha);
+    if (view != nullptr) {
+        DrawThumbnailImage(drawList, view, thumbWidth, thumbHeight, imageMin, imageBoxSize,
+                           thumbHasAlpha);
+    } else {
+        const auto stampIt = m_assetStamps.find(node.path);
+        const bool pending = stampIt != m_assetStamps.end() &&
+                             m_thumbnailQueue.IsPending(node.path, stampIt->second);
+        DrawKindBadge(drawList, node.kind, imageMin, imageBoxSize, pending);
+    }
+
+    const float textY = imageMin.y + imageBoxSize + 4.0f;
+    const std::string displayName = TruncateTextToWidth(node.name, tileWidth - 8.0f);
+    const ImVec2 nameSize = ImGui::CalcTextSize(displayName.c_str());
+    drawList->AddText({tileMin.x + (tileWidth - nameSize.x) * 0.5f, textY},
+                      IM_COL32(230, 233, 240, 255), displayName.c_str());
+    const char* kindLabel = AssetKindLabel(node.kind);
+    const ImVec2 kindSize = ImGui::CalcTextSize(kindLabel);
+    drawList->AddText({tileMin.x + (tileWidth - kindSize.x) * 0.5f,
+                       textY + ImGui::GetTextLineHeight()},
+                      ImGui::GetColorU32(AssetKindColor(node.kind)), kindLabel);
+
+    HandleAssetItemInteraction(node);
     ImGui::PopID();
+}
+
+ID3D11ShaderResourceView* EditorScene::GetOrRequestThumbnailView(const AssetTreeNode& node,
+                                                                  std::uint32_t& outWidth,
+                                                                  std::uint32_t& outHeight,
+                                                                  bool& outHasAlpha) {
+    outWidth = 0;
+    outHeight = 0;
+    outHasAlpha = false;
+    if (!AssetHasThumbnail(node.kind)) {
+        return nullptr;
+    }
+    const auto stampIt = m_assetStamps.find(node.path);
+    if (stampIt == m_assetStamps.end()) {
+        return nullptr;
+    }
+    const auto thumbIt = m_thumbnails.find(node.path);
+    if (thumbIt != m_thumbnails.end() && m_thumbnailQueue.IsReady(node.path, stampIt->second)) {
+        outWidth = thumbIt->second.width;
+        outHeight = thumbIt->second.height;
+        outHasAlpha = thumbIt->second.hasAlpha;
+        return thumbIt->second.useModelTarget
+                   ? thumbIt->second.modelTarget.shaderResourceView.Get()
+                   : thumbIt->second.texture.GetView();
+    }
+    m_thumbnailQueue.Request(node.path, stampIt->second);
+    return nullptr;
+}
+
+void EditorScene::ProcessThumbnailQueue() {
+    constexpr int kMaxGenerationsPerFrame = 2;
+    bool generatedModel = false;
+    for (int generated = 0; generated < kMaxGenerationsPerFrame; ++generated) {
+        const std::optional<ThumbnailRequest> request = m_thumbnailQueue.TakeNext();
+        if (!request) {
+            break;
+        }
+        AssetThumbnail thumbnail;
+        const bool succeeded = GenerateThumbnail(request->path, thumbnail);
+        const auto stampIt = m_assetStamps.find(request->path);
+        const ThumbnailFileStamp currentStamp =
+            stampIt != m_assetStamps.end() ? stampIt->second : ThumbnailFileStamp{};
+        if (m_thumbnailQueue.Complete(request->path, request->stamp, succeeded, currentStamp) &&
+            succeeded) {
+            m_thumbnails[request->path] = std::move(thumbnail);
+        }
+        if (ClassifyAssetPath(request->path) == AssetKind::Model) {
+            generatedModel = true;
+            break; // モデル生成は重いため1フレームに1件まで
+        }
+    }
+    if (generatedModel) {
+        // サムネイル描画で切り替えた出力先をバックバッファへ戻す。
+        m_engine->GetGraphics().BindBackBuffer();
+    }
+}
+
+bool EditorScene::GenerateThumbnail(const std::string& relativePath, AssetThumbnail& out) {
+    namespace fs = std::filesystem;
+    constexpr std::uint32_t kThumbnailTextureSize = 128;
+    const AssetKind kind = ClassifyAssetPath(relativePath);
+    const fs::path fullPath = fs::path(GetProjectDirectory()) /
+                              fs::path(std::u8string(relativePath.begin(), relativePath.end()));
+    Graphics::GraphicsDevice& graphics = m_engine->GetGraphics();
+
+    if (kind == AssetKind::Texture) {
+        if (!out.texture.LoadThumbnailFromFile(graphics.GetDevice(), fullPath.wstring(),
+                                               kThumbnailTextureSize)) {
+            return false;
+        }
+        out.width = out.texture.GetWidth();
+        out.height = out.texture.GetHeight();
+        out.hasAlpha = out.texture.HasAlpha();
+        return out.texture.GetView() != nullptr;
+    }
+    if (kind == AssetKind::Font) {
+        Engine::Font font;
+        if (!font.LoadFromFile(fullPath)) {
+            return false;
+        }
+        std::vector<std::uint8_t> pixels;
+        if (!font.RenderTextPixels("Aa\xE3\x81\x82", kThumbnailTextureSize, kThumbnailTextureSize,
+                                   {0.16f, 0.18f, 0.22f, 1.0f}, {0.95f, 0.96f, 0.98f, 1.0f},
+                                   pixels)) {
+            return false;
+        }
+        if (!out.texture.CreateFromPixels(graphics.GetDevice(), pixels.data(),
+                                          kThumbnailTextureSize, kThumbnailTextureSize)) {
+            return false;
+        }
+        out.width = kThumbnailTextureSize;
+        out.height = kThumbnailTextureSize;
+        out.hasAlpha = false;
+        return true;
+    }
+    if (kind == AssetKind::Model) {
+        if (!graphics.CreateRenderTarget(out.modelTarget, kThumbnailTextureSize,
+                                         kThumbnailTextureSize)) {
+            return false;
+        }
+        if (!m_sceneRenderer.RenderModelThumbnail(relativePath, out.modelTarget)) {
+            return false;
+        }
+        out.useModelTarget = true;
+        out.width = kThumbnailTextureSize;
+        out.height = kThumbnailTextureSize;
+        out.hasAlpha = false;
+        return out.modelTarget.shaderResourceView != nullptr;
+    }
+    return false;
 }
 
 void EditorScene::DrawInspectorPanel() {
