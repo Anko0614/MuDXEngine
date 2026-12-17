@@ -1,8 +1,10 @@
 #include "EditorScene.h"
 
 #include "BuildAssetScan.h"
+#include "InspectorFields.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -1395,58 +1397,51 @@ void EditorScene::FrameUpdate(float deltaTime) {
 }
 
 void EditorScene::Undo() {
-    if (m_playing || m_undoStack.empty()) {
+    if (m_playing) {
         return;
     }
-    m_redoStack.push_back(m_scene.Serialize());
-    const std::string json = m_undoStack.back();
-    m_undoStack.pop_back();
+    const std::string* target = m_undoHistory.UndoTarget();
+    if (!target) {
+        return;
+    }
+    const std::string current = m_scene.Serialize();
+    const std::string json = *target;
     if (m_scene.Deserialize(json)) {
-        m_lastEditJson = json;
+        m_undoHistory.ConfirmUndo(current);
         PruneSelection();
         Core::LogInfo("Editor: undo");
     }
 }
 
 void EditorScene::Redo() {
-    if (m_playing || m_redoStack.empty()) {
+    if (m_playing) {
         return;
     }
-    m_undoStack.push_back(m_scene.Serialize());
-    const std::string json = m_redoStack.back();
-    m_redoStack.pop_back();
+    const std::string* target = m_undoHistory.RedoTarget();
+    if (!target) {
+        return;
+    }
+    const std::string current = m_scene.Serialize();
+    const std::string json = *target;
     if (m_scene.Deserialize(json)) {
-        m_lastEditJson = json;
+        m_undoHistory.ConfirmRedo(current);
         PruneSelection();
         Core::LogInfo("Editor: redo");
     }
 }
 
 void EditorScene::CommitUndoIfChanged() {
-    if (m_playing) {
-        return;
-    }
     // ドラッグ中（Inspectorの数値ドラッグ、ギズモ操作、文字入力）は確定を待つ。
-    // 離した時点で1回だけ履歴に積むことで、1操作=1Undoになる。
-    if (ImGui::IsAnyItemActive() || ImGuizmo::IsUsingAny()) {
+    // 離した時点で1回だけ履歴に積むことで、1操作=1Undoになる
+    // （集約規則はUndoHistory::CommitIfChanged。操作中はシリアライズも省く）。
+    if (m_playing || ImGui::IsAnyItemActive() || ImGuizmo::IsUsingAny()) {
         return;
     }
-    const std::string current = m_scene.Serialize();
-    if (current == m_lastEditJson) {
-        return;
-    }
-    m_undoStack.push_back(m_lastEditJson);
-    if (m_undoStack.size() > 100) {
-        m_undoStack.erase(m_undoStack.begin());
-    }
-    m_redoStack.clear();
-    m_lastEditJson = current;
+    m_undoHistory.CommitIfChanged(false, false, m_scene.Serialize());
 }
 
 void EditorScene::ResetUndoHistory() {
-    m_undoStack.clear();
-    m_redoStack.clear();
-    m_lastEditJson = m_scene.Serialize();
+    m_undoHistory.Reset(m_scene.Serialize());
     // シーンが切り替わったらHierarchyの検索と開閉状態も初期化する
     // （Inspectorの欄の開閉は種別ごとの好みとして維持する）。
     m_hierarchySearchBuffer[0] = '\0';
@@ -1914,7 +1909,7 @@ void EditorScene::BuildGame() {
 void EditorScene::StartPlay() {
     namespace fs = std::filesystem;
     m_playSnapshot = m_scene.Serialize();
-    m_lastEditJson = m_playSnapshot;
+    m_undoHistory.SetLastCommitted(m_playSnapshot);
     m_playing = true;
     // 現在のシーンの相対パスを覚えておく（Scene.Reload と遷移の基準）。
     m_playScenePath.clear();
@@ -1958,7 +1953,7 @@ void EditorScene::StopPlay() {
     m_scene.Deserialize(m_playSnapshot);
     m_particleSystem.Reset(); // Play中の粒子状態を編集プレビューに持ち越さない。
     m_animationSystem.Reset();
-    m_lastEditJson = m_playSnapshot;
+    m_undoHistory.SetLastCommitted(m_playSnapshot);
     m_playing = false;
     // 一時停止中にStopしても正しく復元され、次回Playへ状態を持ち越さない。
     m_paused = false;
@@ -2038,13 +2033,9 @@ void EditorScene::CopySelectionToEditScene() {
         return;
     }
     // 書き戻し前の編集シーンをUndo履歴へ積む（Stop後のCtrl+Zで戻せる）。
-    m_undoStack.push_back(m_playSnapshot);
-    if (m_undoStack.size() > 100) {
-        m_undoStack.erase(m_undoStack.begin());
-    }
-    m_redoStack.clear();
+    m_undoHistory.PushSnapshot(m_playSnapshot);
     m_playSnapshot = copiedJson;
-    m_lastEditJson = m_playSnapshot;
+    m_undoHistory.SetLastCommitted(m_playSnapshot);
     Core::LogInfo("Editor: copied " + std::to_string(result.copied) +
                   " entit(ies) to the edit scene");
 }
@@ -2961,11 +2952,11 @@ void EditorScene::DrawMenuBar() {
             };
             ImGui::BeginDisabled(m_playing);
             if (ImGui::MenuItem("Undo", labelOrNull(undoShortcut), false,
-                                !m_undoStack.empty())) {
+                                m_undoHistory.CanUndo())) {
                 Undo();
             }
             if (ImGui::MenuItem("Redo", labelOrNull(redoShortcut), false,
-                                !m_redoStack.empty())) {
+                                m_undoHistory.CanRedo())) {
                 Redo();
             }
             ImGui::Separator();
@@ -4329,9 +4320,30 @@ void EditorScene::DrawInspectorPanel() {
         if (DrawInspectorSection(InspectorSection::Transform, "Transform", false,
                                  removeTransform)) {
             // 主選択の値を表示し、変化分（デルタ）を全ルートへ適用する。
+            // ルート間で食い違う成分は "-" 表示（MixedValue）にする。
+            const auto componentsMixed = [&](const auto& getComponent) {
+                std::array<bool, 3> mixed = {false, false, false};
+                for (std::uint32_t id : roots) {
+                    if (const Engine::Entity* target = m_scene.FindEntity(id)) {
+                        const Core::Vec3 value = getComponent(target->transform);
+                        const Core::Vec3 primary = getComponent(entity->transform);
+                        mixed[0] = mixed[0] || std::abs(value.x - primary.x) > 1e-6f;
+                        mixed[1] = mixed[1] || std::abs(value.y - primary.y) > 1e-6f;
+                        mixed[2] = mixed[2] || std::abs(value.z - primary.z) > 1e-6f;
+                    }
+                }
+                return mixed;
+            };
+            const std::array<bool, 3> positionMixed =
+                componentsMixed([](const Engine::TransformComponent& t) { return t.position; });
+            const std::array<bool, 3> rotationMixed =
+                componentsMixed([](const Engine::TransformComponent& t) { return t.rotation; });
+            const std::array<bool, 3> scaleMixed =
+                componentsMixed([](const Engine::TransformComponent& t) { return t.scale; });
             float position[3] = {entity->transform.position.x, entity->transform.position.y,
                                  entity->transform.position.z};
-            if (ImGui::DragFloat3("Position", position, 0.05f)) {
+            if (DragFloat3MixedField("Position", position, positionMixed, 0.05f, 0.0f,
+                                     0.0f)) {
                 const Core::Vec3 delta{position[0] - entity->transform.position.x,
                                        position[1] - entity->transform.position.y,
                                        position[2] - entity->transform.position.z};
@@ -4344,7 +4356,8 @@ void EditorScene::DrawInspectorPanel() {
             float rotationDeg[3] = {entity->transform.rotation.x * kRadToDeg,
                                     entity->transform.rotation.y * kRadToDeg,
                                     entity->transform.rotation.z * kRadToDeg};
-            if (ImGui::DragFloat3("Rotation", rotationDeg, 0.5f)) {
+            if (DragFloat3MixedField("Rotation", rotationDeg, rotationMixed, 0.5f, 0.0f,
+                                     0.0f)) {
                 const Core::Vec3 delta{rotationDeg[0] * kDegToRad - entity->transform.rotation.x,
                                        rotationDeg[1] * kDegToRad - entity->transform.rotation.y,
                                        rotationDeg[2] * kDegToRad - entity->transform.rotation.z};
@@ -4356,7 +4369,7 @@ void EditorScene::DrawInspectorPanel() {
             }
             float scale[3] = {entity->transform.scale.x, entity->transform.scale.y,
                               entity->transform.scale.z};
-            if (ImGui::DragFloat3("Scale", scale, 0.02f, 0.01f, 100.0f)) {
+            if (DragFloat3MixedField("Scale", scale, scaleMixed, 0.02f, 0.01f, 100.0f)) {
                 // スケールは比率で適用する（主選択の現在値が基準）。
                 const auto ratio = [](float next, float current) {
                     return std::abs(current) > 1e-6f ? next / current : 1.0f;
@@ -4509,16 +4522,16 @@ void EditorScene::DrawInspectorPanel() {
     // Transform。
     bool removeTransform = false; // Transformは外せないため使わない
     if (DrawInspectorSection(InspectorSection::Transform, "Transform", false, removeTransform)) {
-        ImGui::DragFloat3("Position", &entity->transform.position.x, 0.05f);
+        DragFloat3Field("Position", &entity->transform.position.x, 0.05f);
         float rotationDeg[3] = {entity->transform.rotation.x * kRadToDeg,
                                 entity->transform.rotation.y * kRadToDeg,
                                 entity->transform.rotation.z * kRadToDeg};
-        if (ImGui::DragFloat3("Rotation", rotationDeg, 0.5f)) {
+        if (DragFloat3Field("Rotation", rotationDeg, 0.5f)) {
             entity->transform.rotation = {rotationDeg[0] * kDegToRad,
                                           rotationDeg[1] * kDegToRad,
                                           rotationDeg[2] * kDegToRad};
         }
-        ImGui::DragFloat3("Scale", &entity->transform.scale.x, 0.02f, 0.01f, 100.0f);
+        DragFloat3Field("Scale", &entity->transform.scale.x, 0.02f, 0.01f, 100.0f);
     }
 
     // MeshRenderer。
@@ -4600,7 +4613,7 @@ void EditorScene::DrawInspectorPanel() {
                     }
                 }
             }
-            ImGui::DragFloat("UV Repeat", &entity->meshRenderer->uvRepeat, 0.1f, 0.1f, 50.0f);
+            DragFloatField("UV Repeat", &entity->meshRenderer->uvRepeat, 0.1f, 0.1f, 50.0f);
             // マテリアルの上書き（-1: モデル側の値を使う）。
             {
                 bool useModelMaterial = entity->meshRenderer->materialRoughness < 0.0f &&
@@ -4610,9 +4623,9 @@ void EditorScene::DrawInspectorPanel() {
                     entity->meshRenderer->materialMetallic = useModelMaterial ? -1.0f : 0.0f;
                 }
                 if (!useModelMaterial) {
-                    ImGui::SliderFloat("Roughness", &entity->meshRenderer->materialRoughness,
+                    SliderFloatField("Roughness", &entity->meshRenderer->materialRoughness,
                                        0.0f, 1.0f);
-                    ImGui::SliderFloat("Metallic", &entity->meshRenderer->materialMetallic, 0.0f,
+                    SliderFloatField("Metallic", &entity->meshRenderer->materialMetallic, 0.0f,
                                        1.0f);
                 }
             }
@@ -4659,11 +4672,11 @@ void EditorScene::DrawInspectorPanel() {
                 }
             }
             ImGui::ColorEdit4("Color", &entity->spriteRenderer->color.r);
-            ImGui::DragFloat2("Size", &entity->spriteRenderer->size.x, 0.05f, 0.01f, 100.0f);
+            DragFloat2Field("Size", &entity->spriteRenderer->size.x, 0.05f, 0.01f, 100.0f);
             ImGui::Checkbox("Flip X", &entity->spriteRenderer->flipX);
             ImGui::SameLine();
             ImGui::Checkbox("Flip Y", &entity->spriteRenderer->flipY);
-            ImGui::DragInt("Sorting Order", &entity->spriteRenderer->sortingOrder, 1.0f, -100, 100);
+            DragIntField("Sorting Order", &entity->spriteRenderer->sortingOrder, 1.0f, -100, 100);
         }
         if (removeSpriteRenderer) {
             entity->spriteRenderer.reset();
@@ -4713,7 +4726,7 @@ void EditorScene::DrawInspectorPanel() {
                     entity->textRenderer->fontPath.clear();
                 }
             }
-            ImGui::DragFloat("Size", &entity->textRenderer->size, 0.02f, 0.01f, 100.0f);
+            DragFloatField("Size", &entity->textRenderer->size, 0.02f, 0.01f, 100.0f);
             ImGui::ColorEdit4("Color", &entity->textRenderer->color.r);
             const char* alignments[] = {"Left", "Center", "Right"};
             int alignmentIndex = static_cast<int>(entity->textRenderer->alignment);
@@ -4721,7 +4734,7 @@ void EditorScene::DrawInspectorPanel() {
                 entity->textRenderer->alignment =
                     static_cast<Engine::TextAlignment>(alignmentIndex);
             }
-            ImGui::DragInt("Sorting Order", &entity->textRenderer->sortingOrder, 1.0f, -100, 100);
+            DragIntField("Sorting Order", &entity->textRenderer->sortingOrder, 1.0f, -100, 100);
         }
         if (removeTextRenderer) {
             entity->textRenderer.reset();
@@ -4766,9 +4779,9 @@ void EditorScene::DrawInspectorPanel() {
             ImGui::SameLine();
             ImGui::TextUnformatted("Clip");
             const bool volumeChanged =
-                ImGui::DragFloat("Volume", &entity->audioSource->volume, 0.01f, 0.0f, 4.0f);
+                SliderFloatField("Volume", &entity->audioSource->volume, 0.0f, 1.0f);
             const bool pitchChanged =
-                ImGui::DragFloat("Pitch", &entity->audioSource->pitch, 0.01f, 0.25f, 4.0f);
+                SliderFloatField("Pitch", &entity->audioSource->pitch, 0.0f, 2.0f);
             if (m_playing && (volumeChanged || pitchChanged)) {
                 // 再生中のシーン音源へ即時反映する。
                 m_engine->GetAudio().SetSceneSourceParameters(
@@ -4838,21 +4851,21 @@ void EditorScene::DrawInspectorPanel() {
                     emitter.texturePath.clear();
                 }
             }
-            ImGui::DragInt("Max Particles", &emitter.maxParticles, 1.0f, 1, 10000);
-            ImGui::DragFloat("Emission Rate", &emitter.emissionRate, 0.5f, 0.0f, 10000.0f);
-            ImGui::DragInt("Burst Count", &emitter.burstCount, 1.0f, 0, 10000);
-            ImGui::DragFloat("Lifetime Min", &emitter.lifetimeMin, 0.02f, 0.01f, 100.0f);
-            ImGui::DragFloat("Lifetime Max", &emitter.lifetimeMax, 0.02f, 0.01f, 100.0f);
-            ImGui::DragFloat("Speed Min", &emitter.speedMin, 0.05f, 0.0f, 1000.0f);
-            ImGui::DragFloat("Speed Max", &emitter.speedMax, 0.05f, 0.0f, 1000.0f);
-            ImGui::DragFloat3("Direction", &emitter.direction.x, 0.05f);
-            ImGui::DragFloat("Spread Angle", &emitter.spreadAngle, 1.0f, 0.0f, 180.0f);
-            ImGui::DragFloat3("Gravity", &emitter.gravity.x, 0.05f);
-            ImGui::DragFloat("Start Size", &emitter.startSize, 0.01f, 0.0f, 100.0f);
-            ImGui::DragFloat("End Size", &emitter.endSize, 0.01f, 0.0f, 100.0f);
+            DragIntField("Max Particles", &emitter.maxParticles, 1.0f, 1, 10000);
+            DragFloatField("Emission Rate", &emitter.emissionRate, 0.5f, 0.0f, 10000.0f);
+            DragIntField("Burst Count", &emitter.burstCount, 1.0f, 0, 10000);
+            DragFloatField("Lifetime Min", &emitter.lifetimeMin, 0.02f, 0.01f, 100.0f);
+            DragFloatField("Lifetime Max", &emitter.lifetimeMax, 0.02f, 0.01f, 100.0f);
+            DragFloatField("Speed Min", &emitter.speedMin, 0.05f, 0.0f, 1000.0f);
+            DragFloatField("Speed Max", &emitter.speedMax, 0.05f, 0.0f, 1000.0f);
+            DragFloat3Field("Direction", &emitter.direction.x, 0.05f);
+            SliderFloatField("Spread Angle", &emitter.spreadAngle, 0.0f, 180.0f);
+            DragFloat3Field("Gravity", &emitter.gravity.x, 0.05f);
+            DragFloatField("Start Size", &emitter.startSize, 0.01f, 0.0f, 100.0f);
+            DragFloatField("End Size", &emitter.endSize, 0.01f, 0.0f, 100.0f);
             ImGui::ColorEdit4("Start Color", &emitter.startColor.r);
             ImGui::ColorEdit4("End Color", &emitter.endColor.r);
-            ImGui::DragFloat("Rotation Speed", &emitter.rotationSpeed, 1.0f, -3600.0f, 3600.0f);
+            DragFloatField("Rotation Speed", &emitter.rotationSpeed, 1.0f, -3600.0f, 3600.0f);
             ImGui::Checkbox("Loop", &emitter.loop);
             ImGui::SameLine();
             ImGui::Checkbox("Play On Start", &emitter.playOnStart);
@@ -4863,7 +4876,7 @@ void EditorScene::DrawInspectorPanel() {
             if (ImGui::Combo("Blend Mode", &blendIndex, blendModes, 2)) {
                 emitter.blendMode = static_cast<Engine::ParticleBlendMode>(blendIndex);
             }
-            ImGui::DragInt("Sorting Order", &emitter.sortingOrder, 1.0f, -100, 100);
+            DragIntField("Sorting Order", &emitter.sortingOrder, 1.0f, -100, 100);
             if (ImGui::Button("Emit Burst")) {
                 m_particleSystem.Emit(m_scene, entity->id,
                                       emitter.burstCount > 0 ? emitter.burstCount : 20);
@@ -4883,7 +4896,7 @@ void EditorScene::DrawInspectorPanel() {
             Engine::AnimatorComponent& animator = *entity->animator;
             ImGui::Checkbox("Idle (Breathing / Head Sway)", &animator.idleEnabled);
             ImGui::Checkbox("Blink (eye_close)", &animator.blinkEnabled);
-            ImGui::DragFloat("Speed", &animator.speed, 0.02f, 0.0f, 10.0f);
+            SliderFloatField("Speed", &animator.speed, 0.0f, 2.0f);
             {
                 const std::string motionLabel = animator.motionPath.empty()
                                                     ? "(Drop .fbx / Click to select)"
@@ -5040,7 +5053,7 @@ void EditorScene::DrawInspectorPanel() {
                 ImGui::SameLine();
                 if (parameter.type == Engine::AnimatorParameterType::Float) {
                     ImGui::SetNextItemWidth(80.0f);
-                    ImGui::DragFloat("##ParamDefault", &parameter.defaultFloat, 0.05f);
+                    DragFloatField("##ParamDefault", &parameter.defaultFloat, 0.05f);
                 } else if (parameter.type == Engine::AnimatorParameterType::Bool) {
                     ImGui::Checkbox("##ParamDefault", &parameter.defaultBool);
                 }
@@ -5094,7 +5107,7 @@ void EditorScene::DrawInspectorPanel() {
                     if (parameter.type == Engine::AnimatorParameterType::Float) {
                         float value = m_animationSystem.GetAnimatorFloat(entity->id,
                                                                         parameter.name);
-                        if (ImGui::DragFloat(parameter.name.c_str(), &value, 0.02f)) {
+                        if (DragFloatField(parameter.name.c_str(), &value, 0.02f)) {
                             m_animationSystem.SetAnimatorFloat(entity->id, parameter.name,
                                                                value);
                         }
@@ -5195,7 +5208,7 @@ void EditorScene::DrawInspectorPanel() {
                         ImGui::EndCombo();
                     }
                 }
-                ImGui::DragFloat("State Speed", &state.speed, 0.02f, 0.0f, 10.0f);
+                SliderFloatField("State Speed", &state.speed, 0.0f, 2.0f);
                 ImGui::Checkbox("State Loop", &state.loop);
                 {
                     // ステートごとのルートモーション上書き（既定はAnimator設定）。
@@ -5310,9 +5323,9 @@ void EditorScene::DrawInspectorPanel() {
                 ImGui::EndDisabled();
                 ImGui::Checkbox("Has Exit Time", &transition.hasExitTime);
                 if (transition.hasExitTime) {
-                    ImGui::DragFloat("Exit Time", &transition.exitTime, 0.01f, 0.0f, 1.0f);
+                    SliderFloatField("Exit Time", &transition.exitTime, 0.0f, 1.0f);
                 }
-                ImGui::DragFloat("Transition Duration", &transition.transitionDuration, 0.01f,
+                SliderFloatField("Transition Duration", &transition.transitionDuration,
                                  0.0f, 5.0f);
                 ImGui::Checkbox("Can Interrupt", &transition.canInterrupt);
                 int removeCondition = -1;
@@ -5343,7 +5356,7 @@ void EditorScene::DrawInspectorPanel() {
                         condition.kind == Engine::TransitionConditionKind::FloatLess) {
                         ImGui::SameLine();
                         ImGui::SetNextItemWidth(80.0f);
-                        ImGui::DragFloat("##CondThreshold", &condition.threshold, 0.05f);
+                        DragFloatField("##CondThreshold", &condition.threshold, 0.05f);
                     }
                     ImGui::SameLine();
                     ImGui::BeginDisabled(m_playing);
@@ -5454,10 +5467,10 @@ void EditorScene::DrawInspectorPanel() {
                     removeChain = static_cast<int>(i);
                 }
                 ImGui::EndDisabled();
-                ImGui::DragFloat("Stiffness", &chain.stiffness, 0.01f, 0.0f, 1.0f);
-                ImGui::DragFloat("Damping", &chain.damping, 0.01f, 0.0f, 1.0f);
-                ImGui::DragFloat("Gravity Scale", &chain.gravityScale, 0.05f, -5.0f, 5.0f);
-                ImGui::DragFloat("Radius", &chain.radius, 0.005f, 0.0f, 1.0f);
+                SliderFloatField("Stiffness", &chain.stiffness, 0.0f, 1.0f);
+                SliderFloatField("Damping", &chain.damping, 0.0f, 1.0f);
+                SliderFloatField("Gravity Scale", &chain.gravityScale, -2.0f, 2.0f);
+                DragFloatField("Radius", &chain.radius, 0.005f, 0.0f, 1.0f);
                 ImGui::Separator();
                 ImGui::PopID();
             }
@@ -5486,8 +5499,8 @@ void EditorScene::DrawInspectorPanel() {
                     removeCollider = static_cast<int>(i);
                 }
                 ImGui::EndDisabled();
-                ImGui::DragFloat("Collider Radius", &collider.radius, 0.01f, 0.0f, 5.0f);
-                ImGui::DragFloat3("Collider Offset", &collider.offset.x, 0.01f);
+                DragFloatField("Collider Radius", &collider.radius, 0.01f, 0.0f, 5.0f);
+                DragFloat3Field("Collider Offset", &collider.offset.x, 0.01f);
                 ImGui::Separator();
                 ImGui::PopID();
             }
@@ -5530,26 +5543,26 @@ void EditorScene::DrawInspectorPanel() {
             ImGui::Checkbox("Look At Enabled", &animator.lookAtEnabled);
             if (animator.lookAtEnabled) {
                 entityCombo("Look At Target", animator.lookAtTargetName);
-                ImGui::DragFloat("Look At Weight", &animator.lookAtWeight, 0.01f, 0.0f, 1.0f);
-                ImGui::DragFloat("Chest Weight", &animator.lookAtChestWeight, 0.01f, 0.0f,
+                SliderFloatField("Look At Weight", &animator.lookAtWeight, 0.0f, 1.0f);
+                SliderFloatField("Chest Weight", &animator.lookAtChestWeight, 0.0f,
                                  1.0f);
-                ImGui::DragFloat("Neck Weight", &animator.lookAtNeckWeight, 0.01f, 0.0f, 1.0f);
-                ImGui::DragFloat("Head Weight", &animator.lookAtHeadWeight, 0.01f, 0.0f, 1.0f);
-                ImGui::DragFloat("Max Angle (deg)", &animator.lookAtMaxAngle, 1.0f, 0.0f,
+                SliderFloatField("Neck Weight", &animator.lookAtNeckWeight, 0.0f, 1.0f);
+                SliderFloatField("Head Weight", &animator.lookAtHeadWeight, 0.0f, 1.0f);
+                SliderFloatField("Max Angle (deg)", &animator.lookAtMaxAngle, 0.0f,
                                  180.0f);
-                ImGui::DragFloat("Look At Smooth Time (0=instant)",
-                                 &animator.lookAtSmoothTime, 0.01f, 0.0f, 2.0f);
+                SliderFloatField("Look At Smooth Time (0=instant)",
+                                 &animator.lookAtSmoothTime, 0.0f, 2.0f);
             }
             ImGui::Checkbox("Foot IK Enabled", &animator.footIkEnabled);
             if (animator.footIkEnabled) {
-                ImGui::DragFloat("Foot Ray Length", &animator.footRayLength, 0.05f, 0.0f,
+                DragFloatField("Foot Ray Length", &animator.footRayLength, 0.05f, 0.0f,
                                  100.0f);
-                ImGui::DragFloat("Foot Height Offset (0=auto)", &animator.footHeightOffset,
+                DragFloatField("Foot Height Offset (0=auto)", &animator.footHeightOffset,
                                  0.005f, 0.0f, 2.0f);
                 ImGui::Checkbox("Pelvis Adjust", &animator.footPelvisAdjust);
-                ImGui::DragFloat("Plant Height", &animator.footPlantHeight, 0.005f, 0.0f,
+                DragFloatField("Plant Height", &animator.footPlantHeight, 0.005f, 0.0f,
                                  2.0f);
-                ImGui::DragFloat("Plant Speed", &animator.footPlantSpeed, 0.05f, 0.0f,
+                DragFloatField("Plant Speed", &animator.footPlantSpeed, 0.05f, 0.0f,
                                  20.0f);
             }
             ImGui::TextUnformatted("IK Chains");
@@ -5571,7 +5584,7 @@ void EditorScene::DrawInspectorPanel() {
                 boneCombo("End Bone", chain.endBoneName);
                 ImGui::EndDisabled();
                 entityCombo("Target", chain.targetName);
-                ImGui::DragFloat("Weight", &chain.weight, 0.01f, 0.0f, 1.0f);
+                SliderFloatField("Weight", &chain.weight, 0.0f, 1.0f);
                 ImGui::Separator();
                 ImGui::PopID();
             }
@@ -5612,13 +5625,13 @@ void EditorScene::DrawInspectorPanel() {
         bool removeLight = false;
         if (DrawInspectorSection(InspectorSection::Light, "Light", true, removeLight)) {
             ImGui::ColorEdit3("Light Color", &entity->light->color.r);
-            ImGui::DragFloat("Intensity", &entity->light->intensity, 0.02f, 0.0f, 5.0f);
-            ImGui::DragFloat("Ambient Strength", &entity->light->ambientStrength, 0.02f, 0.0f,
-                             3.0f);
+            SliderFloatField("Intensity", &entity->light->intensity, 0.0f, 10.0f);
+            SliderFloatField("Ambient Strength", &entity->light->ambientStrength, 0.0f,
+                             2.0f);
             ImGui::Checkbox("Cast Shadow", &entity->light->castShadow);
             if (entity->light->castShadow) {
-                ImGui::SliderFloat("Shadow Strength", &entity->light->shadowStrength, 0.0f, 1.0f);
-                ImGui::DragFloat("Shadow Distance", &entity->light->shadowDistance, 0.5f, 1.0f,
+                SliderFloatField("Shadow Strength", &entity->light->shadowStrength, 0.0f, 1.0f);
+                DragFloatField("Shadow Distance", &entity->light->shadowDistance, 0.5f, 1.0f,
                                  500.0f);
                 static const int kShadowMapSizes[] = {1024, 2048, 4096};
                 static const char* kShadowMapSizeLabels[] = {"1024", "2048", "4096"};
@@ -5648,10 +5661,10 @@ void EditorScene::DrawInspectorPanel() {
         if (DrawInspectorSection(InspectorSection::Camera, "Camera", true, removeCamera)) {
             ImGui::Checkbox("Orthographic (2D)", &entity->camera->orthographic);
             if (entity->camera->orthographic) {
-                ImGui::SliderFloat("Ortho Size", &entity->camera->orthoHalfHeight, 0.5f, 50.0f);
+                SliderFloatField("Ortho Size", &entity->camera->orthoHalfHeight, 0.5f, 50.0f);
             } else {
                 float fovDeg = entity->camera->fovY * kRadToDeg;
-                if (ImGui::SliderFloat("FOV", &fovDeg, 20.0f, 120.0f)) {
+                if (SliderFloatField("FOV", &fovDeg, 20.0f, 120.0f)) {
                     entity->camera->fovY = fovDeg * kDegToRad;
                 }
             }
@@ -5691,7 +5704,7 @@ void EditorScene::DrawInspectorPanel() {
     if (entity->rotator) {
         bool removeRotator = false;
         if (DrawInspectorSection(InspectorSection::Rotator, "Rotator", true, removeRotator)) {
-            ImGui::DragFloat3("Degrees Per Second", &entity->rotator->degreesPerSecond.x, 1.0f);
+            DragFloat3Field("Degrees Per Second", &entity->rotator->degreesPerSecond.x, 1.0f);
         }
         if (removeRotator) {
             entity->rotator.reset();
@@ -5717,11 +5730,11 @@ void EditorScene::DrawInspectorPanel() {
                 ImGui::EndCombo();
             }
             if (entity->collider->shape == Engine::ColliderShape::Sphere) {
-                ImGui::DragFloat("Radius", &entity->collider->radius, 0.02f, 0.01f, 100.0f);
+                DragFloatField("Radius", &entity->collider->radius, 0.02f, 0.01f, 100.0f);
             } else {
-                ImGui::DragFloat3("Size", &entity->collider->size.x, 0.05f, 0.01f, 100.0f);
+                DragFloat3Field("Size", &entity->collider->size.x, 0.05f, 0.01f, 100.0f);
             }
-            ImGui::DragFloat3("Offset", &entity->collider->offset.x, 0.05f);
+            DragFloat3Field("Offset", &entity->collider->offset.x, 0.05f);
             ImGui::Checkbox("Is Trigger", &entity->collider->isTrigger);
         }
         if (removeCollider) {
@@ -5735,9 +5748,9 @@ void EditorScene::DrawInspectorPanel() {
     if (entity->rigidbody) {
         bool removeRigidbody = false;
         if (DrawInspectorSection(InspectorSection::Rigidbody, "Rigidbody", true, removeRigidbody)) {
-            ImGui::DragFloat3("Velocity", &entity->rigidbody->velocity.x, 0.1f);
+            DragFloat3Field("Velocity", &entity->rigidbody->velocity.x, 0.1f);
             ImGui::Checkbox("Use Gravity", &entity->rigidbody->useGravity);
-            ImGui::SliderFloat("Bounciness", &entity->rigidbody->bounciness, 0.0f, 1.0f);
+            SliderFloatField("Bounciness", &entity->rigidbody->bounciness, 0.0f, 1.0f);
         }
         if (removeRigidbody) {
             entity->rigidbody.reset();
@@ -6173,8 +6186,8 @@ void EditorScene::DrawProjectSettingsPopup() {
         if (ImGui::InputText("Project Name", nameBuffer, sizeof(nameBuffer))) {
             m_settingsName = nameBuffer;
         }
-        ImGui::InputInt("Window Width", &m_settingsWidth);
-        ImGui::InputInt("Window Height", &m_settingsHeight);
+        DragIntField("Window Width", &m_settingsWidth, 1.0f, 320, 7680);
+        DragIntField("Window Height", &m_settingsHeight, 1.0f, 320, 7680);
         m_settingsWidth = std::clamp(m_settingsWidth, 320, 7680);
         m_settingsHeight = std::clamp(m_settingsHeight, 320, 7680);
 

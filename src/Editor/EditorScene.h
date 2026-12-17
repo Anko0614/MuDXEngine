@@ -17,6 +17,7 @@
 #include "SelectionMath.h"
 #include "Shortcuts.h"
 #include "ThumbnailCache.h"
+#include "UndoHistory.h"
 
 #include "../Engine/Camera.h"
 #include "../Engine/Engine.h"
@@ -416,10 +417,8 @@ private:
     std::string m_playScenePath; // Play中の現在シーン（プロジェクト基準の相対パス）
     std::string m_playInitialScenePath; // Play開始時のシーン（書き戻しの対応付け用）
 
-    // Undo/Redo履歴（シーンJSONのスナップショット）。
-    std::vector<std::string> m_undoStack;
-    std::vector<std::string> m_redoStack;
-    std::string m_lastEditJson; // 最後に確定した編集状態
+    // Undo/Redo履歴（シーンJSONのスナップショット。集約規則はUndoHistory参照）。
+    UndoHistory m_undoHistory;
     std::string m_lastTitle;
 
     bool m_popupRequested = false;
