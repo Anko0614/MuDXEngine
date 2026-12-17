@@ -133,6 +133,15 @@ const std::vector<Particle>* ParticleSystem::GetParticles(std::uint32_t entityId
     return it == m_states.end() ? nullptr : &it->second.particles;
 }
 
+std::size_t ParticleSystem::GetTotalParticleCount() const {
+    std::size_t total = 0;
+    for (const auto& [entityId, state] : m_states) {
+        (void)entityId;
+        total += state.particles.size();
+    }
+    return total;
+}
+
 float ParticleSystem::EvaluateSize(const ParticleEmitterComponent& emitter,
                                    const Particle& particle) {
     const float t = particle.lifetime > 0.0f

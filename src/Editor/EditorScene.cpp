@@ -1330,6 +1330,8 @@ void EditorScene::RecallBookmarkSlot(int slot) {
 }
 
 void EditorScene::FrameUpdate(float deltaTime) {
+    // フレーム時間を統計表示用に記録する（実測値）。
+    m_frameStats.AddSample(deltaTime * 1000.0f);
     // アニメーションとパーティクルはシミュレーション時間で進める。
     // Play中は一時停止・コマ送り・時間倍率が効き（一時停止中は0、
     // コマ送り時は1ステップ分）、編集プレビューでは実時間で進める。
@@ -3131,6 +3133,7 @@ void EditorScene::BuildDefaultDockLayout(unsigned int dockspaceId) {
     ImGui::DockBuilderDockWindow("Viewport", centerId);
     ImGui::DockBuilderDockWindow("Project", projectId);
     ImGui::DockBuilderDockWindow("Console", consoleId);
+    ImGui::DockBuilderDockWindow("Scene Stats", consoleId);
     ImGui::DockBuilderFinish(dockspaceId);
 }
 
@@ -3447,6 +3450,10 @@ void EditorScene::DrawMenuBar() {
                 }
             }
             ImGui::EndDisabled();
+            ImGui::Separator();
+            if (ImGui::MenuItem("Scene Stats", nullptr, m_showSceneStats)) {
+                m_showSceneStats = !m_showSceneStats;
+            }
             ImGui::EndMenu();
         }
         ImGui::Separator();
@@ -6327,6 +6334,55 @@ void EditorScene::DrawInspectorPanel() {
     ExecutePendingPrefabAction();
 }
 
+void EditorScene::RefreshSceneStats() {
+    const auto meshResolver = [this](const Engine::Entity& entity,
+                                     Engine::MeshStatsInfo& out) {
+        return m_sceneRenderer.GetMeshStatsInfo(entity, out);
+    };
+    const auto textureResolver = [this](const std::string& path, bool modelTexture,
+                                        Engine::MeshTextureStatsRef& out) {
+        return m_sceneRenderer.GetTextureStatsInfo(path, modelTexture, out);
+    };
+    m_sceneStats = ComputeSceneStats(m_scene, meshResolver, textureResolver);
+    m_sceneStatsValid = true;
+}
+
+void EditorScene::DrawSceneStatsPanel() {
+    if (!m_showSceneStats) {
+        return;
+    }
+    if (!ImGui::Begin("Scene Stats", &m_showSceneStats)) {
+        ImGui::End();
+        return;
+    }
+    // 統計に影響する内容が変わったときだけ再計算する（毎フレーム全走査しない）。
+    const std::uint64_t fingerprint = SceneStatsFingerprint(m_scene);
+    if (!m_sceneStatsValid || fingerprint != m_sceneStatsFingerprint) {
+        m_sceneStatsFingerprint = fingerprint;
+        RefreshSceneStats();
+    }
+
+    SceneStatsRuntimeInfo runtime;
+    runtime.playing = m_playing;
+    runtime.paused = m_paused;
+    runtime.fps = m_frameStats.Fps();
+    runtime.frameAverageMs = m_frameStats.AverageMs();
+    runtime.frameMaxMs = m_frameStats.MaxMs();
+    const Engine::SceneRenderer::DrawCallStats drawCalls = m_sceneRenderer.GetDrawCallStats();
+    runtime.drawCallsTotal = drawCalls.total;
+    runtime.drawCallsShadow = drawCalls.shadow;
+    runtime.drawCallsOutline = drawCalls.outline;
+    runtime.aliveParticles = m_particleSystem.GetTotalParticleCount();
+
+    const SceneStatsPanelResult result =
+        DrawSceneStatsPanelContent(m_sceneStats, runtime, PrimarySelectedId());
+    if (result.clickedEntityId != 0 && m_scene.FindEntity(result.clickedEntityId)) {
+        SetSingleSelection(result.clickedEntityId);
+        m_selectionAnchorId = result.clickedEntityId;
+    }
+    ImGui::End();
+}
+
 void EditorScene::OpenLogSource(const Core::LogEntry& entry) {
     namespace fs = std::filesystem;
     if (!entry.HasSource()) {
@@ -7002,6 +7058,7 @@ void EditorScene::Render() {
     DrawProjectPanel();
     DrawViewportPanel();
     DrawConsolePanel();
+    DrawSceneStatsPanel();
     if (m_showShortcuts &&
         DrawShortcutsWindow(m_shortcuts, m_shortcutWindowState, m_showShortcuts)) {
         SaveShortcuts();

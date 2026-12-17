@@ -1279,6 +1279,7 @@ void SceneRenderer::DrawShadowMesh(RenderItem& item, const ShadowCamera& shadowC
             constants.alphaCutout = alphaMode == 1 ? 1.0f : 0.0f;
             m_constantBuffer.Update(context, &constants, sizeof(constants));
             context->DrawIndexed(subMesh.indexCount, subMesh.indexOffset, 0);
+            CountDrawCall(DrawCallKind::Shadow);
         }
         return;
     }
@@ -1287,6 +1288,7 @@ void SceneRenderer::DrawShadowMesh(RenderItem& item, const ShadowCamera& shadowC
     constants.alphaCutout = 0.0f;
     m_constantBuffer.Update(context, &constants, sizeof(constants));
     context->DrawIndexed(mesh.indexBuffer.GetCount(), 0, 0);
+    CountDrawCall(DrawCallKind::Shadow);
 }
 
 void SceneRenderer::DrawShadowMap(std::vector<RenderItem>& items,
@@ -1412,6 +1414,7 @@ void SceneRenderer::DrawSelectionOutline(const std::vector<RenderItem*>& items,
                 context->OMSetBlendState(blendState, nullptr, 0xFFFFFFFF);
                 m_constantBuffer.Update(context, &constants, sizeof(constants));
                 context->DrawIndexed(subMesh.indexCount, subMesh.indexOffset, 0);
+                CountDrawCall(DrawCallKind::Outline);
             }
         } else {
             ID3D11ShaderResourceView* view = item->texture->GetView();
@@ -1421,6 +1424,7 @@ void SceneRenderer::DrawSelectionOutline(const std::vector<RenderItem*>& items,
                                      0xFFFFFFFF);
             m_constantBuffer.Update(context, &constants, sizeof(constants));
             context->DrawIndexed(mesh.indexBuffer.GetCount(), 0, 0);
+            CountDrawCall(DrawCallKind::Outline);
         }
     };
 
@@ -1567,6 +1571,7 @@ void SceneRenderer::DrawMesh(Mesh& mesh, const Core::Mat4& world, const Core::Ma
                 context->OMSetBlendState(m_alphaToCoverageBlendState.Get(), nullptr, 0xFFFFFFFF);
             }
             context->DrawIndexed(subMesh.indexCount, subMesh.indexOffset, 0);
+            CountDrawCall(DrawCallKind::Main);
             if (useAlphaToCoverage) {
                 context->OMSetBlendState(savedBlendState.Get(), savedBlendFactor,
                                          savedSampleMask);
@@ -1587,6 +1592,7 @@ void SceneRenderer::DrawMesh(Mesh& mesh, const Core::Mat4& world, const Core::Ma
     ID3D11ShaderResourceView* view = texture.GetView();
     context->PSSetShaderResources(0, 1, &view);
     context->DrawIndexed(mesh.indexBuffer.GetCount(), 0, 0);
+    CountDrawCall(DrawCallKind::Main);
 }
 
 void SceneRenderer::DrawSprites(const Scene& scene, const Core::Mat4& view,
@@ -1654,6 +1660,7 @@ void SceneRenderer::DrawSprites(const Scene& scene, const Core::Mat4& view,
         m_spriteConstantBuffer.Update(context, &constants, sizeof(constants));
         context->PSSetShaderResources(0, 1, &view);
         context->DrawIndexed(m_spriteQuadMesh.indexBuffer.GetCount(), 0, 0);
+        CountDrawCall(DrawCallKind::Main);
     };
 
     for (const Draw& draw : draws) {
@@ -1810,6 +1817,7 @@ void SceneRenderer::DrawParticles(const Scene& scene, const ParticleSystem& part
                                       static_cast<std::uint32_t>(vertices.size()));
         const std::uint32_t quadCount = m_particleVertexBuffer.GetCount() / 4;
         context->DrawIndexed(quadCount * 6, 0, 0);
+        CountDrawCall(DrawCallKind::Main);
     }
 
     context->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
@@ -1827,6 +1835,10 @@ void SceneRenderer::Render(const Scene& scene, const Core::Mat4& view,
                            bool gridOnXY, const ParticleSystem* particles,
                            const AnimationSystem* animation) {
     ID3D11DeviceContext* context = m_graphics->GetContext();
+
+    // ドローコール計測を始める（サムネイル描画など Render 外の描画は数えない）。
+    m_currentDrawCallStats = DrawCallStats{};
+    m_countingDrawCalls = true;
 
     const Core::Mat4 viewProjection = Core::Mat4Multiply(view, projection);
     m_currentView = view;
@@ -2103,6 +2115,138 @@ void SceneRenderer::Render(const Scene& scene, const Core::Mat4& view,
             }
         }
     }
+
+    // ドローコール計測を確定する（描画自体には影響しない）。
+    m_countingDrawCalls = false;
+    m_currentDrawCallStats.total = m_currentDrawCallStats.main +
+                                   m_currentDrawCallStats.shadow +
+                                   m_currentDrawCallStats.outline;
+    m_lastDrawCallStats = m_currentDrawCallStats;
+}
+
+void SceneRenderer::CountDrawCall(DrawCallKind kind) {
+    if (!m_countingDrawCalls) {
+        return;
+    }
+    switch (kind) {
+    case DrawCallKind::Main:
+        ++m_currentDrawCallStats.main;
+        break;
+    case DrawCallKind::Shadow:
+        ++m_currentDrawCallStats.shadow;
+        break;
+    case DrawCallKind::Outline:
+        ++m_currentDrawCallStats.outline;
+        break;
+    }
+}
+
+bool SceneRenderer::GetTextureStatsInfo(const std::string& relativePath, bool modelTexture,
+                                        MeshTextureStatsRef& out) {
+    if (relativePath.empty()) {
+        return false;
+    }
+    Graphics::Texture& texture =
+        modelTexture ? GetModelTexture(relativePath) : GetTexture(relativePath);
+    out.key = (modelTexture ? "model:" : "linear:") + relativePath;
+    out.resolved = m_failedAssets.count(relativePath) == 0;
+    out.width = out.resolved ? texture.GetWidth() : 0;
+    out.height = out.resolved ? texture.GetHeight() : 0;
+    return true;
+}
+
+bool SceneRenderer::GetMeshStatsInfo(const Entity& entity, MeshStatsInfo& out) {
+    if (!entity.meshRenderer) {
+        return false;
+    }
+    const MeshRendererComponent& renderer = *entity.meshRenderer;
+    out.resolved = true;
+    Mesh* mesh = nullptr;
+    switch (renderer.mesh) {
+    case MeshType::Cube:
+        mesh = &m_cubeMesh;
+        out.meshKey = "primitive:Cube";
+        out.label = "Cube";
+        break;
+    case MeshType::Plane:
+        mesh = &m_planeMesh;
+        out.meshKey = "primitive:Plane";
+        out.label = "Plane";
+        break;
+    case MeshType::Cylinder:
+        mesh = &m_cylinderMesh;
+        out.meshKey = "primitive:Cylinder";
+        out.label = "Cylinder";
+        break;
+    case MeshType::Sphere:
+        mesh = &m_sphereMesh;
+        out.meshKey = "primitive:Sphere";
+        out.label = "Sphere";
+        break;
+    case MeshType::Custom:
+        mesh = &GetModelMesh(renderer.modelPath);
+        out.meshKey = "model:" + renderer.modelPath;
+        out.label = std::filesystem::path(renderer.modelPath).filename().string();
+        if (out.label.empty()) {
+            out.label = renderer.modelPath;
+        }
+        // 読み込めない場合は代替の立方体で描かれるため、その旨を残す。
+        out.resolved = !renderer.modelPath.empty() &&
+                       m_failedAssets.count(renderer.modelPath) == 0;
+        break;
+    }
+    out.vertexCount = mesh->vertexBuffer.GetCount();
+    out.triangleCount = mesh->indexBuffer.GetCount() / 3;
+
+    // テクスチャは描画時と同じ解決方法で集める。
+    out.textures.clear();
+    if (renderer.checkerTexture) {
+        MeshTextureStatsRef ref;
+        ref.key = "builtin:checker";
+        ref.width = m_checkerTexture.GetWidth();
+        ref.height = m_checkerTexture.GetHeight();
+        ref.resolved = true;
+        out.textures.push_back(ref);
+        return true;
+    }
+    if (!renderer.texturePath.empty()) {
+        MeshTextureStatsRef ref;
+        if (GetTextureStatsInfo(renderer.texturePath, true, ref)) {
+            out.textures.push_back(ref);
+        }
+        return true;
+    }
+    // テクスチャ未指定時はサブメッシュごとのテクスチャを使う。
+    const auto addSubTexture = [this, &out, &renderer](
+                                   const std::string& path, bool embedded, bool modelTexture,
+                                   const Graphics::Texture& embeddedTexture,
+                                   std::size_t subMeshIndex, const char* slot) {
+        MeshTextureStatsRef ref;
+        if (embedded) {
+            ref.key = "embedded:" + renderer.modelPath + ":" +
+                      std::to_string(subMeshIndex) + ":" + slot;
+            ref.width = embeddedTexture.GetWidth();
+            ref.height = embeddedTexture.GetHeight();
+            ref.resolved = true;
+            out.textures.push_back(ref);
+            return;
+        }
+        if (GetTextureStatsInfo(path, modelTexture, ref)) {
+            out.textures.push_back(ref);
+        }
+    };
+    for (std::size_t i = 0; i < mesh->subMeshes.size(); ++i) {
+        const Mesh::SubMesh& subMesh = mesh->subMeshes[i];
+        addSubTexture(subMesh.texturePath, subMesh.hasEmbeddedTexture, true,
+                      subMesh.embeddedTexture, i, "diffuse");
+        addSubTexture(subMesh.normalTexturePath, subMesh.hasEmbeddedNormalTexture, false,
+                      subMesh.embeddedNormalTexture, i, "normal");
+        addSubTexture(subMesh.roughnessTexturePath, subMesh.hasEmbeddedRoughnessTexture,
+                      false, subMesh.embeddedRoughnessTexture, i, "roughness");
+        addSubTexture(subMesh.metallicTexturePath, subMesh.hasEmbeddedMetallicTexture,
+                      false, subMesh.embeddedMetallicTexture, i, "metallic");
+    }
+    return true;
 }
 
 std::wstring SceneRenderer::ResolveAssetPath(const std::string& relativePath) const {

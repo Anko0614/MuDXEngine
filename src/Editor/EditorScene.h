@@ -15,6 +15,7 @@
 #include "HierarchyDrag.h"
 #include "HierarchySearch.h"
 #include "PlayEditCopy.h"
+#include "SceneStats.h"
 #include "SelectionMath.h"
 #include "Shortcuts.h"
 #include "ThumbnailCache.h"
@@ -128,6 +129,10 @@ private:
                                                         bool& outHasAlpha);
     void DrawViewportPanel();
     void DrawConsolePanel();
+    // シーンの統計表示（Scene Statsパネル）。集計は指紋が変わったときだけ行う。
+    void DrawSceneStatsPanel();
+    // 統計を再計算する（SceneRenderer経由でメッシュ・テクスチャ情報を解決する）。
+    void RefreshSceneStats();
     // ログの発生源ファイルを開く（VS Codeがあれば行ジャンプ、無ければ通常の開き方）。
     void OpenLogSource(const Core::LogEntry& entry);
     void DrawResultPopup();
@@ -338,6 +343,12 @@ private:
     ShortcutManager m_shortcuts;
     ShortcutWindowState m_shortcutWindowState;
     bool m_showShortcuts = false;
+    // シーンの統計表示（Scene Statsパネル）。
+    bool m_showSceneStats = false;
+    SceneStats m_sceneStats;
+    std::uint64_t m_sceneStatsFingerprint = 0; // 前回集計時の指紋
+    bool m_sceneStatsValid = false;
+    FrameStatsAccumulator m_frameStats; // フレーム時間の実測（統計表示用）
     bool m_playing = false;
     bool m_paused = false;    // Playの一時停止中か（コマ送りで1ステップずつ進める）
     float m_timeScale = 1.0f; // Playの時間倍率（0.1〜2.0）

@@ -36,6 +36,9 @@ public:
 
     const std::vector<Particle>* GetParticles(std::uint32_t entityId) const;
 
+    // 全エミッタの生存パーティクル総数（統計表示用）。
+    std::size_t GetTotalParticleCount() const;
+
     // テスト・描画用: 年齢に応じたサイズと色。
     static float EvaluateSize(const ParticleEmitterComponent& emitter, const Particle& particle);
     static Core::Color EvaluateColor(const ParticleEmitterComponent& emitter,
