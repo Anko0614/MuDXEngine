@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <iterator>
 #include <limits>
 
 #include "../Core/Log.h"
@@ -620,6 +621,198 @@ bool Scene::IsDescendantOf(std::uint32_t id, std::uint32_t ancestorId) const {
         --remaining;
     }
     return false;
+}
+
+bool Scene::ReparentEntities(const std::vector<std::uint32_t>& ids, std::uint32_t newParentId,
+                             std::uint32_t insertBeforeId) {
+    // 動かす対象を決める。存在しないIDは除き、祖先と子孫が混ざる場合は
+    // 祖先だけを対象にする（子孫は親と一緒に付いてくるため二重に動かさない）。
+    // 対象の相対順序はエンティティ一覧の順に揃える（複数移動でも並びが崩れない）。
+    std::vector<std::uint32_t> roots;
+    for (const Entity& entity : m_entities) {
+        bool requested = false;
+        for (std::uint32_t id : ids) {
+            if (id == entity.id) {
+                requested = true;
+                break;
+            }
+        }
+        if (!requested) {
+            continue;
+        }
+        bool hasRequestedAncestor = false;
+        for (std::uint32_t id : ids) {
+            if (id != entity.id && IsDescendantOf(entity.id, id)) {
+                hasRequestedAncestor = true;
+                break;
+            }
+        }
+        if (!hasRequestedAncestor) {
+            roots.push_back(entity.id);
+        }
+    }
+    if (roots.empty()) {
+        return false;
+    }
+    const auto isRoot = [&roots](std::uint32_t id) {
+        return std::find(roots.begin(), roots.end(), id) != roots.end();
+    };
+
+    // 移動先の検証。親は存在するかルート（0）で、対象自身やその子孫では
+    // あってはならない（循環防止）。挿入位置はその親の子でなければならない。
+    if (newParentId != 0 && !FindEntity(newParentId)) {
+        return false;
+    }
+    for (std::uint32_t root : roots) {
+        if (newParentId == root || IsDescendantOf(newParentId, root)) {
+            return false;
+        }
+    }
+    if (insertBeforeId != 0) {
+        const Entity* before = FindEntity(insertBeforeId);
+        if (!before || before->parentId != newParentId || isRoot(insertBeforeId)) {
+            return false;
+        }
+    }
+
+    // 変化があるか先に判定する。移動先の親の子どもの並びが変わらず、
+    // 全対象が既にその親の子なら何もしない（変換の再計算による
+    // わずかなずれも避ける）。
+    std::vector<std::uint32_t> currentSiblings;
+    for (const Entity& entity : m_entities) {
+        if (entity.parentId == newParentId) {
+            currentSiblings.push_back(entity.id);
+        }
+    }
+    std::vector<std::uint32_t> nextSiblings;
+    for (std::uint32_t id : currentSiblings) {
+        if (!isRoot(id)) {
+            nextSiblings.push_back(id);
+        }
+    }
+    std::size_t insertIndex = nextSiblings.size();
+    if (insertBeforeId != 0) {
+        for (std::size_t i = 0; i < nextSiblings.size(); ++i) {
+            if (nextSiblings[i] == insertBeforeId) {
+                insertIndex = i;
+                break;
+            }
+        }
+    }
+    nextSiblings.insert(nextSiblings.begin() + static_cast<std::ptrdiff_t>(insertIndex),
+                        roots.begin(), roots.end());
+    bool parentChanges = false;
+    for (std::uint32_t root : roots) {
+        if (FindEntity(root)->parentId != newParentId) {
+            parentChanges = true;
+            break;
+        }
+    }
+    if (!parentChanges && nextSiblings == currentSiblings) {
+        return false;
+    }
+
+    // 親が変わる対象は、移動前のワールド変換を保つようローカル変換を
+    // 再計算する。移動先の親は対象の子孫ではないため、そのワールド変換は
+    // 移動の影響を受けない。計算は全て変更前に済ませる。
+    struct PendingTransform {
+        std::uint32_t id = 0;
+        TransformComponent transform;
+    };
+    std::vector<PendingTransform> pendingTransforms;
+    if (parentChanges) {
+        Core::Mat4 parentWorld = Core::Mat4Identity();
+        if (const Entity* parent = FindEntity(newParentId)) {
+            parentWorld = GetWorldMatrix(*parent);
+        }
+        // 親のワールド変換が潰れている（いずれかの軸の拡大がほぼ0）場合は
+        // 逆行列が作れないため、位置・回転・拡縮を成分ごとに近似する。
+        const Core::Vec3 parentRow0{parentWorld.m[0][0], parentWorld.m[0][1],
+                                    parentWorld.m[0][2]};
+        const Core::Vec3 parentRow1{parentWorld.m[1][0], parentWorld.m[1][1],
+                                    parentWorld.m[1][2]};
+        const Core::Vec3 parentRow2{parentWorld.m[2][0], parentWorld.m[2][1],
+                                    parentWorld.m[2][2]};
+        const bool parentSingular = parentRow0.Length() < 1e-6f ||
+                                    parentRow1.Length() < 1e-6f ||
+                                    parentRow2.Length() < 1e-6f;
+        const Core::Mat4 inverseParentWorld = Core::Mat4Inverse(parentWorld);
+        for (std::uint32_t root : roots) {
+            const Entity* entity = FindEntity(root);
+            if (entity->parentId == newParentId) {
+                continue; // 親が変わらない対象の変換は触らない
+            }
+            const Core::Mat4 world = GetWorldMatrix(*entity);
+            TransformComponent local;
+            if (!parentSingular) {
+                // ローカル = ワールド × 親ワールドの逆行列（行ベクトル方式）。
+                // せん断を含む場合は分解で位置と回転を優先し、拡縮は近似になる。
+                const Core::Mat4 localMatrix = Core::Mat4Multiply(world, inverseParentWorld);
+                Core::Mat4DecomposeTRS(localMatrix, local.position, local.rotation, local.scale);
+            } else {
+                Core::Vec3 worldPosition{};
+                Core::Vec3 worldRotation{};
+                Core::Vec3 worldScale{};
+                Core::Mat4DecomposeTRS(world, worldPosition, worldRotation, worldScale);
+                Core::Vec3 parentPosition{};
+                Core::Vec3 parentRotation{};
+                Core::Vec3 parentScale{};
+                Core::Mat4DecomposeTRS(parentWorld, parentPosition, parentRotation, parentScale);
+                local.position = worldPosition - parentPosition;
+                local.rotation = worldRotation;
+                local.scale = {parentScale.x != 0.0f ? worldScale.x / parentScale.x
+                                                      : worldScale.x,
+                               parentScale.y != 0.0f ? worldScale.y / parentScale.y
+                                                      : worldScale.y,
+                               parentScale.z != 0.0f ? worldScale.z / parentScale.z
+                                                      : worldScale.z};
+            }
+            pendingTransforms.push_back(PendingTransform{root, local});
+        }
+    }
+
+    // 親と変換を適用する。
+    for (std::uint32_t root : roots) {
+        FindEntity(root)->parentId = newParentId;
+    }
+    for (const PendingTransform& pending : pendingTransforms) {
+        FindEntity(pending.id)->transform = pending.transform;
+    }
+
+    // 兄弟順を反映する。対象のエントリを一覧から抜き、挿入位置へ入れる
+    // （子孫のエントリは動かさない。兄弟順は同じ親同士の相対順で決まる）。
+    std::vector<Entity> moved;
+    std::vector<Entity> remaining;
+    for (Entity& entity : m_entities) {
+        if (isRoot(entity.id)) {
+            moved.push_back(std::move(entity));
+        } else {
+            remaining.push_back(std::move(entity));
+        }
+    }
+    std::size_t vectorInsertIndex = remaining.size();
+    if (insertBeforeId != 0) {
+        for (std::size_t i = 0; i < remaining.size(); ++i) {
+            if (remaining[i].id == insertBeforeId) {
+                vectorInsertIndex = i;
+                break;
+            }
+        }
+    } else {
+        // 末尾指定の場合は、その親の最後の子どもの直後へ入れる
+        // （子どもがいなければ一覧の末尾）。
+        for (std::size_t i = remaining.size(); i > 0; --i) {
+            if (remaining[i - 1].parentId == newParentId) {
+                vectorInsertIndex = i;
+                break;
+            }
+        }
+    }
+    remaining.insert(remaining.begin() + static_cast<std::ptrdiff_t>(vectorInsertIndex),
+                     std::make_move_iterator(moved.begin()),
+                     std::make_move_iterator(moved.end()));
+    m_entities = std::move(remaining);
+    return true;
 }
 
 const Entity* Scene::FindMainCamera() const {

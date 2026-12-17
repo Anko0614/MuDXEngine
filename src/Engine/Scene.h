@@ -385,6 +385,16 @@ public:
     void SetWorldPosition(Entity& entity, Core::Vec3 worldPosition);
     // ancestorId が id の祖先かどうか（循環する親子付けの防止に使う）。
     bool IsDescendantOf(std::uint32_t id, std::uint32_t ancestorId) const;
+    // エンティティ群を newParentId の子として移動し、兄弟順も指定位置へ並び替える
+    // （Hierarchyのドラッグ並び替え用）。insertBeforeId が0ならその親の子どもの
+    // 末尾へ置く。insertBeforeId は newParentId の子でなければならない。
+    // ids に祖先と子孫が混ざる場合は祖先だけを動かす（子孫は一緒に付いてくる）。
+    // 親が変わる場合はワールド変換を保つようローカル変換を再計算する
+    // （せん断を含む場合は位置と回転を優先し、拡縮は近似になる）。
+    // 循環する移動や無効な指定では失敗し、シーンを変更しない。
+    // 実際に変化があった場合のみ true を返す。
+    bool ReparentEntities(const std::vector<std::uint32_t>& ids, std::uint32_t newParentId,
+                          std::uint32_t insertBeforeId);
 
     // メインカメラとして指定されたエンティティ（なければ nullptr）。
     const Entity* FindMainCamera() const;

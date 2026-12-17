@@ -9,6 +9,7 @@
 
 #include "AssetTree.h"
 #include "ConsoleLog.h"
+#include "HierarchyDrag.h"
 #include "HierarchySearch.h"
 #include "PlayEditCopy.h"
 #include "SelectionMath.h"
@@ -51,6 +52,12 @@ private:
     void DrawMenuBar();
     void DrawHierarchyPanel();
     void DrawHierarchyNode(Engine::Entity& entity, const HierarchyFilterResult& filter);
+    // Hierarchyのドラッグ並び替えの状態を更新する（ドラッグ中の判定用情報を作る）。
+    void UpdateHierarchyDragState();
+    // ドロップ先の表示（挿入線・ハイライト）を描く。直前に描いた行が対象。
+    void DrawHierarchyDropIndicator(const HierarchyDropPlan& plan, HierarchyDropZone zone);
+    // ドラッグ中のエンティティ行のドロップ受け付け（直前に描いた行が対象）。
+    void HandleHierarchyEntityDropTarget(std::uint32_t targetId);
 
     // Inspectorのコンポーネント欄。開閉状態は種別ごとに保持し、
     // 別のエンティティを選んでも同じ種別の開閉が維持される。
@@ -238,6 +245,10 @@ private:
     void LoadSceneForPlay(const std::string& relativePath);
     void StartPlay();
     void StopPlay();
+    // Playの一時停止を切り替える（音声も連動する）。
+    void SetPlayPaused(bool paused);
+    // コマ送り: 一時停止していなければ一時停止し、固定ステップを1回分進める。
+    void RequestStepFrame();
     void ShowResult(const std::string& title, const std::string& message);
 
     // Undo/Redo（シーンJSONスナップショット方式）。
@@ -258,6 +269,8 @@ private:
 
     bool m_initialized = false;
     bool m_playing = false;
+    bool m_paused = false;    // Playの一時停止中か（コマ送りで1ステップずつ進める）
+    float m_timeScale = 1.0f; // Playの時間倍率（0.1〜2.0）
     bool m_dockLayoutBuilt = false;
     unsigned int m_dockspaceId = 0;
     std::vector<std::uint32_t> m_selectedIds; // 選択中エンティティ（末尾が主選択）
@@ -287,6 +300,15 @@ private:
     bool m_pendingCreatePrefab = false;               // 選択からプレハブを作成する（描画後に実行）
     std::string m_pendingInstantiatePrefabPath;       // 配置するプレハブ（空ならなし）
     std::uint32_t m_pendingInstantiatePrefabParent = 0;
+    // Hierarchyのドラッグ並び替え（描画中のリスト変更を避けるため保留する）。
+    bool m_pendingHierarchyMove = false;
+    std::vector<std::uint32_t> m_pendingHierarchyMoveIds;
+    std::uint32_t m_pendingHierarchyMoveParent = 0;
+    std::uint32_t m_pendingHierarchyMoveBefore = 0; // 0: その親の子どもの末尾
+    // ドラッグ並び替えの進行中状態（判定用情報はフレームごとに作り直す）。
+    std::vector<HierarchyDragEntityInfo> m_hierarchyDragInfos;
+    std::vector<std::uint32_t> m_hierarchyDragIds; // 実際に動かす対象（ルートのみ）
+    bool m_hierarchyDragCanceled = false;          // Escで取り消されたか
     // Inspectorのプレハブ操作（描画中のエンティティ差し替えを避けるため保留する）。
     enum class PrefabAction { None, Apply, Revert, Unpack };
     PrefabAction m_pendingPrefabAction = PrefabAction::None;

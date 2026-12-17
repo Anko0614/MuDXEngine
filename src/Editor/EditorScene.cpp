@@ -905,11 +905,15 @@ void EditorScene::FocusSelected() {
 }
 
 void EditorScene::FrameUpdate(float deltaTime) {
-    m_particleSystem.Update(m_scene, deltaTime);
+    // アニメーションとパーティクルはシミュレーション時間で進める。
+    // Play中は一時停止・コマ送り・時間倍率が効き（一時停止中は0、
+    // コマ送り時は1ステップ分）、編集プレビューでは実時間で進める。
+    const float simulationTime = m_playing ? m_engine->GetFrameSimulationTime() : deltaTime;
+    m_particleSystem.Update(m_scene, simulationTime);
     // ルートモーションのエンティティ移動はPlay中のみ適用する
     // （編集プレビューではその場再生として見せ、シーンを書き換えない）。
     m_animationSystem.SetApplyRootMotionToEntities(m_playing);
-    m_animationSystem.Update(m_scene, deltaTime);
+    m_animationSystem.Update(m_scene, simulationTime);
     if (!m_initialized) {
         return;
     }
@@ -930,6 +934,13 @@ void EditorScene::FrameUpdate(float deltaTime) {
             !ImGuizmo::IsUsing() &&
             m_engine->GetInput().IsMouseButtonPressed(Platform::MouseButton::Left)) {
             PickEntityAtMouse();
+        }
+        // Ctrl+Shift+P で一時停止を切り替える（Unity風）。
+        // 文字入力中はImGui側を優先する。
+        ImGuiIO& playIo = ImGui::GetIO();
+        if (!playIo.WantTextInput && playIo.KeyCtrl && playIo.KeyShift &&
+            ImGui::IsKeyPressed(ImGuiKey_P)) {
+            SetPlayPaused(!m_paused);
         }
         return;
     }
@@ -1101,6 +1112,9 @@ void EditorScene::LoadSceneForPlay(const std::string& relativePath) {
         m_particleSystem.StartScene(m_scene);
         m_animationSystem.StartScene(m_scene);
         m_engine->GetAudio().PlaySceneSources(m_scene);
+        if (m_paused) {
+            m_engine->GetAudio().PauseAll(); // 一時停止中は遷移先の音も止めておく
+        }
         m_scriptSystem.Start(m_scene, &m_engine->GetInput());
         return;
     }
@@ -1110,6 +1124,9 @@ void EditorScene::LoadSceneForPlay(const std::string& relativePath) {
     m_particleSystem.StartScene(m_scene);
     m_animationSystem.StartScene(m_scene);
     m_engine->GetAudio().PlaySceneSources(m_scene);
+    if (m_paused) {
+        m_engine->GetAudio().PauseAll(); // 一時停止中は遷移先の音も止めておく
+    }
     m_scriptSystem.Start(m_scene, &m_engine->GetInput());
     Core::LogInfo("Editor: scene loaded for play: " + target);
 }
@@ -1492,6 +1509,12 @@ void EditorScene::StartPlay() {
     }
     m_playInitialScenePath = m_playScenePath;
     m_gizmoDragging = false;
+    // 一時停止は解除して開始し、時間倍率は前回の設定を引き継ぐ。
+    // 前回のPlayの蓄積が残らないよう時計を初期化する。
+    m_paused = false;
+    m_engine->SetPaused(false);
+    m_engine->SetTimeScale(m_timeScale);
+    m_engine->ResetSimulationClock();
     // システム側の開始処理を先に済ませ、スクリプトのStart()での
     // アニメーションパラメータ設定等が初期化で消えないようにする。
     m_particleSystem.StartScene(m_scene);
@@ -1505,16 +1528,47 @@ void EditorScene::StartPlay() {
 
 void EditorScene::StopPlay() {
     m_scriptSystem.Stop();
-    m_engine->GetAudio().StopAll();
+    m_engine->GetAudio().StopAll(); // 一時停止状態も解除される
     m_scene.Deserialize(m_playSnapshot);
     m_particleSystem.Reset(); // Play中の粒子状態を編集プレビューに持ち越さない。
     m_animationSystem.Reset();
     m_lastEditJson = m_playSnapshot;
     m_playing = false;
+    // 一時停止中にStopしても正しく復元され、次回Playへ状態を持ち越さない。
+    m_paused = false;
+    m_engine->SetPaused(false);
+    m_engine->ResetSimulationClock();
     m_playInitialScenePath.clear();
     m_gizmoDragging = false;
     PruneSelection();
     Core::LogInfo("Editor: play stopped, scene restored");
+}
+
+void EditorScene::SetPlayPaused(bool paused) {
+    if (!m_playing || m_paused == paused) {
+        return;
+    }
+    m_paused = paused;
+    m_engine->SetPaused(paused);
+    // 音声も連動させる。再開時は続きから鳴る（ボイス位置を保持しているため）。
+    if (paused) {
+        m_engine->GetAudio().PauseAll();
+    } else {
+        m_engine->GetAudio().ResumeAll();
+    }
+    Core::LogInfo(paused ? "Editor: play paused" : "Editor: play resumed");
+}
+
+void EditorScene::RequestStepFrame() {
+    if (!m_playing) {
+        return;
+    }
+    // 再生中に押されたら、まず一時停止してから1ステップ進める（Unity風）。
+    // 音声はコマ送りでは進めない（無音のまま位置を保つ）。
+    if (!m_paused) {
+        SetPlayPaused(true);
+    }
+    m_engine->RequestStep();
 }
 
 bool EditorScene::CanCopyToEditScene() const {
@@ -2464,6 +2518,15 @@ void EditorScene::DrawMenuBar() {
                 FocusSelected();
             }
             ImGui::EndDisabled();
+            ImGui::Separator();
+            // Play制御（一時停止とコマ送り）はPlay中のみ有効。
+            if (ImGui::MenuItem(m_paused ? "Resume" : "Pause", "Ctrl+Shift+P", false,
+                                m_playing)) {
+                SetPlayPaused(!m_paused);
+            }
+            if (ImGui::MenuItem("Step One Frame", nullptr, false, m_playing)) {
+                RequestStepFrame();
+            }
             ImGui::EndMenu();
         }
         ImGui::Separator();
@@ -2471,7 +2534,39 @@ void EditorScene::DrawMenuBar() {
             if (ImGui::Button("Stop")) {
                 StopPlay();
             }
-            ImGui::TextColored({0.4f, 1.0f, 0.5f, 1.0f}, "Playing (main camera view)");
+            // 一時停止の切り替え（Ctrl+Shift+Pでも可）。一時停止中は強調表示する。
+            // クリックで m_paused が反転するため、Push/Pop の判定は描画前の値で揃える。
+            const bool pauseHighlighted = m_paused;
+            if (pauseHighlighted) {
+                ImGui::PushStyleColor(ImGuiCol_Button, {0.85f, 0.60f, 0.20f, 1.0f});
+            }
+            if (ImGui::Button(m_paused ? "Resume" : "Pause")) {
+                SetPlayPaused(!m_paused);
+            }
+            if (pauseHighlighted) {
+                ImGui::PopStyleColor();
+            }
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Pause / resume simulation (Ctrl+Shift+P)");
+            }
+            // コマ送り。押し続けると連続で進む（再生中に押すと一時停止して進む）。
+            ImGui::Button("Step");
+            if (ImGui::IsItemActive()) {
+                RequestStepFrame();
+            }
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Advance one fixed step (1/60s). Hold to keep stepping.");
+            }
+            // 時間倍率。固定ステップの蓄積とアニメーション進行に掛かる。
+            ImGui::SetNextItemWidth(90.0f);
+            if (ImGui::SliderFloat("Speed", &m_timeScale, 0.1f, 2.0f, "%.2fx")) {
+                m_engine->SetTimeScale(m_timeScale);
+            }
+            if (m_paused) {
+                ImGui::TextColored({1.0f, 0.75f, 0.3f, 1.0f}, "Paused");
+            } else {
+                ImGui::TextColored({0.4f, 1.0f, 0.5f, 1.0f}, "Playing (main camera view)");
+            }
             ImGui::Separator();
             // Play中もギズモで値を試せるよう、ツール切替とスナップを出す
             // （W/E/Rキーはゲーム入力と競合するためPlay中は使わない）。
@@ -2599,6 +2694,20 @@ void EditorScene::DrawHierarchyNode(Engine::Entity& entity, const HierarchyFilte
             m_selectionAnchorId = entity.id;
         }
     }
+    // 行のドラッグで並び替え・親子付け替えができる（Play中と検索中は無効）。
+    // 選択中の行を掴むと選択全体を、選択外の行を掴むとその行だけを動かす。
+    if (!m_playing && !filter.filtering && ImGui::BeginDragDropSource()) {
+        ImGui::SetDragDropPayload("MUDX_ENTITY", &entity.id, sizeof(entity.id));
+        if (!IsSelected(entity.id)) {
+            SetSingleSelection(entity.id);
+            m_selectionAnchorId = entity.id;
+        }
+        ImGui::Text("%s", entity.name.c_str());
+        if (m_hierarchyDragIds.size() > 1) {
+            ImGui::TextDisabled("(+%zu more)", m_hierarchyDragIds.size() - 1);
+        }
+        ImGui::EndDragDropSource();
+    }
     if (ImGui::BeginPopupContextItem("EntityContext")) {
         // 右クリック対象が選択に含まれていれば選択全体を、含まれていなければ
         // その対象だけを選択して操作対象にする（Unity風）。
@@ -2627,6 +2736,7 @@ void EditorScene::DrawHierarchyNode(Engine::Entity& entity, const HierarchyFilte
         ImGui::EndPopup();
     }
     // プレハブをエンティティへドロップすると、その子として配置する。
+    // エンティティのドラッグでは並び替え・親子付け替えを受け付ける。
     if (ImGui::BeginDragDropTarget()) {
         if (const ImGuiPayload* payload = ImGui::AcceptDragDropPayload("MUDX_ASSET")) {
             const std::string dropped(static_cast<const char*>(payload->Data),
@@ -2636,6 +2746,7 @@ void EditorScene::DrawHierarchyNode(Engine::Entity& entity, const HierarchyFilte
                 m_pendingInstantiatePrefabParent = entity.id;
             }
         }
+        HandleHierarchyEntityDropTarget(entity.id);
         ImGui::EndDragDropTarget();
     }
     if (open) {
@@ -2649,10 +2760,95 @@ void EditorScene::DrawHierarchyNode(Engine::Entity& entity, const HierarchyFilte
     ImGui::PopID();
 }
 
+void EditorScene::UpdateHierarchyDragState() {
+    m_hierarchyDragInfos.clear();
+    m_hierarchyDragIds.clear();
+    const ImGuiPayload* payload = ImGui::GetDragDropPayload();
+    if (!payload || !payload->IsDataType("MUDX_ENTITY") ||
+        payload->DataSize != static_cast<int>(sizeof(std::uint32_t))) {
+        m_hierarchyDragCanceled = false;
+        return;
+    }
+    // Escでドラッグを取り消せるようにする（取り消し中はどの行も受け付けない）。
+    if (ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+        m_hierarchyDragCanceled = true;
+    }
+    std::uint32_t sourceId = 0;
+    std::memcpy(&sourceId, payload->Data, sizeof(sourceId));
+    m_hierarchyDragInfos.reserve(m_scene.GetEntities().size());
+    for (const Engine::Entity& entity : m_scene.GetEntities()) {
+        m_hierarchyDragInfos.push_back(HierarchyDragEntityInfo{
+            entity.id, entity.parentId, m_scene.FindPrefabInstanceRoot(entity.id)});
+    }
+    m_hierarchyDragIds = ResolveHierarchyDragIds(m_hierarchyDragInfos, sourceId, m_selectedIds);
+}
+
+void EditorScene::DrawHierarchyDropIndicator(const HierarchyDropPlan& plan,
+                                             HierarchyDropZone zone) {
+    const ImVec2 rectMin = ImGui::GetItemRectMin();
+    const ImVec2 rectMax = ImGui::GetItemRectMax();
+    ImDrawList* drawList = ImGui::GetWindowDrawList();
+    const bool allowed = plan.verdict == HierarchyDropVerdict::Allowed;
+    const ImU32 color = allowed ? ImGui::GetColorU32(ImGuiCol_DragDropTarget)
+                                : IM_COL32(220, 60, 60, 255);
+    if (zone == HierarchyDropZone::Child) {
+        const ImU32 fill = allowed ? ImGui::GetColorU32(ImGuiCol_DragDropTarget, 0.25f)
+                                   : IM_COL32(220, 60, 60, 60);
+        drawList->AddRectFilled(rectMin, rectMax, fill);
+        drawList->AddRect(rectMin, rectMax, color);
+    } else {
+        const float y = zone == HierarchyDropZone::Before ? rectMin.y : rectMax.y;
+        drawList->AddLine(ImVec2(rectMin.x, y), ImVec2(rectMax.x, y), color, 2.0f);
+    }
+}
+
+void EditorScene::HandleHierarchyEntityDropTarget(std::uint32_t targetId) {
+    if (m_hierarchyDragCanceled) {
+        return; // Escで取り消し中は受け付けない（ドロップしても何も起きない）
+    }
+    const ImGuiPayload* payload = ImGui::AcceptDragDropPayload(
+        "MUDX_ENTITY", ImGuiDragDropFlags_AcceptBeforeDelivery |
+                           ImGuiDragDropFlags_AcceptNoDrawDefaultRect);
+    if (!payload) {
+        return;
+    }
+    // 行内のマウス位置で落とし位置（前・子・後）を決める。
+    const ImVec2 rectMin = ImGui::GetItemRectMin();
+    const ImVec2 rectMax = ImGui::GetItemRectMax();
+    const float height = std::max(1.0f, rectMax.y - rectMin.y);
+    const float relativeY = (ImGui::GetMousePos().y - rectMin.y) / height;
+    const HierarchyDropZone zone = ComputeHierarchyDropZone(relativeY);
+    HierarchyDropPlan plan;
+    if (m_playing || m_hierarchySearchBuffer[0] != '\0') {
+        plan.verdict = HierarchyDropVerdict::DeniedInvalid;
+    } else {
+        plan = PlanHierarchyDrop(m_hierarchyDragInfos, m_hierarchyDragIds, targetId, zone);
+    }
+    DrawHierarchyDropIndicator(plan, zone);
+    if (plan.verdict != HierarchyDropVerdict::Allowed) {
+        if (m_playing) {
+            ImGui::SetTooltip("Structural changes are disabled during Play.");
+        } else if (m_hierarchySearchBuffer[0] != '\0') {
+            ImGui::SetTooltip("Reordering is disabled while searching.");
+        } else {
+            ImGui::SetTooltip("%s", HierarchyDropDeniedReason(plan.verdict));
+        }
+        return;
+    }
+    if (payload->IsDelivery()) {
+        // 描画中のリスト変更を避けるため、移動は保留して描画後に実行する。
+        m_pendingHierarchyMove = true;
+        m_pendingHierarchyMoveIds = m_hierarchyDragIds;
+        m_pendingHierarchyMoveParent = plan.newParentId;
+        m_pendingHierarchyMoveBefore = plan.insertBeforeId;
+    }
+}
+
 void EditorScene::DrawHierarchyPanel() {
     ImGui::Begin("Hierarchy");
     m_hierarchyFocused = ImGui::IsWindowFocused(ImGuiFocusedFlags_ChildWindows);
     m_hierarchyDisplayOrderBuilding.clear();
+    UpdateHierarchyDragState();
 
     char sceneNameBuffer[128];
     CopyUtf8Truncated(sceneNameBuffer, sizeof(sceneNameBuffer), m_scene.name);
@@ -2713,6 +2909,8 @@ void EditorScene::DrawHierarchyPanel() {
         }
         filter = ComputeHierarchyFilter(infos, m_hierarchySearchBuffer);
         ImGui::TextDisabled("%zu matches", filter.matchCount);
+        // 表示順と実順がずれるため、検索中はドラッグ並び替えを無効にする。
+        ImGui::TextDisabled("Reordering is disabled while searching.");
     }
     ImGui::Separator();
 
@@ -2768,6 +2966,34 @@ void EditorScene::DrawHierarchyPanel() {
                                       static_cast<std::size_t>(payload->DataSize - 1));
             ApplyAssetDrop(dropped, true);
         }
+        // エンティティのドロップはルートの末尾への移動として受け付ける。
+        if (!m_hierarchyDragCanceled) {
+            if (const ImGuiPayload* payload = ImGui::AcceptDragDropPayload(
+                    "MUDX_ENTITY", ImGuiDragDropFlags_AcceptBeforeDelivery |
+                                       ImGuiDragDropFlags_AcceptNoDrawDefaultRect)) {
+                HierarchyDropPlan plan;
+                if (m_playing || filter.filtering) {
+                    plan.verdict = HierarchyDropVerdict::DeniedInvalid;
+                } else {
+                    plan = PlanHierarchyDropToRootEnd(m_hierarchyDragInfos, m_hierarchyDragIds);
+                }
+                DrawHierarchyDropIndicator(plan, HierarchyDropZone::Before);
+                if (plan.verdict != HierarchyDropVerdict::Allowed) {
+                    if (m_playing) {
+                        ImGui::SetTooltip("Structural changes are disabled during Play.");
+                    } else if (filter.filtering) {
+                        ImGui::SetTooltip("Reordering is disabled while searching.");
+                    } else {
+                        ImGui::SetTooltip("%s", HierarchyDropDeniedReason(plan.verdict));
+                    }
+                } else if (payload->IsDelivery()) {
+                    m_pendingHierarchyMove = true;
+                    m_pendingHierarchyMoveIds = m_hierarchyDragIds;
+                    m_pendingHierarchyMoveParent = plan.newParentId;
+                    m_pendingHierarchyMoveBefore = plan.insertBeforeId;
+                }
+            }
+        }
         ImGui::EndDragDropTarget();
     }
     ExecutePendingHierarchyAction();
@@ -2804,6 +3030,8 @@ void EditorScene::ExecutePendingHierarchyAction() {
         m_pendingDuplicateIds.clear();
         m_pendingCreateKind = -1;
         m_pendingCreateParent = 0;
+        m_pendingHierarchyMove = false;
+        m_pendingHierarchyMoveIds.clear();
         return;
     }
     if (!m_pendingInstantiatePrefabPath.empty()) {
@@ -2835,6 +3063,17 @@ void EditorScene::ExecutePendingHierarchyAction() {
             m_selectedIds = newIds;
             m_selectionAnchorId = newIds.back();
         }
+    }
+    if (m_pendingHierarchyMove) {
+        m_pendingHierarchyMove = false;
+        if (m_scene.ReparentEntities(m_pendingHierarchyMoveIds, m_pendingHierarchyMoveParent,
+                                     m_pendingHierarchyMoveBefore)) {
+            // 移動先の親を開いて、結果が見えるようにする（選択はIDで保たれる）。
+            if (m_pendingHierarchyMoveParent != 0) {
+                m_hierarchyOpenIds.insert(m_pendingHierarchyMoveParent);
+            }
+        }
+        m_pendingHierarchyMoveIds.clear();
     }
     if (m_pendingCreateKind < 0) {
         return;
@@ -3472,10 +3711,18 @@ void EditorScene::DrawInspectorPanel() {
     ImGui::Begin("Inspector");
     if (m_playing) {
         // Play中であることと、変更がStopで破棄されることを明示する。
-        ImGui::TextColored({0.4f, 1.0f, 0.5f, 1.0f}, "Playing");
-        ImGui::TextWrapped(
-            "Value edits apply immediately and are discarded on Stop. "
-            "Use Copy to Edit Scene to keep the selected values.");
+        if (m_paused) {
+            ImGui::TextColored({1.0f, 0.75f, 0.3f, 1.0f}, "Paused");
+            ImGui::TextWrapped(
+                "Simulation is paused. Value edits apply on the next step or resume "
+                "and are discarded on Stop. "
+                "Use Copy to Edit Scene to keep the selected values.");
+        } else {
+            ImGui::TextColored({0.4f, 1.0f, 0.5f, 1.0f}, "Playing");
+            ImGui::TextWrapped(
+                "Value edits apply immediately and are discarded on Stop. "
+                "Use Copy to Edit Scene to keep the selected values.");
+        }
         const bool canCopy = CanCopyToEditScene() && !m_selectedIds.empty();
         ImGui::BeginDisabled(!canCopy);
         if (ImGui::Button("Copy to Edit Scene")) {
