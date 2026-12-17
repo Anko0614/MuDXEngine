@@ -92,6 +92,9 @@
     <ClInclude Include="src\Core\Math.h">
       <Filter>src\Core</Filter>
     </ClInclude>
+    <ClInclude Include="src\Core\ThumbnailMath.h">
+      <Filter>src\Core</Filter>
+    </ClInclude>
     <ClInclude Include="src\Engine\Camera.h">
       <Filter>src\Engine</Filter>
     </ClInclude>

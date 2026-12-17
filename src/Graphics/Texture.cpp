@@ -6,6 +6,7 @@
 #include <wincodec.h>
 
 #include "../Core/Log.h"
+#include "../Core/ThumbnailMath.h"
 
 #pragma comment(lib, "windowscodecs.lib")
 
@@ -71,9 +72,11 @@ bool Texture::CreateFromPixels(ID3D11Device* device, const std::uint8_t* rgbaPix
 namespace {
 
 // WICデコーダからRGBAピクセルを取り出してテクスチャを作る共通処理。
+// maxDimension が0より大きい場合は長辺がその値以下になるよう縮小して取り出す。
 bool DecodeWithWic(ID3D11Device* device, Texture& texture, bool srgb,
                    const std::function<HRESULT(IWICImagingFactory*, IWICBitmapDecoder**)>&
-                       createDecoder) {
+                       createDecoder,
+                   std::uint32_t maxDimension = 0) {
     const HRESULT hrCo = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     const bool needUninitialize = SUCCEEDED(hrCo);
 
@@ -93,10 +96,36 @@ bool DecodeWithWic(ID3D11Device* device, Texture& texture, bool srgb,
                 Microsoft::WRL::ComPtr<IWICBitmapFrameDecode> frame;
                 hr = decoder->GetFrame(0, &frame);
                 if (SUCCEEDED(hr)) {
+                    // サムネイル用に縮小する場合は、変換前にスケーラーを挟む
+                    // （大きな画像の全ピクセルをメモリへ展開しないため）。
+                    Microsoft::WRL::ComPtr<IWICBitmapSource> source = frame;
+                    if (maxDimension > 0) {
+                        UINT frameWidth = 0;
+                        UINT frameHeight = 0;
+                        hr = frame->GetSize(&frameWidth, &frameHeight);
+                        if (SUCCEEDED(hr)) {
+                            const Core::ThumbnailSize target = Core::ComputeThumbnailDimensions(
+                                frameWidth, frameHeight, maxDimension);
+                            if (target.width != frameWidth || target.height != frameHeight) {
+                                Microsoft::WRL::ComPtr<IWICBitmapScaler> scaler;
+                                hr = factory->CreateBitmapScaler(&scaler);
+                                if (SUCCEEDED(hr)) {
+                                    hr = scaler->Initialize(frame.Get(), target.width,
+                                                            target.height,
+                                                            WICBitmapInterpolationModeFant);
+                                }
+                                if (SUCCEEDED(hr)) {
+                                    source = scaler;
+                                }
+                            }
+                        }
+                    }
                     Microsoft::WRL::ComPtr<IWICFormatConverter> converter;
-                    hr = factory->CreateFormatConverter(&converter);
                     if (SUCCEEDED(hr)) {
-                        hr = converter->Initialize(frame.Get(), GUID_WICPixelFormat32bppRGBA,
+                        hr = factory->CreateFormatConverter(&converter);
+                    }
+                    if (SUCCEEDED(hr)) {
+                        hr = converter->Initialize(source.Get(), GUID_WICPixelFormat32bppRGBA,
                                                    WICBitmapDitherTypeNone, nullptr, 0.0,
                                                    WICBitmapPaletteTypeCustom);
                     }
@@ -138,6 +167,17 @@ bool Texture::LoadFromFile(ID3D11Device* device, const std::wstring& path, bool 
                                  path.c_str(), nullptr, GENERIC_READ,
                                  WICDecodeMetadataCacheOnDemand, decoder);
                          });
+}
+
+bool Texture::LoadThumbnailFromFile(ID3D11Device* device, const std::wstring& path,
+                                    std::uint32_t maxDimension, bool srgb) {
+    return DecodeWithWic(device, *this, srgb,
+                         [&path](IWICImagingFactory* factory, IWICBitmapDecoder** decoder) {
+                             return factory->CreateDecoderFromFilename(
+                                 path.c_str(), nullptr, GENERIC_READ,
+                                 WICDecodeMetadataCacheOnDemand, decoder);
+                         },
+                         maxDimension);
 }
 
 bool Texture::LoadFromMemory(ID3D11Device* device, const std::uint8_t* data, std::size_t size,
