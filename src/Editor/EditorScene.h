@@ -13,6 +13,7 @@
 #include "HierarchySearch.h"
 #include "PlayEditCopy.h"
 #include "SelectionMath.h"
+#include "Shortcuts.h"
 #include "ThumbnailCache.h"
 
 #include "../Engine/Camera.h"
@@ -147,6 +148,13 @@ private:
     void PickEntityAtMouse();
     void UpdateWindowTitle();
 
+    // ショートカット判定（割り当て表経由）。キー入力待ち中と文字入力中は
+    // 発火しない。文脈（編集中/Play中）と競合時の優先は ShortcutManager が決める。
+    bool ShortcutPressed(const char* commandId);
+    // ショートカット設定ファイルの読み込みと保存（%LOCALAPPDATA%\MuDXEditor\shortcuts.json）。
+    void LoadShortcuts();
+    void SaveShortcuts();
+
     // 選択状態（複数選択）。末尾が主選択（Inspector・ギズモの基準）。
     std::uint32_t PrimarySelectedId() const {
         return m_selectedIds.empty() ? 0 : m_selectedIds.back();
@@ -268,6 +276,10 @@ private:
     Engine::Camera m_editorCamera;
 
     bool m_initialized = false;
+    // ショートカット割り当てと一覧ウィンドウの状態。
+    ShortcutManager m_shortcuts;
+    ShortcutWindowState m_shortcutWindowState;
+    bool m_showShortcuts = false;
     bool m_playing = false;
     bool m_paused = false;    // Playの一時停止中か（コマ送りで1ステップずつ進める）
     float m_timeScale = 1.0f; // Playの時間倍率（0.1〜2.0）

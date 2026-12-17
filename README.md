@@ -38,6 +38,7 @@ UnityやUnrealのように、エディタでシーンを作り、ゲームとし
 - **File > New Project... / Open Project...**: プロジェクト（`project.json` + `scenes/` + `assets/`）を作成・開く。ゲームの名前・開始シーン・ウィンドウサイズ・アンチエイリアス（MSAA倍率）は「File > Project Settings...」で編集できる。未保存の変更がある状態でシーンやプロジェクトを開こうとすると、保存するか確認される
 - **File > Save Scene**: シーンをJSONファイルに保存（Ctrl+Sでも保存できる）
 - **Edit**: Undo（Ctrl+Z）/ Redo（Ctrl+Y、Ctrl+Shift+Z）で編集を戻す・やり直す。ドラッグ操作は離した時点で1回分として記録される。Duplicate（Ctrl+D）で選択エンティティを子孫ごと複製、Deleteキーで削除
+- **ショートカット**: Edit > Shortcuts... でキー割り当ての一覧を開ける。「Change」を押してキーを押すと割り当てを変更でき（Escでキャンセル）、Clearで未割り当て、Resetで既定に戻せる。同じ割り当てが複数コマンドに付くと競合として赤く表示され、一覧で先にあるコマンドが優先される。割り当ては `%LOCALAPPDATA%\MuDXEditor\shortcuts.json` に保存され、メニューやボタンの表記にも反映される。既定では Ctrl+P でPlay/Stop、Ctrl+Alt+P でコマ送りもできる。Ctrl押下中のスナップやWASD飛行などの「押している間」系の操作は変更対象外（一覧の下部に注記あり）
 - **File > Build Game...**: 出力フォルダを選ぶと、ゲーム実行ファイルとシーン・アセットが出力される。プロジェクトを開いている場合は `project.json` と全シーンが同梱され、開始シーンから起動する
 
 プロジェクトのフォルダ構成:
