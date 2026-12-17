@@ -162,6 +162,8 @@
     <ClInclude Include="src\Editor\Shortcuts.h" />
     <ClInclude Include="src\Editor\CameraBookmarks.h" />
     <ClInclude Include="src\Editor\AxisViews.h" />
+    <ClInclude Include="src\Editor\InspectorFields.h" />
+    <ClInclude Include="src\Editor\UndoHistory.h" />
     <ClInclude Include="src\Editor\ConsoleLog.h" />
     <ClInclude Include="src\Editor\SelectionMath.h" />
     <ClInclude Include="src\Editor\PlayEditCopy.h" />
