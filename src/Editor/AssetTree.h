@@ -299,6 +299,142 @@ inline void CollectAssetFilePaths(const AssetTreeNode& node, std::vector<std::st
     }
 }
 
+// プレハブパスの比較用正規化。区切りを '/' に統一し、大文字小文字を
+// 区別せず、'.' と '..' の要素を字句的に畳む（Scene側の循環検出と同じ
+// 比較意味論に、要素の畳み込みを加えたもの）。
+inline std::string NormalizePrefabPathForCompare(const std::string& path) {
+    std::vector<std::string> parts;
+    std::string current;
+    const auto flush = [&parts, &current]() {
+        if (current == "..") {
+            if (!parts.empty() && parts.back() != "..") {
+                parts.pop_back();
+            } else {
+                parts.push_back(current);
+            }
+        } else if (!current.empty() && current != ".") {
+            parts.push_back(AssetPathToLowerAscii(current));
+        }
+        current.clear();
+    };
+    for (char c : path) {
+        if (c == '/' || c == '\\') {
+            flush();
+        } else {
+            current.push_back(c);
+        }
+    }
+    flush();
+    std::string result;
+    for (const std::string& part : parts) {
+        if (!result.empty()) {
+            result.push_back('/');
+        }
+        result += part;
+    }
+    return result;
+}
+
+// 2つのプレハブパスが同じファイルを指すか（大文字小文字・区切り・
+// '.'/'..' 要素の違いを吸収して比較する）。
+inline bool IsSamePrefabPath(const std::string& a, const std::string& b) {
+    return NormalizePrefabPathForCompare(a) == NormalizePrefabPathForCompare(b);
+}
+
+// プロジェクト基準の相対パスとして安全か検査し、正規化した形を返す。
+// 絶対パス（先頭の区切り・ドライブ指定）と、'..' でプロジェクト外へ
+// 出るパスを拒否する。'..data' のような名前の要素は通常の名前として扱う。
+inline bool NormalizeProjectRelativePath(const std::string& path, std::string& outNormalized) {
+    if (path.empty()) {
+        return false;
+    }
+    if (path.front() == '/' || path.front() == '\\') {
+        return false; // 絶対パス
+    }
+    if (path.size() >= 2 && path[1] == ':' &&
+        ((path[0] >= 'A' && path[0] <= 'Z') || (path[0] >= 'a' && path[0] <= 'z'))) {
+        return false; // ドライブ指定付きパス
+    }
+    std::vector<std::string> parts;
+    std::string current;
+    const auto flush = [&parts, &current]() {
+        if (current == "..") {
+            if (!parts.empty()) {
+                parts.pop_back();
+            } else {
+                parts.push_back(current); // 外へ出る印として残し、後で拒否する
+            }
+        } else if (!current.empty() && current != ".") {
+            parts.push_back(current);
+        }
+        current.clear();
+    };
+    for (char c : path) {
+        if (c == '/' || c == '\\') {
+            flush();
+        } else {
+            current.push_back(c);
+        }
+    }
+    flush();
+    if (parts.empty() || parts.front() == "..") {
+        return false;
+    }
+    std::string result;
+    for (const std::string& part : parts) {
+        if (!result.empty()) {
+            result.push_back('/');
+        }
+        result += part;
+    }
+    outNormalized = result;
+    return true;
+}
+
+// 正規化済み相対パスが assets/ 配下にあるか（先頭要素で判定する）。
+inline bool IsUnderAssetsDirectory(const std::string& normalizedRelativePath) {
+    const std::size_t separator = normalizedRelativePath.find('/');
+    const std::string first = separator == std::string::npos
+                                  ? normalizedRelativePath
+                                  : normalizedRelativePath.substr(0, separator);
+    return AssetPathToLowerAscii(first) == "assets" && separator != std::string::npos;
+}
+
+// Viewportドロップ位置の計算。レイが当たればその点、y=0 平面と交われば
+// その点、どちらも無い場合はカメラ前方へ一定距離置く（カメラ位置には
+// 置かない）。2D表示ではレイ原点（マウス位置）がそのまま配置位置になる。
+struct DropPosition {
+    float x = 0.0f;
+    float y = 0.0f;
+    float z = 0.0f;
+};
+
+inline DropPosition ComputeViewportDropPosition(DropPosition origin, DropPosition rayDirection,
+                                                bool raycastHit, DropPosition hitPoint,
+                                                bool is2D) {
+    if (raycastHit) {
+        return hitPoint;
+    }
+    if (is2D) {
+        return origin;
+    }
+    if (rayDirection.y < -1e-6f || rayDirection.y > 1e-6f) {
+        const float t = -origin.y / rayDirection.y;
+        if (t > 0.0f) {
+            return {origin.x + rayDirection.x * t, 0.0f, origin.z + rayDirection.z * t};
+        }
+    }
+    // 平面と交わらない（上向きレイ等）場合はカメラ前方 5 単位に置く。
+    constexpr float kForwardDistance = 5.0f;
+    DropPosition result{origin.x + rayDirection.x * kForwardDistance,
+                        origin.y + rayDirection.y * kForwardDistance,
+                        origin.z + rayDirection.z * kForwardDistance};
+    if (result.y < 0.0f) {
+        result.y = 0.0f;
+    }
+    return result;
+}
+
 // ツリー内のファイル数を数える。
 inline std::size_t CountAssetFiles(const AssetTreeNode& node) {
     std::size_t count = 0;

@@ -192,9 +192,28 @@ private:
 
     // プレハブ関連。パスはプロジェクト基準の相対パス（'/'区切り）。
     // プレハブファイルを読み込む（プロジェクトフォルダ基準）。
+    // プロジェクト外へ出るパスは拒否する。
     bool LoadPrefabText(const std::string& relativePath, std::string& outText);
     // ネスト展開用のローダー（LoadPrefabText を束ねる）。
     Engine::Scene::PrefabLoader MakePrefabLoader();
+    // プレハブ書き込みの結果（追随失敗の通知用）。
+    struct PrefabWriteResult {
+        bool written = false;
+        std::string error;                          // 書き込まなかった理由（英語）
+        std::vector<std::string> failedFollowers;   // 追随に失敗したインスタンス名
+    };
+    // プレハブJSONをファイルへ書き、他のインスタンスを追随させる。
+    // 自己参照サイクルや展開不能（ネスト先欠落等）が見込まれる場合は
+    // 書き込まずに失敗を返す。excludeRootId は書き込み元（追随対象外）。
+    PrefabWriteResult WritePrefabAndUpdateFollowers(std::uint32_t excludeRootId,
+                                                    const std::string& relativePath,
+                                                    const std::string& prefabJson);
+    // サブツリー内に、指定プレハブへのリンクを持つ子孫インスタンスが
+    // あるか（ルート自身のリンクは保存時に外れるため数えない）。
+    bool SubtreeLinksToPrefab(std::uint32_t rootId, const std::string& relativePath) const;
+    // 配置先（親）が、配置するプレハブ自身のインスタンス内部かどうか。
+    bool IsInsideOwnPrefabInstance(const std::string& relativePath,
+                                   std::uint32_t parentId) const;
     // プレハブを配置して選択する。worldPosition を渡すとワールド座標で置く。
     void InstantiatePrefabAsset(const std::string& relativePath, std::uint32_t parentId,
                                 const Core::Vec3* worldPosition = nullptr);
@@ -219,10 +238,6 @@ private:
     void LoadSceneForPlay(const std::string& relativePath);
     void StartPlay();
     void StopPlay();
-    // Playの一時停止を切り替える（音声も連動する）。
-    void SetPlayPaused(bool paused);
-    // コマ送り: 一時停止していなければ一時停止し、固定ステップを1回分進める。
-    void RequestStepFrame();
     void ShowResult(const std::string& title, const std::string& message);
 
     // Undo/Redo（シーンJSONスナップショット方式）。
@@ -243,8 +258,6 @@ private:
 
     bool m_initialized = false;
     bool m_playing = false;
-    bool m_paused = false;    // Playの一時停止中か（コマ送りで1ステップずつ進める）
-    float m_timeScale = 1.0f; // Playの時間倍率（0.1〜2.0）
     bool m_dockLayoutBuilt = false;
     unsigned int m_dockspaceId = 0;
     std::vector<std::uint32_t> m_selectedIds; // 選択中エンティティ（末尾が主選択）
@@ -263,6 +276,10 @@ private:
     std::unordered_set<std::uint32_t> m_hierarchyOpenIds;
     // Inspectorで閉じているコンポーネント欄（InspectorSection の値。入っていない欄は開いている）。
     std::unordered_set<int> m_closedInspectorSections;
+    // Inspectorの名前欄（編集中はローカルバッファに保持し、確定時だけ改名する）。
+    char m_nameEditBuffer[128] = {};
+    std::uint32_t m_nameEditEntityId = 0; // バッファが対応するエンティティ
+    bool m_nameEditActive = false;        // 名前欄が編集中か
     int m_pendingCreateKind = -1;          // 作成する種類（-1: なし）
     std::uint32_t m_pendingCreateParent = 0;
     std::vector<std::uint32_t> m_pendingDeleteIds;    // 削除するエンティティID（描画後に実行）

@@ -371,6 +371,7 @@ public:
     Entity* FindEntity(std::uint32_t id);
     const Entity* FindEntity(std::uint32_t id) const;
     // エンティティ名を変更し、名前参照のIK対象（視線・汎用チェーン）を追随させる。
+    // 改名先が別のエンティティと衝突する場合は連番で一意化する。
     void RenameEntity(std::uint32_t id, const std::string& newName);
     // 名前でエンティティを探す（最初に一致したもの。無ければ nullptr）。
     const Entity* FindEntityByName(const std::string& name) const;
@@ -426,6 +427,9 @@ public:
     std::string SerializePrefab(std::uint32_t rootId) const;
     // プレハブを配置する。ネストしたインスタンスは展開され、循環参照は
     // 検出して失敗する（0を返す）。配置したルートには prefabPath が付く。
+    // prefabPath が空の場合は失敗する。存在しない parentId への配置は、
+    // 読み込み時の挙動に合わせてルート配置（parentId 0）として扱う。
+    // 失敗した場合はシーンを変更しない。
     std::uint32_t InstantiatePrefab(const std::string& prefabJsonText,
                                     const std::string& prefabPath, std::uint32_t parentId,
                                     const PrefabLoader& loader);
@@ -444,9 +448,13 @@ public:
     void CreateDefaultScene();
 
 private:
+    // 0と使用中のIDを避けて新しいIDを発行する（ID空間の末尾では1へ戻る）。
+    std::uint32_t AllocateId();
+
     // sourceEntities 内のサブツリーをこのシーンへ複製して追加する（複製・プレハブ配置で共用）。
     // IDは新規発行し、名前はこのシーン内で一意にし、サブツリー内を指すIK対象名を張り替える。
-    // 新しいルートのIDを返す（見つからなければ0）。
+    // 新しいルートのIDを返す（見つからなければ0）。失敗時はシーンを変更しない。
+    // 存在しない parentId はルート配置（0）として扱う。
     std::uint32_t AppendSubtreeCopy(const std::vector<Entity>& sourceEntities,
                                     std::uint32_t sourceRootId, std::uint32_t parentId);
 
