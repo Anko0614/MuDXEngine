@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "AssetTree.h"
+#include "Autosave.h"
 #include "AxisViews.h"
 #include "CameraBookmarks.h"
 #include "ConsoleLog.h"
@@ -132,6 +133,27 @@ private:
     void DrawResultPopup();
     void DrawUnsavedChangesPopup();
     void DrawProjectSettingsPopup();
+    // シーンの自動保存と復旧（復旧ファイルは .mudx/autosave/ 配下）。
+    // 現在のシーンのプロジェクト基準相対パス（プロジェクト外・未保存は空）。
+    std::string CurrentSceneRelativePath() const;
+    // 自動保存のタイマーを進め、条件が揃えば復旧ファイルへ書き出す。
+    void UpdateAutosave(float deltaTime);
+    // 現在の編集状態を復旧ファイルへ書き出す（成功したら true）。
+    bool WriteAutosaveNow();
+    // 指定シーン（相対パス。空は未保存シーン）の復旧ファイルを消す。
+    void DeleteAutosaveFile(const std::string& sceneRelativePath);
+    // 現在のシーンの復旧ファイルを消す（通常保存・破棄・正常終了時）。
+    void DeleteCurrentSceneAutosave();
+    // プロジェクトオープン時に復旧ファイルを探し、候補があればダイアログを出す。
+    void ScanForRecovery();
+    // 復旧ダイアログを描き、選ばれた操作を実行する。
+    void DrawRecoveryPopup();
+    // 候補のシーンを復旧して開く（未保存状態として扱う）。
+    void RecoverCandidate(std::size_t index);
+    // 候補を破棄する（復旧ファイルを消す）。
+    void DiscardCandidate(std::size_t index);
+    // シーン切り替え時に自動保存のタイマーと前回内容を戻す。
+    void ResetAutosaveState();
     void DrawGizmo();
 
     // 未保存変更がある場合に確認を挟むための保留アクション。
@@ -454,6 +476,15 @@ private:
     int m_settingsHeight = 720;
     int m_settingsMsaaSamples = 4;
     std::string m_settingsStartScene;
+    bool m_settingsAutosaveEnabled = true;
+    int m_settingsAutosaveIntervalMinutes = 2;
+
+    // 自動保存と復旧の状態。
+    double m_autosaveTimerSeconds = 0.0; // 前回の自動保存判定からの経過秒
+    std::string m_lastAutosavedJson;     // 前回書き出したシーンJSON（変化検出用）
+    std::string m_autosaveStatusText;    // メニューバー表示（例: "Autosaved 18:20"）
+    std::vector<RecoveryCandidate> m_recoveryCandidates; // 復旧未決定の候補
+    bool m_recoveryPopupRequested = false;
 };
 
 } // namespace MuDX::Editor
