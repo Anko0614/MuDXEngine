@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <map>
 #include <string>
@@ -8,6 +9,7 @@
 
 #include "AssetTree.h"
 #include "HierarchySearch.h"
+#include "SelectionMath.h"
 #include "ThumbnailCache.h"
 
 #include "../Engine/Camera.h"
@@ -133,6 +135,27 @@ private:
     void PickEntityAtMouse();
     void UpdateWindowTitle();
 
+    // 選択状態（複数選択）。末尾が主選択（Inspector・ギズモの基準）。
+    std::uint32_t PrimarySelectedId() const {
+        return m_selectedIds.empty() ? 0 : m_selectedIds.back();
+    }
+    bool IsSelected(std::uint32_t id) const {
+        return std::find(m_selectedIds.begin(), m_selectedIds.end(), id) != m_selectedIds.end();
+    }
+    void SetSingleSelection(std::uint32_t id);
+    void ClearSelection();
+    void ToggleSelection(std::uint32_t id);
+    // 存在しないエンティティを選択から除く。
+    void PruneSelection();
+    // 選択のうち、祖先に他の選択を含まないもの（変換・削除・複製を直接適用する対象）。
+    std::vector<std::uint32_t> SelectionRoots() const;
+    // 選択全体を削除する（子孫ごと。親子同時選択でも1回だけ消す）。
+    void DeleteSelection();
+    // 選択全体（子孫ごと）が画面に収まるようエディタカメラを移動する。
+    void FocusSelected();
+    // 選択全体のワールド境界（選択＋子孫）。選択が無ければ valid=false。
+    SphereBounds ComputeSelectionBounds();
+
     // Viewport表示用レンダーターゲットをパネルサイズに合わせる。
     void EnsureViewportRenderTarget();
     // エディタカメラのビュー/投影行列（2D表示では平行投影の正面ビュー）。
@@ -188,7 +211,11 @@ private:
     bool m_playing = false;
     bool m_dockLayoutBuilt = false;
     unsigned int m_dockspaceId = 0;
-    std::uint32_t m_selectedId = 0;
+    std::vector<std::uint32_t> m_selectedIds; // 選択中エンティティ（末尾が主選択）
+    std::uint32_t m_selectionAnchorId = 0;    // Shift範囲選択の起点
+    bool m_hierarchyFocused = false;          // Hierarchyパネルにフォーカスがあるか（Fキー用）
+    std::vector<std::uint32_t> m_hierarchyDisplayOrder; // 前フレームのHierarchy表示順（範囲選択用）
+    std::vector<std::uint32_t> m_hierarchyDisplayOrderBuilding; // 今フレーム構築中の表示順
     char m_hierarchySearchBuffer[128] = {}; // Hierarchy検索の入力
     // Hierarchyで開いているエンティティID（検索の強制展開で開閉状態を壊さないため自前で保持）。
     std::unordered_set<std::uint32_t> m_hierarchyOpenIds;
@@ -196,10 +223,23 @@ private:
     std::unordered_set<int> m_closedInspectorSections;
     int m_pendingCreateKind = -1;          // 作成する種類（-1: なし）
     std::uint32_t m_pendingCreateParent = 0;
-    std::uint32_t m_pendingDeleteId = 0;   // 削除するエンティティID（0: なし）
-    std::uint32_t m_pendingDuplicateId = 0;
+    std::vector<std::uint32_t> m_pendingDeleteIds;    // 削除するエンティティID（描画後に実行）
+    std::vector<std::uint32_t> m_pendingDuplicateIds; // 複製するエンティティID（描画後に実行）
     int m_gizmoOperation = 0; // 0:移動 1:回転 2:拡大（ImGuizmo::OPERATIONと対応）
     bool m_gizmoLocal = true; // true:ローカル軸、false:ワールド軸
+
+    // スナップ設定（エディタ内に保持し、シーンJSONには含めない）。
+    bool m_snapEnabled = false;
+    float m_snapMove = 0.25f;       // 移動の刻み
+    float m_snapRotateDegrees = 15.0f; // 回転の刻み（度）
+    float m_snapScale = 0.1f;       // 拡縮の刻み
+
+    // ギズモドラッグ中の状態。ドラッグ開始時のピボットと各対象のワールド行列を
+    // 保持し、現在のピボットとの差分を適用する（グループ変換とスナップのため）。
+    bool m_gizmoDragging = false;
+    Core::Mat4 m_gizmoPivotStart = Core::Mat4Identity();
+    Core::Mat4 m_gizmoPivotCurrent = Core::Mat4Identity();
+    std::vector<std::pair<std::uint32_t, Core::Mat4>> m_gizmoStartWorlds;
 
     // Viewportパネル（前フレームの描画結果を入力判定に使う）。
     Graphics::GraphicsDevice::RenderTarget m_viewportTarget;
