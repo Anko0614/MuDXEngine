@@ -121,6 +121,19 @@ std::wstring GetExeDirectory() {
     return std::filesystem::path(buffer).parent_path().wstring();
 }
 
+// ショートカット設定ファイルのパス。ユーザーごとの設定として
+// %LOCALAPPDATA%\MuDXEditor\shortcuts.json に置き、環境変数が取れない場合は
+// 実行ファイルの隣にフォールバックする。環境変数は SDLCheck 対策で
+// GetEnvironmentVariableW を使う（std::getenv は C4996 になる）。
+std::filesystem::path GetShortcutsFilePath() {
+    wchar_t buffer[MAX_PATH]{};
+    const DWORD length = GetEnvironmentVariableW(L"LOCALAPPDATA", buffer, MAX_PATH);
+    if (length > 0 && length < MAX_PATH) {
+        return std::filesystem::path(buffer) / L"MuDXEditor" / L"shortcuts.json";
+    }
+    return std::filesystem::path(GetExeDirectory()) / L"shortcuts.json";
+}
+
 // ファイル名として安全な文字列にする（ビルド出力のexe名用）。
 std::wstring SanitizeFileName(const std::string& name) {
     std::wstring result;
@@ -527,7 +540,54 @@ bool EditorScene::Initialize(Engine::Engine& engine) {
 
     m_initialized = true;
     Core::LogInfo("MuDX Editor initialized");
+    // キー名の解決にImGuiコンテキストが要るため、初期化の最後に読み込む。
+    LoadShortcuts();
     return true;
+}
+
+void EditorScene::LoadShortcuts() {
+    const std::filesystem::path path = GetShortcutsFilePath();
+    std::ifstream file(path);
+    if (!file) {
+        return; // 設定ファイルが無ければ既定割り当てのまま
+    }
+    const std::string text{std::istreambuf_iterator<char>(file),
+                           std::istreambuf_iterator<char>()};
+    if (!m_shortcuts.DeserializeFromJson(text)) {
+        // 壊れた設定では既定値で起動する（エディタ自体は止めない）。
+        Core::LogWarning("Editor: shortcuts file is invalid, using default bindings");
+        return;
+    }
+    Core::LogInfo("Editor: shortcuts loaded");
+}
+
+void EditorScene::SaveShortcuts() {
+    const std::filesystem::path path = GetShortcutsFilePath();
+    std::error_code error;
+    std::filesystem::create_directories(path.parent_path(), error);
+    std::ofstream file(path);
+    if (!file) {
+        Core::LogWarning("Editor: could not save shortcuts file");
+        return;
+    }
+    file << m_shortcuts.SerializeToJson();
+}
+
+bool EditorScene::ShortcutPressed(const char* commandId) {
+    // 割り当てのキー入力待ち中と文字入力中は、通常ショートカットを発火させない。
+    const ImGuiIO& io = ImGui::GetIO();
+    if (m_shortcutWindowState.capture.IsActive() || io.WantTextInput) {
+        return false;
+    }
+    const ShortcutBinding& binding = m_shortcuts.GetBinding(commandId);
+    if (!binding.IsAssigned() || !ImGui::IsKeyPressed(binding.key, false)) {
+        return false;
+    }
+    // 文脈で絞り、競合時は表の順で優先する（ShortcutManager の規則）。
+    const ShortcutCommand* winner = m_shortcuts.ResolveWinner(
+        binding.key, io.KeyCtrl, io.KeyShift, io.KeyAlt,
+        m_playing ? ShortcutMode::Play : ShortcutMode::Edit);
+    return winner && std::strcmp(winner->id, commandId) == 0;
 }
 
 void EditorScene::EnsureViewportRenderTarget() {
@@ -595,11 +655,12 @@ void EditorScene::UpdateEditorCamera(float deltaTime) {
     const bool middleHeld = input.IsMouseButtonDown(Platform::MouseButton::Middle);
     const Core::Vec2 mouseDelta = input.GetMouseDelta();
 
-    // ギズモのモード切替（W/E/R）。右ボタン飛行中と文字入力中は除く。
+    // ギズモのモード切替（割り当て表経由、既定はW/E/R）。
+    // 右ボタン飛行中とウィジェットのキーボード使用中は除く（従来どおり）。
     if (viewportHovered && !rightHeld && !io.WantCaptureKeyboard) {
-        if (input.IsKeyPressed(Platform::Key::W)) m_gizmoOperation = 0;
-        if (input.IsKeyPressed(Platform::Key::E)) m_gizmoOperation = 1;
-        if (input.IsKeyPressed(Platform::Key::R)) m_gizmoOperation = 2;
+        if (ShortcutPressed("gizmo_move")) m_gizmoOperation = 0;
+        if (ShortcutPressed("gizmo_rotate")) m_gizmoOperation = 1;
+        if (ShortcutPressed("gizmo_scale")) m_gizmoOperation = 2;
     }
 
     // 2D表示: ドラッグでパン、ホイールでズーム、右ボタン+WASDでもパンする。
@@ -935,12 +996,16 @@ void EditorScene::FrameUpdate(float deltaTime) {
             m_engine->GetInput().IsMouseButtonPressed(Platform::MouseButton::Left)) {
             PickEntityAtMouse();
         }
-        // Ctrl+Shift+P で一時停止を切り替える（Unity風）。
-        // 文字入力中はImGui側を優先する。
-        ImGuiIO& playIo = ImGui::GetIO();
-        if (!playIo.WantTextInput && playIo.KeyCtrl && playIo.KeyShift &&
-            ImGui::IsKeyPressed(ImGuiKey_P)) {
+        // Play制御ショートカット（割り当て表経由、文字入力中はImGui側を優先）。
+        if (ShortcutPressed("play_toggle")) {
+            StopPlay();
+            return;
+        }
+        if (ShortcutPressed("toggle_pause")) {
             SetPlayPaused(!m_paused);
+        }
+        if (ShortcutPressed("step_frame")) {
+            RequestStepFrame();
         }
         return;
     }
@@ -956,40 +1021,33 @@ void EditorScene::FrameUpdate(float deltaTime) {
         PickEntityAtMouse();
     }
 
-    // Deleteキーで選択中エンティティを削除する（文字入力中は除く）。
+    // 編集ショートカット（割り当て表経由。文字入力中はImGui側の操作を優先する）。
+    // Play開始したらこのフレームの編集操作は行わない。
+    if (ShortcutPressed("play_toggle")) {
+        StartPlay();
+        return;
+    }
+    if (ShortcutPressed("undo")) {
+        Undo();
+    }
+    if (ShortcutPressed("redo") || ShortcutPressed("redo_alt")) {
+        Redo();
+    }
+    if (ShortcutPressed("save_scene")) {
+        SaveScene(false);
+    }
+    if (ShortcutPressed("duplicate")) {
+        DuplicateSelected();
+    }
+    // 削除は、ウィジェットがキーボードを使っている間も発火させない（従来どおり）。
     if (!m_selectedIds.empty() && !io.WantCaptureKeyboard &&
-        input.IsKeyPressed(Platform::Key::Delete)) {
+        ShortcutPressed("delete_selection")) {
         DeleteSelection();
     }
-
-    // Fキーで選択全体へフォーカスする（ViewportかHierarchyにフォーカスがあるとき）。
-    if (!m_selectedIds.empty() && !io.WantTextInput &&
-        (m_viewportHovered || m_hierarchyFocused) && ImGui::IsKeyPressed(ImGuiKey_F)) {
+    // フォーカスはViewportかHierarchyにフォーカスがあるときだけ効く（従来どおり）。
+    if (!m_selectedIds.empty() && (m_viewportHovered || m_hierarchyFocused) &&
+        ShortcutPressed("frame_selected")) {
         FocusSelected();
-    }
-
-    // 編集ショートカット（文字入力中はImGui側の操作を優先する）。
-    if (!io.WantTextInput) {
-        const bool ctrl = input.IsKeyDown(Platform::Key::LeftControl) ||
-                          input.IsKeyDown(Platform::Key::RightControl);
-        const bool shift = input.IsKeyDown(Platform::Key::LeftShift) ||
-                           input.IsKeyDown(Platform::Key::RightShift);
-        if (ctrl && input.IsKeyPressed(Platform::Key::Z)) {
-            if (shift) {
-                Redo();
-            } else {
-                Undo();
-            }
-        }
-        if (ctrl && input.IsKeyPressed(Platform::Key::Y)) {
-            Redo();
-        }
-        if (ctrl && input.IsKeyPressed(Platform::Key::S)) {
-            SaveScene(false);
-        }
-        if (ctrl && input.IsKeyPressed(Platform::Key::D)) {
-            DuplicateSelected();
-        }
     }
 }
 
@@ -2460,7 +2518,9 @@ void EditorScene::DrawMenuBar() {
             if (ImGui::MenuItem("Open Scene...")) {
                 RequestAction(PendingAction::OpenSceneDialog);
             }
-            if (ImGui::MenuItem("Save Scene")) {
+            const std::string saveShortcut = m_shortcuts.ShortcutLabel("save_scene");
+            if (ImGui::MenuItem("Save Scene",
+                                saveShortcut.empty() ? nullptr : saveShortcut.c_str())) {
                 SaveScene(false);
             }
             if (ImGui::MenuItem("Save Scene As...")) {
@@ -2500,32 +2560,65 @@ void EditorScene::DrawMenuBar() {
             ImGui::EndMenu();
         }
         if (ImGui::BeginMenu("Edit")) {
+            // メニューのショートカット表記は現在の割り当てに追随させる。
+            const auto menuShortcut = [this](const char* commandId) {
+                const std::string label = m_shortcuts.ShortcutLabel(commandId);
+                return label;
+            };
+            const std::string undoShortcut = menuShortcut("undo");
+            const std::string redoShortcut = menuShortcut("redo");
+            const std::string duplicateShortcut = menuShortcut("duplicate");
+            const std::string deleteShortcut = menuShortcut("delete_selection");
+            const std::string frameShortcut = menuShortcut("frame_selected");
+            const std::string playShortcut = menuShortcut("play_toggle");
+            const std::string pauseShortcut = menuShortcut("toggle_pause");
+            const std::string stepShortcut = menuShortcut("step_frame");
+            const auto labelOrNull = [](const std::string& label) {
+                return label.empty() ? nullptr : label.c_str();
+            };
             ImGui::BeginDisabled(m_playing);
-            if (ImGui::MenuItem("Undo", "Ctrl+Z", false, !m_undoStack.empty())) {
+            if (ImGui::MenuItem("Undo", labelOrNull(undoShortcut), false,
+                                !m_undoStack.empty())) {
                 Undo();
             }
-            if (ImGui::MenuItem("Redo", "Ctrl+Y", false, !m_redoStack.empty())) {
+            if (ImGui::MenuItem("Redo", labelOrNull(redoShortcut), false,
+                                !m_redoStack.empty())) {
                 Redo();
             }
             ImGui::Separator();
-            if (ImGui::MenuItem("Duplicate", "Ctrl+D", false, !m_selectedIds.empty())) {
+            if (ImGui::MenuItem("Duplicate", labelOrNull(duplicateShortcut), false,
+                                !m_selectedIds.empty())) {
                 DuplicateSelected();
             }
-            if (ImGui::MenuItem("Delete", "Del", false, !m_selectedIds.empty())) {
+            if (ImGui::MenuItem("Delete", labelOrNull(deleteShortcut), false,
+                                !m_selectedIds.empty())) {
                 DeleteSelection();
             }
-            if (ImGui::MenuItem("Frame Selected", "F", false, !m_selectedIds.empty())) {
+            if (ImGui::MenuItem("Frame Selected", labelOrNull(frameShortcut), false,
+                                !m_selectedIds.empty())) {
                 FocusSelected();
             }
             ImGui::EndDisabled();
             ImGui::Separator();
-            // Play制御（一時停止とコマ送り）はPlay中のみ有効。
-            if (ImGui::MenuItem(m_paused ? "Resume" : "Pause", "Ctrl+Shift+P", false,
-                                m_playing)) {
+            // Play制御はPlay中のみ有効（一時停止とコマ送り）。
+            if (ImGui::MenuItem(m_playing ? "Stop" : "Play", labelOrNull(playShortcut))) {
+                if (m_playing) {
+                    StopPlay();
+                } else {
+                    StartPlay();
+                }
+            }
+            if (ImGui::MenuItem(m_paused ? "Resume" : "Pause", labelOrNull(pauseShortcut),
+                                false, m_playing)) {
                 SetPlayPaused(!m_paused);
             }
-            if (ImGui::MenuItem("Step One Frame", nullptr, false, m_playing)) {
+            if (ImGui::MenuItem("Step One Frame", labelOrNull(stepShortcut), false,
+                                m_playing)) {
                 RequestStepFrame();
+            }
+            ImGui::Separator();
+            if (ImGui::MenuItem("Shortcuts...")) {
+                m_showShortcuts = true;
             }
             ImGui::EndMenu();
         }
@@ -2534,7 +2627,7 @@ void EditorScene::DrawMenuBar() {
             if (ImGui::Button("Stop")) {
                 StopPlay();
             }
-            // 一時停止の切り替え（Ctrl+Shift+Pでも可）。一時停止中は強調表示する。
+            // 一時停止の切り替え（ショートカットでも可）。一時停止中は強調表示する。
             // クリックで m_paused が反転するため、Push/Pop の判定は描画前の値で揃える。
             const bool pauseHighlighted = m_paused;
             if (pauseHighlighted) {
@@ -2547,7 +2640,13 @@ void EditorScene::DrawMenuBar() {
                 ImGui::PopStyleColor();
             }
             if (ImGui::IsItemHovered()) {
-                ImGui::SetTooltip("Pause / resume simulation (Ctrl+Shift+P)");
+                const std::string pauseShortcut = m_shortcuts.ShortcutLabel("toggle_pause");
+                if (pauseShortcut.empty()) {
+                    ImGui::SetTooltip("Pause / resume simulation");
+                } else {
+                    ImGui::SetTooltip("Pause / resume simulation (%s)",
+                                      pauseShortcut.c_str());
+                }
             }
             // コマ送り。押し続けると連続で進む（再生中に押すと一時停止して進む）。
             ImGui::Button("Step");
@@ -2608,9 +2707,18 @@ void EditorScene::DrawMenuBar() {
                     ImGui::PopStyleColor();
                 }
             };
-            toolButton("Move (W)", 0);
-            toolButton("Rotate (E)", 1);
-            toolButton("Scale (R)", 2);
+            // ボタン表記も現在の割り当てに追随させる（未割り当てはキー表記なし）。
+            const auto toolLabel = [this](const char* name, const char* commandId) {
+                const std::string shortcut = m_shortcuts.ShortcutLabel(commandId);
+                return shortcut.empty() ? std::string(name)
+                                        : std::string(name) + " (" + shortcut + ")";
+            };
+            const std::string moveLabel = toolLabel("Move", "gizmo_move");
+            const std::string rotateLabel = toolLabel("Rotate", "gizmo_rotate");
+            const std::string scaleLabel = toolLabel("Scale", "gizmo_scale");
+            toolButton(moveLabel.c_str(), 0);
+            toolButton(rotateLabel.c_str(), 1);
+            toolButton(scaleLabel.c_str(), 2);
             ImGui::Checkbox("Local", &m_gizmoLocal);
             ImGui::Separator();
             // スナップ設定（Ctrl押下中も一時的に有効になる）。
@@ -5722,14 +5830,30 @@ void EditorScene::DrawViewportPanel() {
     // ギズモはViewport画像の上に描く（このウィンドウのドローリストを使う）。
     DrawGizmo();
 
-    // 操作案内を画像下部に重ねる。
-    const char* help =
-        m_playing ? "Playing: main camera view. Press Stop to return to editing."
-                  : (m_viewport2D
-                         ? "Viewport 2D: Left-click = Select, Ctrl+click = Multi-select, F = Frame Selected, W/E/R = Gizmo, Drag = Pan, Wheel = Zoom"
-                         : "Viewport: Left-click = Select, Ctrl+click = Multi-select, F = Frame Selected, W/E/R = Gizmo, Right-hold + WASD = Fly (Shift = Fast), Middle-drag = Pan, Wheel = Dolly");
+    // 操作案内を画像下部に重ねる（キー表記は現在の割り当てに追随させる）。
+    std::string help;
+    if (m_playing) {
+        help = "Playing: main camera view. Press Stop to return to editing.";
+    } else {
+        const std::string frameShortcut = m_shortcuts.ShortcutLabel("frame_selected");
+        const std::string gizmoShortcuts = m_shortcuts.ShortcutLabel("gizmo_move") + "/" +
+                                           m_shortcuts.ShortcutLabel("gizmo_rotate") + "/" +
+                                           m_shortcuts.ShortcutLabel("gizmo_scale");
+        help = m_viewport2D ? "Viewport 2D: Left-click = Select, Ctrl+click = Multi-select"
+                            : "Viewport: Left-click = Select, Ctrl+click = Multi-select";
+        if (!frameShortcut.empty()) {
+            help += ", " + frameShortcut + " = Frame Selected";
+        }
+        if (gizmoShortcuts != "//") {
+            help += ", " + gizmoShortcuts + " = Gizmo";
+        }
+        help += m_viewport2D ? ", Drag = Pan, Wheel = Zoom"
+                             : ", Right-hold + WASD = Fly (Shift = Fast), Middle-drag = Pan, "
+                               "Wheel = Dolly";
+    }
     ImGui::GetWindowDrawList()->AddText(
-        {imagePos.x + 10.0f, imagePos.y + avail.y - 22.0f}, IM_COL32(200, 210, 225, 200), help);
+        {imagePos.x + 10.0f, imagePos.y + avail.y - 22.0f}, IM_COL32(200, 210, 225, 200),
+        help.c_str());
 
     ImGui::End();
 }
@@ -5782,6 +5906,10 @@ void EditorScene::Render() {
     DrawProjectPanel();
     DrawViewportPanel();
     DrawConsolePanel();
+    if (m_showShortcuts &&
+        DrawShortcutsWindow(m_shortcuts, m_shortcutWindowState, m_showShortcuts)) {
+        SaveShortcuts();
+    }
     DrawResultPopup();
     DrawUnsavedChangesPopup();
     DrawProjectSettingsPopup();
