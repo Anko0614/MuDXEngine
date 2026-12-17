@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "../Core/Math.h"
@@ -16,9 +17,9 @@ namespace MuDX::Editor {
 // 行列はエンジン全体と同じ行優先・行ベクトル方式（点 p の変換は p * M）。
 
 // 値を刻みの倍数へ丸める（最も近い倍数。ちょうど中間は0から遠い方へ）。
-// 刻みが0以下なら値をそのまま返す。負の値でも対称に丸める。
+// 刻みが0以下・非有限なら値をそのまま返す。負の値でも対称に丸める。
 inline float SnapValue(float value, float step) {
-    if (step <= 0.0f || !std::isfinite(value)) {
+    if (step <= 0.0f || !std::isfinite(step) || !std::isfinite(value)) {
         return value;
     }
     return std::round(value / step) * step;
@@ -32,7 +33,7 @@ inline Core::Vec3 SnapVec3(Core::Vec3 value, float step) {
 // スケール用の丸め。丸めた結果が0になると潰れてしまうため、
 // 0になった場合は符号を保ったまま1刻み分にする。
 inline float SnapScaleValue(float value, float step) {
-    if (step <= 0.0f || !std::isfinite(value)) {
+    if (step <= 0.0f || !std::isfinite(step) || !std::isfinite(value)) {
         return value;
     }
     const float snapped = SnapValue(value, step);
@@ -113,7 +114,7 @@ inline float RotationDeltaAngleAxis(const Core::Mat4& startRotation,
 // 開始回転自体は変えない（ドラッグ開始時の向きを基準にする）。
 inline Core::Mat4 SnapRotation(const Core::Mat4& startRotation, const Core::Mat4& currentRotation,
                                float stepDegrees) {
-    if (stepDegrees <= 0.0f) {
+    if (stepDegrees <= 0.0f || !std::isfinite(stepDegrees)) {
         return currentRotation;
     }
     Core::Vec3 axis{};
@@ -135,6 +136,8 @@ enum class GizmoSnapOperation {
 
 // ピボット行列へスナップを適用する。操作中の種類に対応する成分だけを丸める
 // （移動中に既存のスケールが丸められて変わる、といった副作用を防ぐ）。
+// さらに、開始時から変わっていない成分は丸めない。Topビューのように
+// ドラッグ平面外の軸（Y）が見えない画面では、丸めると見えない軸が跳ぶため。
 inline Core::Mat4 SnapPivotMatrix(const Core::Mat4& startPivot, const Core::Mat4& currentPivot,
                                   GizmoSnapOperation operation, float snapMove,
                                   float snapRotateDegrees, float snapScale) {
@@ -147,8 +150,20 @@ inline Core::Mat4 SnapPivotMatrix(const Core::Mat4& startPivot, const Core::Mat4
     Core::Vec3 scale{};
     Core::Mat4DecomposeTRS(currentPivot, pos, rot, scale);
 
+    // 開始時から変わった成分だけを丸める（分解の丸め誤差程度の差は変化なしとみなす）。
+    constexpr float kChangedEpsilon = 1e-5f;
+    const auto snapChanged = [](float current, float start, float step) {
+        return std::abs(current - start) > kChangedEpsilon ? SnapValue(current, step) : current;
+    };
+    const auto snapScaleChanged = [](float current, float start, float step) {
+        return std::abs(current - start) > kChangedEpsilon ? SnapScaleValue(current, step)
+                                                           : current;
+    };
+
     if (operation == GizmoSnapOperation::Translate) {
-        pos = SnapVec3(pos, snapMove);
+        pos = {snapChanged(pos.x, startPos.x, snapMove),
+               snapChanged(pos.y, startPos.y, snapMove),
+               snapChanged(pos.z, startPos.z, snapMove)};
     } else if (operation == GizmoSnapOperation::Rotate) {
         const Core::Mat4 startRotation = Core::Mat4ComposeTRS({0.0f, 0.0f, 0.0f}, startRot,
                                                               {1.0f, 1.0f, 1.0f});
@@ -159,8 +174,9 @@ inline Core::Mat4 SnapPivotMatrix(const Core::Mat4& startPivot, const Core::Mat4
         Core::Vec3 snappedScale{};
         Core::Mat4DecomposeTRS(snapped, snappedPos, rot, snappedScale);
     } else {
-        scale = {SnapScaleValue(scale.x, snapScale), SnapScaleValue(scale.y, snapScale),
-                 SnapScaleValue(scale.z, snapScale)};
+        scale = {snapScaleChanged(scale.x, startScale.x, snapScale),
+                 snapScaleChanged(scale.y, startScale.y, snapScale),
+                 snapScaleChanged(scale.z, startScale.z, snapScale)};
     }
     return Core::Mat4ComposeTRS(pos, rot, scale);
 }
@@ -173,11 +189,16 @@ struct SphereBounds {
 };
 
 // 2つのバウンディング球を両方含む球にまとめる。
+// 非有限の球（壊れたTransform由来）は無視し、有限な側を保つ。
 inline SphereBounds MergeSphereBounds(const SphereBounds& a, const SphereBounds& b) {
-    if (!a.valid) {
-        return b;
+    const auto isUsable = [](const SphereBounds& bounds) {
+        return bounds.valid && std::isfinite(bounds.center.x) && std::isfinite(bounds.center.y) &&
+               std::isfinite(bounds.center.z) && std::isfinite(bounds.radius);
+    };
+    if (!isUsable(a)) {
+        return isUsable(b) ? b : SphereBounds{};
     }
-    if (!b.valid) {
+    if (!isUsable(b)) {
         return a;
     }
     const Core::Vec3 delta = b.center - a.center;
@@ -196,7 +217,7 @@ inline SphereBounds MergeSphereBounds(const SphereBounds& a, const SphereBounds&
 // バウンディング球が画角に収まるカメラ距離（中心までの距離）。
 // 縦横どちらの画角でも収まるよう、小さい方の半画角で計算する。
 inline float ComputeFocusDistance(float radius, float fovYRadians, float aspect) {
-    const float safeRadius = std::max(radius, 0.05f);
+    const float safeRadius = std::isfinite(radius) ? std::max(radius, 0.05f) : 0.05f;
     const float halfY = std::clamp(fovYRadians * 0.5f, 0.05f, 1.5f);
     const float safeAspect = aspect > 0.0f ? aspect : 1.0f;
     const float halfX = std::atan(std::tan(halfY) * safeAspect);
@@ -206,7 +227,7 @@ inline float ComputeFocusDistance(float radius, float fovYRadians, float aspect)
 
 // 2D表示でバウンディング球が収まる平行投影の半分の高さ。
 inline float ComputeOrthoHalfHeight(float radius, float aspect) {
-    const float safeRadius = std::max(radius, 0.05f);
+    const float safeRadius = std::isfinite(radius) ? std::max(radius, 0.05f) : 0.05f;
     const float safeAspect = aspect > 0.0f ? aspect : 1.0f;
     return std::max(safeRadius, safeRadius / safeAspect);
 }
@@ -291,5 +312,142 @@ inline Core::Mat4 ComputeGroupDelta(const Core::Mat4& pivotStart, const Core::Ma
 inline Core::Mat4 ApplyGroupDelta(const Core::Mat4& worldStart, const Core::Mat4& delta) {
     return Core::Mat4Multiply(worldStart, delta);
 }
+
+// 選択の中で、対象エンティティの表示基準になるルートを求める。
+// 対象自身がルートなら対象、そうでなければ祖先のルート、無ければ先頭のルート。
+// 複数選択Inspectorの表示値とデルタ基準に使う（主選択が子の場合でも
+// 表示がドラッグに追随するようにするため）。
+inline std::uint32_t FindSelectionRootOf(
+    std::uint32_t id, const std::vector<std::uint32_t>& roots,
+    const std::unordered_map<std::uint32_t, std::uint32_t>& parentById) {
+    if (roots.empty()) {
+        return 0;
+    }
+    const std::unordered_set<std::uint32_t> rootSet(roots.begin(), roots.end());
+    std::unordered_set<std::uint32_t> visited;
+    std::uint32_t cursor = id;
+    while (cursor != 0 && visited.insert(cursor).second) {
+        if (rootSet.find(cursor) != rootSet.end()) {
+            return cursor;
+        }
+        const auto it = parentById.find(cursor);
+        cursor = it != parentById.end() ? it->second : 0;
+    }
+    return roots[0];
+}
+
+// 複数選択スケール編集の1成分分の適用値。
+// 基準の開始値が正で表示値も正なら比率で適用し（符号は対象の開始値の符号を保つ）、
+// そうでなければ加算デルタで適用する。結果は欄の範囲（0.01〜100、負側は対称）へ
+// 収めるが、開始値0の成分は比率適用では0のままにする。
+// 開始値から毎回計算するため、ドラッグを往復しても値がドリフトしない。
+inline float ComputeMultiScaleComponent(float startScale, float baseStartScale,
+                                        float baseDisplayScale) {
+    if (!std::isfinite(startScale) || !std::isfinite(baseStartScale) ||
+        !std::isfinite(baseDisplayScale)) {
+        return startScale;
+    }
+    constexpr float kMinScale = 0.01f;
+    constexpr float kMaxScale = 100.0f;
+    if (baseStartScale > 1e-6f && baseDisplayScale > 0.0f) {
+        const float result = startScale * (baseDisplayScale / baseStartScale);
+        if (startScale > 0.0f) {
+            return std::clamp(result, kMinScale, kMaxScale);
+        }
+        if (startScale < 0.0f) {
+            return std::clamp(result, -kMaxScale, -kMinScale);
+        }
+        return 0.0f;
+    }
+    const float result = startScale + (baseDisplayScale - baseStartScale);
+    if (result > 0.0f) {
+        return std::clamp(result, kMinScale, kMaxScale);
+    }
+    if (result < 0.0f) {
+        return std::clamp(result, -kMaxScale, -kMinScale);
+    }
+    return kMinScale;
+}
+
+// 複数選択Transform編集のドラッグセッション。
+// ドラッグ開始時の各ルートのTransformと基準値を保持し、表示値の変化を
+// 開始値からのデルタとして適用する。フレームごとの比率×クランプ方式と違い、
+// ドラッグを往復しても元の値へ正確に戻る（ギズモの開始行列方式と同じ考え方）。
+struct MultiTransformDragSession {
+    struct RootStart {
+        std::uint32_t id = 0;
+        Core::Vec3 position{};
+        Core::Vec3 rotation{}; // ラジアン
+        Core::Vec3 scale{1.0f, 1.0f, 1.0f};
+    };
+
+    bool active = false;
+    std::uint32_t baseId = 0; // 表示基準のルートID
+    Core::Vec3 basePosition{};
+    Core::Vec3 baseRotation{}; // ラジアン
+    Core::Vec3 baseScale{1.0f, 1.0f, 1.0f};
+    // 表示値（ドラッグで変化する。回転は度）。セッション中は保持し続ける。
+    float displayPosition[3] = {0.0f, 0.0f, 0.0f};
+    float displayRotationDeg[3] = {0.0f, 0.0f, 0.0f};
+    float displayScale[3] = {1.0f, 1.0f, 1.0f};
+    std::vector<RootStart> roots;
+
+    void Begin(std::uint32_t base, std::vector<RootStart> rootStarts, Core::Vec3 position,
+               Core::Vec3 rotationRad, Core::Vec3 scale) {
+        active = true;
+        baseId = base;
+        roots = std::move(rootStarts);
+        basePosition = position;
+        baseRotation = rotationRad;
+        baseScale = scale;
+        displayPosition[0] = position.x;
+        displayPosition[1] = position.y;
+        displayPosition[2] = position.z;
+        constexpr float kRadToDeg = 180.0f / 3.14159265f;
+        displayRotationDeg[0] = rotationRad.x * kRadToDeg;
+        displayRotationDeg[1] = rotationRad.y * kRadToDeg;
+        displayRotationDeg[2] = rotationRad.z * kRadToDeg;
+        displayScale[0] = scale.x;
+        displayScale[1] = scale.y;
+        displayScale[2] = scale.z;
+    }
+
+    void End() {
+        active = false;
+        roots.clear();
+    }
+
+    // セッションの対象ルートが現在のルート列と一致するか（選択変更の検出用）。
+    bool MatchesRoots(const std::vector<std::uint32_t>& currentRoots) const {
+        if (!active || roots.size() != currentRoots.size()) {
+            return false;
+        }
+        for (std::size_t i = 0; i < roots.size(); ++i) {
+            if (roots[i].id != currentRoots[i]) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    Core::Vec3 PositionFor(const RootStart& root) const {
+        return {root.position.x + (displayPosition[0] - basePosition.x),
+                root.position.y + (displayPosition[1] - basePosition.y),
+                root.position.z + (displayPosition[2] - basePosition.z)};
+    }
+
+    Core::Vec3 RotationFor(const RootStart& root) const {
+        constexpr float kDegToRad = 3.14159265f / 180.0f;
+        return {root.rotation.x + (displayRotationDeg[0] * kDegToRad - baseRotation.x),
+                root.rotation.y + (displayRotationDeg[1] * kDegToRad - baseRotation.y),
+                root.rotation.z + (displayRotationDeg[2] * kDegToRad - baseRotation.z)};
+    }
+
+    Core::Vec3 ScaleFor(const RootStart& root) const {
+        return {ComputeMultiScaleComponent(root.scale.x, baseScale.x, displayScale[0]),
+                ComputeMultiScaleComponent(root.scale.y, baseScale.y, displayScale[1]),
+                ComputeMultiScaleComponent(root.scale.z, baseScale.z, displayScale[2])};
+    }
+};
 
 } // namespace MuDX::Editor

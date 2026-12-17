@@ -9,7 +9,7 @@ namespace MuDX::Engine {
 class Camera {
 public:
     Core::Vec3 GetPosition() const { return m_position; }
-    void SetPosition(Core::Vec3 position) { m_position = position; }
+    void SetPosition(Core::Vec3 position);
 
     float GetYaw() const { return m_yaw; }
     float GetPitch() const { return m_pitch; }
@@ -22,7 +22,7 @@ public:
     // カメラの上方向ベクトル（真上ビューでは +Z、真下ビューでは -Z）。
     Core::Vec3 GetUpVector() const;
 
-    void Move(Core::Vec3 delta) { m_position = m_position + delta; }
+    void Move(Core::Vec3 delta);
     void Rotate(float deltaYaw, float deltaPitch);
 
     Core::Mat4 GetViewMatrix() const;

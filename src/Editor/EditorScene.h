@@ -187,6 +187,9 @@ private:
     void GoToEditorView(const EditorViewState& view);
     // 補間の進行と中断判定（補間中に入力があったらその場で止まる）。
     void UpdateViewTransition(float deltaTime);
+    // 補間を取り消す。補間途中だった場合は軸方向の表示も外す
+    // （中間姿勢はどの軸方向にも合っていないため）。
+    void CancelViewTransition();
     // スロット（1〜9）へ現在の視点を保存する／スロットの視点へ移動する。
     void SaveBookmarkSlot(int slot);
     void RecallBookmarkSlot(int slot);
@@ -316,6 +319,9 @@ private:
     void Redo();
     // 編集が確定していたら（ドラッグ中でなければ）履歴へ積む。
     void CommitUndoIfChanged();
+    // ドラッグ操作（Inspectorの数値ドラッグ・ギズモ・文字入力）が進行中か。
+    // 進行中はUndo確定を待ち、シーンを書き換えるショートカットも発火させない。
+    bool IsDragInteractionActive() const;
     void ResetUndoHistory();
     void DuplicateSelected();
 
@@ -441,6 +447,8 @@ private:
 
     // Undo/Redo履歴（シーンJSONのスナップショット。集約規則はUndoHistory参照）。
     UndoHistory m_undoHistory;
+    // 複数選択Transform編集のドラッグセッション（開始値から適用するため）。
+    MultiTransformDragSession m_multiDragSession;
     std::string m_lastTitle;
 
     bool m_popupRequested = false;

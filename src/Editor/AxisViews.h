@@ -114,20 +114,35 @@ inline float DistanceForOrthoHalfHeight(float orthoHalfHeight, float fovYRadians
     return tanHalf > 0.0f ? std::max(orthoHalfHeight, 0.01f) / tanHalf : 0.01f;
 }
 
+// 平行投影の表示範囲の上限（半分の高さ）。注視点距離がこれを超えると
+// 表示範囲が上限で止まり、注視点と距離の対応が崩れるため、
+// 軸方向ビューでは距離をこの範囲に収める。
+inline constexpr float kOrtho3DMaxHalfHeight = 500.0f;
+
+// 平行投影の範囲に収まる最大の注視点距離。
+inline float MaxOrthoViewDistance(float fovYRadians) {
+    return DistanceForOrthoHalfHeight(kOrtho3DMaxHalfHeight, fovYRadians);
+}
+
 // 軸方向ビューへ移った後の視点を作る。注視点と距離はそのまま保ち、
 // カメラ位置は「注視点 - 軸方向の前方×距離」、投影は平行投影になる。
+// 距離が平行投影の範囲を超える場合は範囲上限まで寄せる
+// （注視点は中央に保たれ、表示範囲と距離の対応が崩れない）。
 // 2D側の状態（中心・ズーム）は現在の視点から引き継ぐ。
 inline EditorViewState ComputeAxisViewState(const EditorViewState& current, Core::Vec3 pivot,
                                             float distance, AxisView view,
                                             float fovYRadians) {
     const AxisViewOrientation orientation = AxisViewOrientationFor(view);
+    const float clampedDistance =
+        std::clamp(distance, 0.01f, MaxOrthoViewDistance(fovYRadians));
     EditorViewState result = current;
     result.is2D = false;
-    result.position = pivot - orientation.forward * distance;
+    result.position = pivot - orientation.forward * clampedDistance;
     result.yaw = orientation.yaw;
     result.pitch = orientation.pitch;
     result.ortho3D = true;
-    result.ortho3DHalfHeight = OrthoHalfHeightForDistance(distance, fovYRadians);
+    result.ortho3DHalfHeight = OrthoHalfHeightForDistance(clampedDistance, fovYRadians);
+    result.viewDistance = clampedDistance;
     return result;
 }
 
