@@ -41,6 +41,9 @@
     <ClInclude Include="src\Editor\AssetTree.h">
       <Filter>src\Editor</Filter>
     </ClInclude>
+    <ClInclude Include="src\Editor\HierarchySearch.h">
+      <Filter>src\Editor</Filter>
+    </ClInclude>
     <ClInclude Include="src\Editor\ThumbnailCache.h">
       <Filter>src\Editor</Filter>
     </ClInclude>
