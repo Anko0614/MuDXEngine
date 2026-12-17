@@ -78,6 +78,8 @@ internal unsafe struct NativeApiTable
     public delegate* unmanaged[Cdecl]<float> GetMouseDeltaX;
     public delegate* unmanaged[Cdecl]<float> GetMouseDeltaY;
     public delegate* unmanaged[Cdecl]<float, float, float, float, float, float, float, uint, float> RaycastDistance;
+    // 発生源付きログ（level: 0=Info, 1=Warning, 2=Error）。診断・例外のエラージャンプ用。
+    public delegate* unmanaged[Cdecl]<byte*, byte*, int, int, int, void> LogWithSource;
 }
 
 /// <summary>ネイティブAPIへのアクセス口。Host.Initialize でテーブルを受け取る。</summary>
@@ -109,6 +111,19 @@ internal static unsafe class Native
         fixed (byte* p = buffer)
         {
             _api->LogError(p);
+        }
+    }
+
+    /// <summary>発生源（ファイル・行・列）付きでログを出す。level: 0=Info, 1=Warning, 2=Error。</summary>
+    public static void LogWithSource(string message, string? sourcePath, int line, int column, int level)
+    {
+        if (_api == null) return;
+        byte[] messageBuffer = Encoding.UTF8.GetBytes(message + "\0");
+        byte[] pathBuffer = Encoding.UTF8.GetBytes((sourcePath ?? "") + "\0");
+        fixed (byte* messagePtr = messageBuffer)
+        fixed (byte* pathPtr = pathBuffer)
+        {
+            _api->LogWithSource(messagePtr, pathPtr, line, column, level);
         }
     }
 

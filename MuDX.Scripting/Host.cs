@@ -86,7 +86,12 @@ public static unsafe class Host
             // ファイルを直接マップすると、シーン遷移時の再コンパイルで同じファイルを
             // 上書きできなくなるため、バイト列から読み込む。
             byte[] assemblyBytes = File.ReadAllBytes(assemblyPath);
-            Assembly assembly = _context.LoadFromStream(new MemoryStream(assemblyBytes));
+            // pdbも一緒に読み込むと、実行時例外のスタックトレースにファイル・行が入る。
+            string pdbPath = Path.ChangeExtension(assemblyPath, ".pdb");
+            Assembly assembly = File.Exists(pdbPath)
+                ? _context.LoadFromStream(new MemoryStream(assemblyBytes),
+                    new MemoryStream(File.ReadAllBytes(pdbPath)))
+                : _context.LoadFromStream(new MemoryStream(assemblyBytes));
             _behaviourTypes = new Dictionary<string, Type>();
             foreach (Type type in assembly.GetTypes())
             {
@@ -195,8 +200,44 @@ public static unsafe class Host
         catch (Exception ex)
         {
             entry.Disabled = true;
-            Native.LogError($"Script error ({entry.Behaviour.Name}): {ex}");
+            string message = $"Script error ({entry.Behaviour.Name}): {ex}";
+            // スタックトレースから最初のユーザースクリプト位置を取り出せれば発生源にする。
+            if (TryExtractScriptSource(ex, out string? sourcePath, out int line, out int column))
+            {
+                Native.LogWithSource(message, sourcePath, line, column, 2);
+            }
+            else
+            {
+                Native.LogError(message);
+            }
             return 1;
         }
+    }
+
+    /// <summary>
+    /// 例外のスタックトレースから、最初に現れる .cs ファイルの位置を取り出す。
+    /// pdbが読み込まれていない場合はファイル情報が無いため false を返す。
+    /// </summary>
+    private static bool TryExtractScriptSource(Exception ex, out string? sourcePath,
+        out int line, out int column)
+    {
+        sourcePath = null;
+        line = 0;
+        column = 0;
+        var trace = new System.Diagnostics.StackTrace(ex, true);
+        foreach (System.Diagnostics.StackFrame frame in trace.GetFrames())
+        {
+            string? fileName = frame.GetFileName();
+            if (string.IsNullOrEmpty(fileName) ||
+                !fileName.EndsWith(".cs", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+            sourcePath = fileName;
+            line = frame.GetFileLineNumber();
+            column = frame.GetFileColumnNumber();
+            return line > 0;
+        }
+        return false;
     }
 }

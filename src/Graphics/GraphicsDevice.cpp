@@ -66,7 +66,7 @@ bool GraphicsDevice::Initialize(HWND hwnd, std::uint32_t width, std::uint32_t he
 
     if (FAILED(hr)) {
         // フリップモデルが使えない古い環境では、従来方式で作り直す。
-        Core::LogInfo("Flip swap chain failed; falling back to discard swap chain");
+        Core::LogWarning("Flip swap chain failed; falling back to discard swap chain");
         swapChainDesc.BufferCount = 1;
         swapChainDesc.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
         hr = D3D11CreateDeviceAndSwapChain(
@@ -225,7 +225,7 @@ bool GraphicsDevice::CreateRenderTargets() {
 
     m_msaaSamples = samples;
     if (m_msaaSamples != m_requestedMsaaSamples && logErrors) {
-        Core::LogInfo("MSAA samples reduced to " + std::to_string(m_msaaSamples) +
+        Core::LogWarning("MSAA samples reduced to " + std::to_string(m_msaaSamples) +
                       " (requested " + std::to_string(m_requestedMsaaSamples) + ")");
     }
 
@@ -588,7 +588,7 @@ bool GraphicsDevice::CreateRenderTarget(RenderTarget& target, std::uint32_t widt
         fresh.failedWidth = width;
         fresh.failedHeight = height;
         fresh.failedSamples = desiredSamples;
-        Core::LogInfo("Render target MSAA samples reduced to " + std::to_string(samples) +
+        Core::LogWarning("Render target MSAA samples reduced to " + std::to_string(samples) +
                       " (requested " + std::to_string(desiredSamples) + ")");
     }
     target = std::move(fresh);

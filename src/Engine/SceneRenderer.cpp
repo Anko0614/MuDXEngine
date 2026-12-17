@@ -2403,7 +2403,7 @@ SceneRenderer::Mesh& SceneRenderer::GetModelMesh(const std::string& relativePath
         } else if (std::filesystem::exists(ResolveAssetPath(candidateByName))) {
             outPath = candidateByName;
         } else {
-            Core::LogInfo("Model texture not found: " + info.fileName);
+            Core::LogWarning("Model texture not found: " + info.fileName);
         }
     };
     for (const ModelSubMesh& modelSubMesh : modelSubMeshes) {

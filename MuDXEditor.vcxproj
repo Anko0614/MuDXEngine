@@ -158,6 +158,7 @@
   <ItemGroup>
     <ClInclude Include="src\Editor\AssetTree.h" />
     <ClInclude Include="src\Editor\HierarchySearch.h" />
+    <ClInclude Include="src\Editor\ConsoleLog.h" />
     <ClInclude Include="src\Editor\SelectionMath.h" />
     <ClInclude Include="src\Editor\PlayEditCopy.h" />
     <ClInclude Include="src\Editor\ThumbnailCache.h" />

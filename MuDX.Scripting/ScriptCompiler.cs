@@ -73,14 +73,22 @@ internal static class ScriptCompiler
 
         foreach (Diagnostic diagnostic in result.Diagnostics)
         {
-            string message = FormatDiagnostic(diagnostic);
-            if (diagnostic.Severity == DiagnosticSeverity.Error)
+            if (diagnostic.Severity is not (DiagnosticSeverity.Error or DiagnosticSeverity.Warning))
             {
-                Native.LogError(message);
+                continue;
             }
-            else if (diagnostic.Severity == DiagnosticSeverity.Warning)
+            string message = FormatDiagnostic(diagnostic);
+            int level = diagnostic.Severity == DiagnosticSeverity.Error ? 2 : 1;
+            if (diagnostic.Location.IsInSource)
             {
-                Native.Log(message);
+                // 発生源付きで出し、エディタのConsoleから該当行へジャンプできるようにする。
+                FileLinePositionSpan span = diagnostic.Location.GetLineSpan();
+                Native.LogWithSource(message, span.Path,
+                    span.StartLinePosition.Line + 1, span.StartLinePosition.Character + 1, level);
+            }
+            else
+            {
+                Native.LogWithSource(message, null, 0, 0, level);
             }
         }
         return result.Success;

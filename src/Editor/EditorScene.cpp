@@ -4782,18 +4782,177 @@ void EditorScene::DrawInspectorPanel() {
     ExecutePendingPrefabAction();
 }
 
+void EditorScene::OpenLogSource(const Core::LogEntry& entry) {
+    namespace fs = std::filesystem;
+    if (!entry.HasSource()) {
+        return;
+    }
+    const std::string projectDir = fs::path(GetProjectDirectory()).string();
+    const std::vector<std::string> candidates =
+        ConsoleSourcePathCandidates(entry.sourcePath, projectDir, projectDir);
+    fs::path resolved;
+    for (const std::string& candidate : candidates) {
+        std::error_code error;
+        const fs::path path(std::u8string(candidate.begin(), candidate.end()));
+        if (fs::is_regular_file(path, error)) {
+            resolved = path;
+            break;
+        }
+    }
+    if (resolved.empty()) {
+        Core::LogError("Console: source file not found: " + entry.sourcePath);
+        return;
+    }
+
+    // VS Code があれば行ジャンプ付きで開く（code コマンドの有無を SearchPath で確認）。
+    wchar_t codePath[MAX_PATH] = {};
+    const DWORD codeFound = SearchPathW(nullptr, L"code.cmd", nullptr, MAX_PATH, codePath, nullptr);
+    if (codeFound > 0) {
+        std::wstring gotoArg = resolved.wstring();
+        if (entry.sourceLine > 0) {
+            gotoArg += L":" + std::to_wstring(entry.sourceLine);
+            if (entry.sourceColumn > 0) {
+                gotoArg += L":" + std::to_wstring(entry.sourceColumn);
+            }
+        }
+        std::wstring commandLine = L"cmd.exe /C code -g \"" + gotoArg + L"\"";
+        STARTUPINFOW startup{};
+        startup.cb = sizeof(startup);
+        PROCESS_INFORMATION process{};
+        if (CreateProcessW(nullptr, commandLine.data(), nullptr, nullptr, FALSE,
+                           CREATE_NO_WINDOW, nullptr, nullptr, &startup, &process)) {
+            CloseHandle(process.hThread);
+            CloseHandle(process.hProcess);
+            return;
+        }
+        Core::LogWarning("Console: failed to launch VS Code; opening with the default editor.");
+    }
+
+    // 従来方式（関連付け、失敗時はメモ帳）で開く。
+    const auto result = reinterpret_cast<std::intptr_t>(
+        ShellExecuteW(nullptr, L"open", resolved.wstring().c_str(), nullptr, nullptr,
+                      SW_SHOWNORMAL));
+    if (result <= 32) {
+        const auto fallback = reinterpret_cast<std::intptr_t>(ShellExecuteW(
+            nullptr, L"open", L"notepad.exe", resolved.wstring().c_str(), nullptr, SW_SHOWNORMAL));
+        if (fallback <= 32) {
+            Core::LogError("Console: could not open source file: " + entry.sourcePath);
+        }
+    }
+}
+
 void EditorScene::DrawConsolePanel() {
     ImGui::Begin("Console");
     ImGui::Text("FPS %.0f  %.1f ms", m_engine->GetFps(), m_engine->GetFrameTimeMs());
-    ImGui::Separator();
-    ImGui::BeginChild("LogScroll");
-    for (const std::string& line : Core::GetLogLines()) {
-        ImGui::TextUnformatted(line.c_str());
+
+    const std::vector<Core::LogEntry>& entries = Core::GetLogEntries();
+    const ConsoleLevelCounts counts = CountConsoleLevels(entries);
+
+    // フィルタ行: レベル切替（件数付き）・検索・折りたたみ・自動スクロール・クリア。
+    ImGui::Checkbox("Info", &m_consoleFilter.showInfo);
+    ImGui::SameLine();
+    ImGui::TextDisabled("(%d)", counts.info);
+    ImGui::SameLine();
+    ImGui::Checkbox("Warning", &m_consoleFilter.showWarning);
+    ImGui::SameLine();
+    ImGui::TextDisabled("(%d)", counts.warning);
+    ImGui::SameLine();
+    ImGui::Checkbox("Error", &m_consoleFilter.showError);
+    ImGui::SameLine();
+    ImGui::TextDisabled("(%d)", counts.error);
+    ImGui::SameLine();
+    ImGui::Checkbox("Collapse", &m_consoleFilter.collapseDuplicates);
+    ImGui::SameLine();
+    ImGui::Checkbox("Auto Scroll", &m_consoleAutoScroll);
+    ImGui::SameLine();
+    if (ImGui::Button("Clear")) {
+        Core::ClearLogEntries();
+        m_consoleSelectedSequence = 0;
     }
-    if (ImGui::GetScrollY() >= ImGui::GetScrollMaxY() - 1.0f) {
+    ImGui::SetNextItemWidth(-1.0f);
+    if (ImGui::InputTextWithHint("##ConsoleSearch", "Search log...", m_consoleSearchBuffer,
+                                 sizeof(m_consoleSearchBuffer))) {
+        m_consoleFilter.search = m_consoleSearchBuffer;
+    }
+    ImGui::Separator();
+
+    const std::vector<ConsoleRow> rows = BuildConsoleRows(entries, m_consoleFilter);
+    const std::uint64_t latestSequence = entries.empty() ? 0 : entries.back().sequence;
+    const bool hasNewEntries = latestSequence != m_consoleLastSequence;
+    m_consoleLastSequence = latestSequence;
+
+    const Core::LogEntry* selectedEntry = nullptr;
+    for (const Core::LogEntry& entry : entries) {
+        if (entry.sequence == m_consoleSelectedSequence) {
+            selectedEntry = &entry;
+            break;
+        }
+    }
+    const float detailHeight = selectedEntry ? 92.0f : 0.0f;
+
+    ImGui::BeginChild("LogScroll", ImVec2(0.0f, -detailHeight));
+    // ユーザーが上へスクロールしたら追従を止め、末尾へ戻したら再開する。
+    const bool atBottom = ImGui::GetScrollY() >= ImGui::GetScrollMaxY() - 1.0f;
+    if (m_consoleAutoScroll && !atBottom && !hasNewEntries) {
+        m_consoleAutoScroll = false;
+    }
+    if (!m_consoleAutoScroll && atBottom && hasNewEntries) {
+        m_consoleAutoScroll = true;
+    }
+
+    for (const ConsoleRow& row : rows) {
+        const Core::LogEntry& entry = *row.entry;
+        ImVec4 color(0.85f, 0.85f, 0.85f, 1.0f);
+        if (entry.level == Core::LogLevel::Warning) {
+            color = ImVec4(1.0f, 0.85f, 0.35f, 1.0f);
+        } else if (entry.level == Core::LogLevel::Error) {
+            color = ImVec4(1.0f, 0.45f, 0.4f, 1.0f);
+        }
+        std::string label = entry.message;
+        const std::string sourceLabel = ConsoleSourceLabel(entry);
+        if (!sourceLabel.empty()) {
+            label += "  (" + sourceLabel + ")";
+        }
+        if (row.count > 1) {
+            label += "  x" + std::to_string(row.count);
+        }
+        ImGui::PushStyleColor(ImGuiCol_Text, color);
+        ImGui::PushID(static_cast<int>(entry.sequence & 0x7fffffff));
+        const bool selected = entry.sequence == m_consoleSelectedSequence;
+        if (ImGui::Selectable(label.c_str(), selected)) {
+            m_consoleSelectedSequence = entry.sequence;
+        }
+        if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left) &&
+            entry.HasSource()) {
+            OpenLogSource(entry);
+        }
+        ImGui::PopID();
+        ImGui::PopStyleColor();
+    }
+    if (m_consoleAutoScroll && hasNewEntries) {
         ImGui::SetScrollHereY(1.0f);
     }
     ImGui::EndChild();
+
+    // 選択中エントリの詳細（本文全文・発生源・コピー・開く）。
+    if (selectedEntry) {
+        ImGui::Separator();
+        ImGui::BeginChild("LogDetail", ImVec2(0.0f, 0.0f), ImGuiChildFlags_Borders);
+        ImGui::TextWrapped("%s", selectedEntry->message.c_str());
+        if (selectedEntry->HasSource()) {
+            ImGui::TextDisabled("%s", selectedEntry->sourcePath.c_str());
+        }
+        if (ImGui::Button("Copy")) {
+            ImGui::SetClipboardText(selectedEntry->message.c_str());
+        }
+        if (selectedEntry->HasSource()) {
+            ImGui::SameLine();
+            if (ImGui::Button("Open")) {
+                OpenLogSource(*selectedEntry);
+            }
+        }
+        ImGui::EndChild();
+    }
     ImGui::End();
 }
 
