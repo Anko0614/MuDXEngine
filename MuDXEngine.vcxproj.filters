@@ -110,6 +110,9 @@
     <ClInclude Include="src\Engine\SceneRenderer.h">
       <Filter>src\Engine</Filter>
     </ClInclude>
+    <ClInclude Include="src\Engine\MeshStatsInfo.h">
+      <Filter>src\Engine</Filter>
+    </ClInclude>
     <ClInclude Include="src\Engine\ShadowMapMath.h">
       <Filter>src\Engine</Filter>
     </ClInclude>

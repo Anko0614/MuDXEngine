@@ -17,6 +17,7 @@
 #include "AnimationSystem.h"
 #include "Camera.h"
 #include "Font.h"
+#include "MeshStatsInfo.h"
 #include "ModelLoader.h"
 #include "ParticleSystem.h"
 #include "Scene.h"
@@ -55,6 +56,29 @@ public:
     // 描画前後の出力先・ビューポート・バインド状態は復元する。
     bool RenderModelThumbnail(const std::string& relativePath,
                               Graphics::GraphicsDevice::RenderTarget& target);
+
+    // 直近の Render() でのドローコール数（DrawIndexed の呼び出し回数）。
+    // total は全パス合計、shadow はシャドウマップ分、outline は選択輪郭分、
+    // main はそれ以外（本体・半透明・スプライト・パーティクル・グリッド等）。
+    // サムネイル描画は数えない。
+    struct DrawCallStats {
+        std::uint32_t total = 0;
+        std::uint32_t main = 0;
+        std::uint32_t shadow = 0;
+        std::uint32_t outline = 0;
+    };
+    DrawCallStats GetDrawCallStats() const { return m_lastDrawCallStats; }
+
+    // エンティティのメッシュ統計情報を取得する（エディタのScene Stats用）。
+    // MeshRendererが無い場合は false。モデルは必要に応じて読み込む
+    // （描画時と同じキャッシュを使う）。読み込めない場合は代替メッシュ
+    // （立方体）の数値を返し、resolved を false にする。
+    bool GetMeshStatsInfo(const Entity& entity, MeshStatsInfo& out);
+    // テクスチャパスの統計情報を取得する（modelTexture はモデル用sRGB
+    // キャッシュ側か）。参照を返せた場合は true（読み込み失敗でも
+    // resolved=false の参照を返す）。空パスは false。
+    bool GetTextureStatsInfo(const std::string& relativePath, bool modelTexture,
+                             MeshTextureStatsRef& out);
 
 private:
     struct Mesh {
@@ -201,6 +225,15 @@ private:
     // フォントを取得する（空パスはOS標準フォント。キャッシュ付き）。
     FontEntry& GetFont(const std::string& relativePath);
 
+    // ドローコールの分類（統計表示用）。
+    enum class DrawCallKind {
+        Main,
+        Shadow,
+        Outline,
+    };
+    // DrawIndexed を1回数える（Render() の実行中だけ数える）。
+    void CountDrawCall(DrawCallKind kind);
+
     // 相対パスのテクスチャを取得する（キャッシュ付き）。失敗時は白テクスチャ。
     Graphics::Texture& GetTexture(const std::string& relativePath);
     // モデル用テクスチャを取得する（sRGBとして読む。キャッシュ付き）。
@@ -278,6 +311,11 @@ private:
     bool m_shadowEnabled = false;            // 今フレーム影を描いたか
     Core::Mat4 m_shadowViewProjection = Core::Mat4Identity();
     Core::Color m_shadowParams{0.0f, 0.0f, 0.0f, 0.0f};
+
+    // ドローコール計測（Render() の開始でリセットし、終了で確定する）。
+    DrawCallStats m_currentDrawCallStats;
+    DrawCallStats m_lastDrawCallStats;
+    bool m_countingDrawCalls = false;
 
     std::wstring m_assetBaseDirectory;
     std::map<std::string, FontEntry> m_fontCache;
