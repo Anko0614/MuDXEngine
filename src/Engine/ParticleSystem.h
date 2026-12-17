@@ -47,6 +47,9 @@ private:
         float emissionAccumulator = 0.0f;
         bool emitting = false;
         bool started = false;
+        // Play中のInspector編集に追随するための前回値（切り替えの立ち上がり検出用）。
+        bool lastLoop = false;
+        bool lastPlayOnStart = false;
         std::mt19937 random{12345};
     };
 

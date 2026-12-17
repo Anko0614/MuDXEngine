@@ -53,6 +53,7 @@ struct AudioSystem::Impl {
     struct Voice {
         IXAudio2SourceVoice* voice = nullptr;
         bool inUse = false;
+        std::uint32_t entityId = 0; // シーン音源の所有エンティティ（0は単発再生）
     };
     std::vector<Voice> voices;
 
@@ -115,6 +116,11 @@ bool AudioSystem::Initialize() {
 }
 
 void AudioSystem::Play(const std::string& relativePath, float volume, bool loop, float pitch) {
+    PlayInternal(relativePath, volume, loop, pitch, 0);
+}
+
+void AudioSystem::PlayInternal(const std::string& relativePath, float volume, bool loop,
+                               float pitch, std::uint32_t entityId) {
     if (relativePath.empty()) {
         return;
     }
@@ -171,10 +177,12 @@ void AudioSystem::Play(const std::string& relativePath, float volume, bool loop,
     freeVoice->voice->SetFrequencyRatio(std::clamp(pitch, 0.25f, 4.0f));
     freeVoice->voice->Start(0);
     freeVoice->inUse = true;
+    freeVoice->entityId = entityId;
 #else
     (void)volume;
     (void)loop;
     (void)pitch;
+    (void)entityId;
 #endif
 }
 
@@ -186,6 +194,7 @@ void AudioSystem::StopAll() {
             voice.voice->FlushSourceBuffers();
         }
         voice.inUse = false;
+        voice.entityId = 0;
     }
 #endif
 }
@@ -203,9 +212,44 @@ void AudioSystem::SetMasterVolume(float volume) {
 void AudioSystem::PlaySceneSources(const Scene& scene) {
     for (const Entity& entity : scene.GetEntities()) {
         if (entity.audioSource && entity.audioSource->playOnStart) {
-            Play(entity.audioSource->clipPath, entity.audioSource->volume,
-                 entity.audioSource->loop, entity.audioSource->pitch);
+            PlayInternal(entity.audioSource->clipPath, entity.audioSource->volume,
+                         entity.audioSource->loop, entity.audioSource->pitch, entity.id);
         }
+    }
+}
+
+void AudioSystem::SetSceneSourceParameters(std::uint32_t entityId, float volume, float pitch) {
+#if defined(_WIN32)
+    for (Impl::Voice& voice : m_impl->voices) {
+        if (voice.inUse && voice.voice && voice.entityId == entityId) {
+            voice.voice->SetVolume(std::clamp(volume, 0.0f, 4.0f));
+            voice.voice->SetFrequencyRatio(std::clamp(pitch, 0.25f, 4.0f));
+        }
+    }
+#else
+    (void)entityId;
+    (void)volume;
+    (void)pitch;
+#endif
+}
+
+void AudioSystem::RestartSceneSource(const Scene& scene, std::uint32_t entityId) {
+#if defined(_WIN32)
+    for (Impl::Voice& voice : m_impl->voices) {
+        if (voice.entityId == entityId) {
+            if (voice.voice) {
+                voice.voice->Stop(0);
+                voice.voice->FlushSourceBuffers();
+            }
+            voice.inUse = false;
+            voice.entityId = 0;
+        }
+    }
+#endif
+    const Entity* entity = scene.FindEntity(entityId);
+    if (entity && entity->audioSource && entity->audioSource->playOnStart) {
+        PlayInternal(entity->audioSource->clipPath, entity->audioSource->volume,
+                     entity->audioSource->loop, entity->audioSource->pitch, entityId);
     }
 }
 
@@ -219,6 +263,7 @@ void AudioSystem::Update() {
         voice.voice->GetState(&state, XAUDIO2_VOICE_NOSAMPLESPLAYED);
         if (state.BuffersQueued == 0) {
             voice.inUse = false;
+            voice.entityId = 0;
         }
     }
 #endif

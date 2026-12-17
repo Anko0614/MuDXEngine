@@ -46,6 +46,8 @@ void ParticleSystem::StartScene(const Scene& scene) {
         }
         EmitterState& state = GetState(entity.id);
         state.started = true;
+        state.lastLoop = entity.particleEmitter->loop;
+        state.lastPlayOnStart = entity.particleEmitter->playOnStart;
         if (entity.particleEmitter->playOnStart) {
             state.emitting = entity.particleEmitter->loop;
             if (entity.particleEmitter->burstCount > 0) {
@@ -160,10 +162,36 @@ void ParticleSystem::Update(const Scene& scene, float deltaTime) {
         if (!state.started) {
             // StartScene を経ていない場合（エディタで新規追加直後など）は開始扱いにする。
             state.started = true;
+            state.lastLoop = emitter.loop;
+            state.lastPlayOnStart = emitter.playOnStart;
             state.emitting = emitter.playOnStart && emitter.loop;
             if (emitter.playOnStart && emitter.burstCount > 0) {
                 EmitBurst(scene, entity, state, emitter.burstCount);
             }
+        }
+
+        // Play中にInspectorでLoop / Play On Startを切り替えた場合に追随する。
+        // スクリプトの SetEmission による停止は上書きしない（値が変わった瞬間だけ効く）。
+        if (emitter.loop != state.lastLoop) {
+            state.lastLoop = emitter.loop;
+            state.emitting = emitter.loop;
+        }
+        if (emitter.playOnStart != state.lastPlayOnStart) {
+            state.lastPlayOnStart = emitter.playOnStart;
+            if (emitter.playOnStart) {
+                state.emitting = emitter.loop;
+                if (emitter.burstCount > 0) {
+                    EmitBurst(scene, entity, state, emitter.burstCount);
+                }
+            }
+        }
+        // 最大数を下げた場合は古い粒子から間引く（新しい放出は SpawnParticle 側で止まる）。
+        const int maxParticles = std::max(emitter.maxParticles, 0);
+        if (static_cast<int>(state.particles.size()) > maxParticles) {
+            const std::size_t excess =
+                state.particles.size() - static_cast<std::size_t>(maxParticles);
+            state.particles.erase(state.particles.begin(),
+                                  state.particles.begin() + static_cast<std::ptrdiff_t>(excess));
         }
 
         if (state.emitting && emitter.loop) {
