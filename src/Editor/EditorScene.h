@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "AssetTree.h"
+#include "CameraBookmarks.h"
 #include "ConsoleLog.h"
 #include "HierarchyDrag.h"
 #include "HierarchySearch.h"
@@ -145,6 +146,26 @@ private:
     void ExecutePendingAction();
 
     void UpdateEditorCamera(float deltaTime);
+    // カメラブックマーク（シーンごとに .mudx/editor_views.json へ保存する）。
+    // 現在のシーンの保存キー（プロジェクト基準の相対パス。未保存シーンは空）。
+    std::string CurrentBookmarkSceneKey() const;
+    // 現在のシーンのブックマーク（無ければ作る）。
+    SceneCameraBookmarks& CurrentSceneBookmarks();
+    // シーン/プロジェクト切り替え時に保存キーとファイル内容を合わせる。
+    void RefreshCameraBookmarkScene();
+    // ブックマークをプロジェクトの .mudx/editor_views.json へ書き出す。
+    void SaveCameraBookmarks();
+    // 現在のエディタカメラ状態を視点として取り出す。
+    EditorViewState CaptureEditorView() const;
+    // 視点をエディタカメラへ適用する。
+    void ApplyEditorView(const EditorViewState& view);
+    // 視点へ補間アニメーションで移動する（Play中は何もしない）。
+    void GoToEditorView(const EditorViewState& view);
+    // 補間の進行と中断判定（補間中に入力があったらその場で止まる）。
+    void UpdateViewTransition(float deltaTime);
+    // スロット（1〜9）へ現在の視点を保存する／スロットの視点へ移動する。
+    void SaveBookmarkSlot(int slot);
+    void RecallBookmarkSlot(int slot);
     void PickEntityAtMouse();
     void UpdateWindowTitle();
 
@@ -353,6 +374,13 @@ private:
     bool m_viewport2D = false;
     Core::Vec2 m_camera2DCenter{0.0f, 0.0f};
     float m_orthoHalfHeight = 5.0f;
+
+    // カメラブックマーク（キーはシーンのプロジェクト基準相対パス、空は未保存シーン分）。
+    std::map<std::string, SceneCameraBookmarks> m_cameraBookmarks;
+    std::string m_bookmarkSceneKey;    // 現在のシーンのキー
+    std::wstring m_bookmarksFilePath;  // 読み込み済みの保存ファイル（切り替え検出用）
+    ViewTransition m_viewTransition;   // ブックマーク呼び出しの補間
+    CameraBookmarkUiState m_bookmarkUiState; // 一覧ポップアップの表示状態
 
     std::wstring m_scenePath;   // 空なら未保存
     std::string m_savedJson;    // 保存時点のシリアライズ（未保存変更の検出用）

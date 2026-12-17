@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -542,6 +543,7 @@ bool EditorScene::Initialize(Engine::Engine& engine) {
     Core::LogInfo("MuDX Editor initialized");
     // キー名の解決にImGuiコンテキストが要るため、初期化の最後に読み込む。
     LoadShortcuts();
+    RefreshCameraBookmarkScene();
     return true;
 }
 
@@ -947,6 +949,7 @@ void EditorScene::FocusSelected() {
     if (m_playing || m_selectedIds.empty()) {
         return;
     }
+    m_viewTransition.Cancel(); // フォーカス移動と補間を競合させない
     const SphereBounds bounds = ComputeSelectionBounds();
     if (!bounds.valid) {
         return;
@@ -963,6 +966,160 @@ void EditorScene::FocusSelected() {
     const float distance = ComputeFocusDistance(bounds.radius, kEditorFovY, aspect) * kFocusMargin;
     // 現在の向き（yaw/pitch）を保ったまま、対象が正面に来る位置へ移る。
     m_editorCamera.SetPosition(bounds.center - m_editorCamera.GetForward() * distance);
+}
+
+std::string EditorScene::CurrentBookmarkSceneKey() const {
+    if (m_scenePath.empty()) {
+        return {}; // 未保存シーン分はメモリ上だけに保持する
+    }
+    std::string relativeUtf8;
+    if (TryMakeProjectRelativePath(std::filesystem::path(m_scenePath),
+                                   std::filesystem::path(GetProjectDirectory()), relativeUtf8)) {
+        return relativeUtf8;
+    }
+    // プロジェクト外のシーンは絶対パスをキーにする。
+    return WideToUtf8(m_scenePath);
+}
+
+SceneCameraBookmarks& EditorScene::CurrentSceneBookmarks() {
+    return m_cameraBookmarks[m_bookmarkSceneKey];
+}
+
+void EditorScene::RefreshCameraBookmarkScene() {
+    namespace fs = std::filesystem;
+    const fs::path filePath = fs::path(GetProjectDirectory()) / L".mudx" / L"editor_views.json";
+    if (filePath.wstring() != m_bookmarksFilePath) {
+        // 保存先（プロジェクト）が変わったら読み直す。未保存シーン分は引き継ぐ。
+        SceneCameraBookmarks unsaved;
+        const auto unsavedIt = m_cameraBookmarks.find("");
+        if (unsavedIt != m_cameraBookmarks.end()) {
+            unsaved = unsavedIt->second;
+        }
+        m_cameraBookmarks.clear();
+        std::string text;
+        if (ReadTextFile(filePath.wstring(), text) &&
+            !DeserializeCameraBookmarks(text, m_cameraBookmarks)) {
+            // 壊れたファイルでは空で起動する（エディタ自体は止めない）。
+            Core::LogWarning("Editor: camera bookmarks file is invalid, starting empty");
+        }
+        if (!IsSceneCameraBookmarksEmpty(unsaved)) {
+            m_cameraBookmarks[""] = unsaved;
+        }
+        m_bookmarksFilePath = filePath.wstring();
+    }
+    const std::string key = CurrentBookmarkSceneKey();
+    if (key != m_bookmarkSceneKey) {
+        // 未保存シーンで作ったブックマークは、保存先が決まったらそちらへ移す。
+        if (m_bookmarkSceneKey.empty() && !key.empty()) {
+            const auto it = m_cameraBookmarks.find("");
+            if (it != m_cameraBookmarks.end()) {
+                if (m_cameraBookmarks.find(key) == m_cameraBookmarks.end()) {
+                    m_cameraBookmarks[key] = it->second;
+                }
+                m_cameraBookmarks.erase(it);
+                SaveCameraBookmarks();
+            }
+        }
+        m_bookmarkSceneKey = key;
+        m_viewTransition.Cancel();
+        m_bookmarkUiState.renameIndex = -1;
+    }
+}
+
+void EditorScene::SaveCameraBookmarks() {
+    namespace fs = std::filesystem;
+    if (m_bookmarksFilePath.empty()) {
+        return;
+    }
+    std::error_code error;
+    fs::create_directories(fs::path(m_bookmarksFilePath).parent_path(), error);
+    if (!WriteTextFile(m_bookmarksFilePath, SerializeCameraBookmarks(m_cameraBookmarks))) {
+        Core::LogWarning("Editor: could not save camera bookmarks file");
+    }
+}
+
+EditorViewState EditorScene::CaptureEditorView() const {
+    EditorViewState view;
+    view.is2D = m_viewport2D;
+    view.position = m_editorCamera.GetPosition();
+    view.yaw = m_editorCamera.GetYaw();
+    view.pitch = m_editorCamera.GetPitch();
+    view.center2D = m_camera2DCenter;
+    view.orthoHalfHeight = m_orthoHalfHeight;
+    return view;
+}
+
+void EditorScene::ApplyEditorView(const EditorViewState& view) {
+    m_viewport2D = view.is2D;
+    m_editorCamera.SetPosition(view.position);
+    m_editorCamera.SetYawPitch(view.yaw, view.pitch);
+    m_camera2DCenter = view.center2D;
+    m_orthoHalfHeight = std::clamp(view.orthoHalfHeight, 0.5f, 100.0f);
+}
+
+void EditorScene::GoToEditorView(const EditorViewState& view) {
+    if (m_playing) {
+        return;
+    }
+    const EditorViewState current = CaptureEditorView();
+    if (EditorViewStatesEqual(current, view)) {
+        m_viewTransition.Cancel();
+        ApplyEditorView(view);
+        return;
+    }
+    // 0.25秒の補間で滑らかに移動する（補間中の入力で中断できる）。
+    m_viewTransition.Start(current, view, 0.25f);
+}
+
+void EditorScene::UpdateViewTransition(float deltaTime) {
+    if (!m_viewTransition.active) {
+        return;
+    }
+    // 補間中に入力があったら中断し、その場の視点に留まる。
+    Platform::Input& input = m_engine->GetInput();
+    bool interrupted = false;
+    if (m_viewportHovered && IsMouseInViewport()) {
+        if (input.IsMouseButtonPressed(Platform::MouseButton::Left) ||
+            input.IsMouseButtonPressed(Platform::MouseButton::Right) ||
+            input.IsMouseButtonPressed(Platform::MouseButton::Middle)) {
+            interrupted = true;
+        }
+        if (input.GetMouseWheelDelta() != 0.0f) {
+            interrupted = true;
+        }
+        if (input.IsMouseButtonDown(Platform::MouseButton::Right) &&
+            (input.IsKeyDown(Platform::Key::W) || input.IsKeyDown(Platform::Key::A) ||
+             input.IsKeyDown(Platform::Key::S) || input.IsKeyDown(Platform::Key::D) ||
+             input.IsKeyDown(Platform::Key::Q) || input.IsKeyDown(Platform::Key::E))) {
+            interrupted = true;
+        }
+    }
+    if (interrupted) {
+        m_viewTransition.Cancel();
+        return;
+    }
+    ApplyEditorView(m_viewTransition.Advance(deltaTime));
+}
+
+void EditorScene::SaveBookmarkSlot(int slot) {
+    if (m_playing) {
+        return;
+    }
+    SetBookmarkSlot(CurrentSceneBookmarks(), slot, CaptureEditorView());
+    SaveCameraBookmarks();
+    Core::LogInfo("Editor: camera bookmark slot " + std::to_string(slot) + " saved");
+}
+
+void EditorScene::RecallBookmarkSlot(int slot) {
+    if (m_playing) {
+        return;
+    }
+    const EditorViewState* view = GetBookmarkSlot(CurrentSceneBookmarks(), slot);
+    if (!view) {
+        Core::LogInfo("Editor: camera bookmark slot " + std::to_string(slot) + " is empty");
+        return;
+    }
+    GoToEditorView(*view);
 }
 
 void EditorScene::FrameUpdate(float deltaTime) {
@@ -1010,6 +1167,8 @@ void EditorScene::FrameUpdate(float deltaTime) {
         return;
     }
 
+    // ブックマーク呼び出しの補間を進める（入力があれば中断して通常操作へ渡す）。
+    UpdateViewTransition(deltaTime);
     UpdateEditorCamera(deltaTime);
 
     ImGuiIO& io = ImGui::GetIO();
@@ -1048,6 +1207,22 @@ void EditorScene::FrameUpdate(float deltaTime) {
     if (!m_selectedIds.empty() && (m_viewportHovered || m_hierarchyFocused) &&
         ShortcutPressed("frame_selected")) {
         FocusSelected();
+    }
+    // カメラブックマークのスロット（割り当て表経由、既定はCtrl+数字で保存・数字で呼び出し）。
+    // フォーカスと同じ条件で、ViewportかHierarchyにフォーカスがあるときだけ効く。
+    if (m_viewportHovered || m_hierarchyFocused) {
+        for (int slot = 1; slot <= 9; ++slot) {
+            char saveId[32];
+            char recallId[32];
+            std::snprintf(saveId, sizeof(saveId), "bookmark_save_%d", slot);
+            std::snprintf(recallId, sizeof(recallId), "bookmark_recall_%d", slot);
+            if (ShortcutPressed(saveId)) {
+                SaveBookmarkSlot(slot);
+            }
+            if (ShortcutPressed(recallId)) {
+                RecallBookmarkSlot(slot);
+            }
+        }
     }
 }
 
@@ -1214,6 +1389,7 @@ void EditorScene::NewScene() {
     m_savedJson = m_scene.Serialize();
     ResetUndoHistory();
     RefreshAssetBaseDirectory();
+    RefreshCameraBookmarkScene();
     Core::LogInfo("Editor: new scene created");
 }
 
@@ -1239,6 +1415,7 @@ void EditorScene::OpenSceneFile(const std::wstring& path) {
     m_animationSystem.Reset();
     ResetUndoHistory();
     RefreshAssetBaseDirectory();
+    RefreshCameraBookmarkScene();
     Core::LogInfo("Editor: scene loaded");
 }
 
@@ -1278,6 +1455,7 @@ void EditorScene::NewProject() {
     m_scenePath = mainScene.wstring();
     m_savedJson = m_scene.Serialize();
     RefreshAssetBaseDirectory();
+    RefreshCameraBookmarkScene();
     Core::LogInfo("Editor: project created");
     ShowResult("Project Created",
                "The project was created with scenes/main.json as the start scene.\n"
@@ -1330,6 +1508,17 @@ void EditorScene::SaveScene(bool saveAs) {
     m_scenePath = path;
     m_savedJson = text;
     RefreshAssetBaseDirectory();
+    // 別名保存ではシーンが複製されるため、ブックマークも新しい保存先へ複製する。
+    const std::string newBookmarkKey = CurrentBookmarkSceneKey();
+    if (newBookmarkKey != m_bookmarkSceneKey && !m_bookmarkSceneKey.empty()) {
+        const auto it = m_cameraBookmarks.find(m_bookmarkSceneKey);
+        if (it != m_cameraBookmarks.end() &&
+            m_cameraBookmarks.find(newBookmarkKey) == m_cameraBookmarks.end()) {
+            m_cameraBookmarks[newBookmarkKey] = it->second;
+            SaveCameraBookmarks();
+        }
+    }
+    RefreshCameraBookmarkScene(); // 保存先が決まったらブックマークのキーを合わせる
     Core::LogInfo("Editor: scene saved");
 }
 
@@ -1567,6 +1756,7 @@ void EditorScene::StartPlay() {
     }
     m_playInitialScenePath = m_playScenePath;
     m_gizmoDragging = false;
+    m_viewTransition.Cancel(); // Play中はメインカメラ視点のため補間を止める
     // 一時停止は解除して開始し、時間倍率は前回の設定を引き継ぐ。
     // 前回のPlayの蓄積が残らないよう時計を初期化する。
     m_paused = false;
@@ -5764,11 +5954,34 @@ void EditorScene::DrawViewportPanel() {
     ImGui::Begin("Viewport");
 
     ImGui::BeginDisabled(m_playing);
-    ImGui::Checkbox("2D", &m_viewport2D);
+    if (ImGui::Checkbox("2D", &m_viewport2D)) {
+        m_viewTransition.Cancel(); // 表示モードの手動切り替えと補間を競合させない
+    }
+    ImGui::SameLine();
+    // カメラブックマーク（保存・呼び出し・名前変更・削除）。Play中は無効。
+    if (ImGui::Button("Views")) {
+        ImGui::OpenPopup("CameraBookmarksPopup");
+    }
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+        ImGui::SetTooltip(m_playing
+                              ? "Camera bookmarks are available in edit mode"
+                              : "Camera bookmarks for this scene\n"
+                                "Ctrl+1..9: save slot, 1..9: recall slot");
+    }
     ImGui::EndDisabled();
     ImGui::SameLine();
     ImGui::TextDisabled(m_playing ? "Playing: main camera view (click to select, gizmo to move)"
                                   : (m_viewport2D ? "2D view" : "3D view"));
+    if (!m_playing) {
+        const CameraBookmarkPopupResult bookmarkResult = DrawCameraBookmarksPopup(
+            CurrentSceneBookmarks(), CaptureEditorView(), m_bookmarkUiState);
+        if (bookmarkResult.changed) {
+            SaveCameraBookmarks();
+        }
+        if (bookmarkResult.recallRequested) {
+            GoToEditorView(bookmarkResult.recallView);
+        }
+    }
 
     const ImVec2 avail = ImGui::GetContentRegionAvail();
     const ImVec2 imagePos = ImGui::GetCursorScreenPos();
@@ -5850,6 +6063,7 @@ void EditorScene::DrawViewportPanel() {
         help += m_viewport2D ? ", Drag = Pan, Wheel = Zoom"
                              : ", Right-hold + WASD = Fly (Shift = Fast), Middle-drag = Pan, "
                                "Wheel = Dolly";
+        help += ", Views = Camera Bookmarks";
     }
     ImGui::GetWindowDrawList()->AddText(
         {imagePos.x + 10.0f, imagePos.y + avail.y - 22.0f}, IM_COL32(200, 210, 225, 200),

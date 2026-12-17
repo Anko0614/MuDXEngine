@@ -160,6 +160,7 @@
     <ClInclude Include="src\Editor\HierarchySearch.h" />
     <ClInclude Include="src\Editor\HierarchyDrag.h" />
     <ClInclude Include="src\Editor\Shortcuts.h" />
+    <ClInclude Include="src\Editor\CameraBookmarks.h" />
     <ClInclude Include="src\Editor\ConsoleLog.h" />
     <ClInclude Include="src\Editor\SelectionMath.h" />
     <ClInclude Include="src\Editor\PlayEditCopy.h" />

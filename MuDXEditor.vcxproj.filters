@@ -50,6 +50,9 @@
     <ClInclude Include="src\Editor\Shortcuts.h">
       <Filter>src\Editor</Filter>
     </ClInclude>
+    <ClInclude Include="src\Editor\CameraBookmarks.h">
+      <Filter>src\Editor</Filter>
+    </ClInclude>
     <ClInclude Include="src\Editor\ConsoleLog.h">
       <Filter>src\Editor</Filter>
     </ClInclude>
