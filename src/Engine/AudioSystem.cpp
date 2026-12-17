@@ -53,6 +53,7 @@ struct AudioSystem::Impl {
     struct Voice {
         IXAudio2SourceVoice* voice = nullptr;
         bool inUse = false;
+        bool paused = false; // 一時停止中（Startで続きから再開できる）
         std::uint32_t entityId = 0; // シーン音源の所有エンティティ（0は単発再生）
     };
     std::vector<Voice> voices;
@@ -175,7 +176,11 @@ void AudioSystem::PlayInternal(const std::string& relativePath, float volume, bo
     }
     freeVoice->voice->SetVolume(std::clamp(volume, 0.0f, 4.0f));
     freeVoice->voice->SetFrequencyRatio(std::clamp(pitch, 0.25f, 4.0f));
-    freeVoice->voice->Start(0);
+    // 一時停止中は開始せず、再開時に先頭から鳴らす。
+    freeVoice->paused = m_paused;
+    if (!m_paused) {
+        freeVoice->voice->Start(0);
+    }
     freeVoice->inUse = true;
     freeVoice->entityId = entityId;
 #else
@@ -187,6 +192,8 @@ void AudioSystem::PlayInternal(const std::string& relativePath, float volume, bo
 }
 
 void AudioSystem::StopAll() {
+    // 停止したら一時停止状態も解除する（次回の再生が無音で始まらないように）。
+    m_paused = false;
 #if defined(_WIN32)
     for (Impl::Voice& voice : m_impl->voices) {
         if (voice.voice) {
@@ -194,7 +201,33 @@ void AudioSystem::StopAll() {
             voice.voice->FlushSourceBuffers();
         }
         voice.inUse = false;
+        voice.paused = false;
         voice.entityId = 0;
+    }
+#endif
+}
+
+void AudioSystem::PauseAll() {
+    m_paused = true;
+#if defined(_WIN32)
+    // Stop はバッファ位置を保ったまま止めるため、Start で続きから再開できる。
+    for (Impl::Voice& voice : m_impl->voices) {
+        if (voice.inUse && voice.voice && !voice.paused) {
+            voice.voice->Stop(0);
+            voice.paused = true;
+        }
+    }
+#endif
+}
+
+void AudioSystem::ResumeAll() {
+    m_paused = false;
+#if defined(_WIN32)
+    for (Impl::Voice& voice : m_impl->voices) {
+        if (voice.inUse && voice.voice && voice.paused) {
+            voice.voice->Start(0);
+            voice.paused = false;
+        }
     }
 #endif
 }
@@ -242,6 +275,7 @@ void AudioSystem::RestartSceneSource(const Scene& scene, std::uint32_t entityId)
                 voice.voice->FlushSourceBuffers();
             }
             voice.inUse = false;
+            voice.paused = false;
             voice.entityId = 0;
         }
     }

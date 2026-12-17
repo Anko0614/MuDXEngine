@@ -8,6 +8,7 @@
 #include "../Platform/Input.h"
 #include "../Platform/Window.h"
 #include "AudioSystem.h"
+#include "SimulationClock.h"
 
 namespace MuDX::Engine {
 
@@ -57,6 +58,23 @@ public:
     // 今フレームの実経過時間（秒）。フレーム単位の処理で使う。
     float GetFrameDeltaTime() const { return m_frameDeltaTime; }
 
+    // 一時停止・コマ送り・時間倍率（エディタのPlay制御用）。
+    // 既定は一時停止なし・倍率1.0で、Playerでは従来どおりに動く。
+    void SetPaused(bool paused) { m_clock.SetPaused(paused); }
+    bool IsPaused() const { return m_clock.IsPaused(); }
+    // 一時停止中に固定ステップを1回だけ進めるよう要求する。
+    void RequestStep() { m_clock.RequestStep(); }
+    void SetTimeScale(float timeScale) { m_clock.SetTimeScale(timeScale); }
+    float GetTimeScale() const { return m_clock.GetTimeScale(); }
+    // 蓄積時間とコマ送り要求を捨てる（Play開始・終了時に呼ぶ）。
+    void ResetSimulationClock() { m_clock.Reset(); }
+    // 今フレームでシミュレーションが進んだ時間（秒）。
+    // フレーム単位で進むシステム（アニメーション・パーティクル）はこちらを使う。
+    // 一時停止中はコマ送り分だけ、通常時は実経過時間×倍率になる。
+    float GetFrameSimulationTime() const { return m_frameSimulationTime; }
+    // 今フレームで実行される固定ステップ数。
+    int GetFrameStepCount() const { return m_frameStepCount; }
+
 private:
     EngineConfig m_config;
     bool m_exitRequested = false;
@@ -64,9 +82,12 @@ private:
     Platform::Input m_input;
     Graphics::GraphicsDevice m_graphics;
     AudioSystem m_audio;
+    SimulationClock m_clock;
     float m_fps = 0.0f;
     float m_frameTimeMs = 0.0f;
     float m_frameDeltaTime = 0.0f;
+    float m_frameSimulationTime = 0.0f;
+    int m_frameStepCount = 0;
 };
 
 } // namespace MuDX::Engine

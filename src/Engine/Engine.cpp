@@ -8,6 +8,7 @@ namespace MuDX::Engine {
 
 bool Engine::Initialize(const EngineConfig& config) {
     m_config = config;
+    m_clock.SetFixedDeltaTime(config.fixedDeltaTime);
 
     Platform::WindowConfig windowConfig;
     windowConfig.title = config.title;
@@ -42,7 +43,6 @@ int Engine::Run(const UpdateCallback& update, const RenderCallback& render,
     using Clock = std::chrono::steady_clock;
 
     auto previousTime = Clock::now();
-    float accumulator = 0.0f;
     float fpsElapsed = 0.0f;
     int fpsFrames = 0;
 
@@ -87,6 +87,14 @@ int Engine::Run(const UpdateCallback& update, const RenderCallback& render,
             break;
         }
 
+        // このフレームで進めるシミュレーション量を先に決める。
+        // 一時停止中はコマ送り要求分だけ、通常時は倍率を掛けた蓄積分だけ進む。
+        // FrameUpdate 側（アニメーション・パーティクル）は GetFrameSimulationTime
+        // を見て同じ量だけ進めるため、先に確定しておく。
+        const SimulationClock::AdvanceResult advance = m_clock.Advance(frameTime);
+        m_frameSimulationTime = advance.simulationTime;
+        m_frameStepCount = advance.steps;
+
         // フレーム単位の処理（カメラ、UI、クリック選択など）。
         // 入力の確定直後にちょうど1回実行されるため、取りこぼしや二重適用がない。
         if (frameUpdate) {
@@ -96,13 +104,17 @@ int Engine::Run(const UpdateCallback& update, const RenderCallback& render,
         // 固定タイムステップでシミュレーションを進める。描画の速さにゲームの速度が引きずられない。
         // ステップ用エッジは最初のステップで消費され、ステップが走らなかった
         // フレームのエッジは次フレームへ持ち越される。
-        accumulator += frameTime;
-        while (accumulator >= m_config.fixedDeltaTime) {
+        for (int step = 0; step < advance.steps; ++step) {
             if (update) {
                 update(m_config.fixedDeltaTime);
             }
             m_input.ConsumeStepEdges();
-            accumulator -= m_config.fixedDeltaTime;
+        }
+        if (m_clock.IsPaused() && advance.steps == 0) {
+            // 一時停止中に溜まった入力エッジとマウス移動量は捨てる。
+            // 残すと、Stepボタンを押すためのマウス移動などがコマ送り時に
+            // 一気に適用されてしまう。押しっぱなしの状態（IsKeyDown）は残る。
+            m_input.ConsumeStepEdges();
         }
 
         m_graphics.BeginFrame(m_config.clearColor);
