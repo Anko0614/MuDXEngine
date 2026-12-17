@@ -40,6 +40,7 @@ struct EditorViewState {
     float orthoHalfHeight = 5.0f;               // 2D表示の平行投影の半分の高さ
     bool ortho3D = false;                       // 3D表示で平行投影か（軸方向ビュー用）
     float ortho3DHalfHeight = 5.0f;             // 3D平行投影の半分の高さ
+    float viewDistance = 10.0f;                 // 注視点までの距離（軸方向ビューと換算用）
 };
 
 // 2つの視点が完全に一致するか（補間を省略できるかの判定用）。
@@ -48,7 +49,7 @@ inline bool EditorViewStatesEqual(const EditorViewState& a, const EditorViewStat
            a.position.z == b.position.z && a.yaw == b.yaw && a.pitch == b.pitch &&
            a.center2D.x == b.center2D.x && a.center2D.y == b.center2D.y &&
            a.orthoHalfHeight == b.orthoHalfHeight && a.ortho3D == b.ortho3D &&
-           a.ortho3DHalfHeight == b.ortho3DHalfHeight;
+           a.ortho3DHalfHeight == b.ortho3DHalfHeight && a.viewDistance == b.viewDistance;
 }
 
 // 名前付きブックマーク1件。
@@ -232,6 +233,11 @@ inline EditorViewState LerpEditorViewState(const EditorViewState& from,
     const float toZoom3D = std::max(to.ortho3DHalfHeight, 0.01f);
     result.ortho3DHalfHeight =
         std::exp(std::log(fromZoom3D) + (std::log(toZoom3D) - std::log(fromZoom3D)) * clamped);
+    // 注視点距離も対数補間する（呼び出し後の軸方向ビューや投影換算の基準になる）。
+    const float fromDistance = std::max(from.viewDistance, 0.01f);
+    const float toDistance = std::max(to.viewDistance, 0.01f);
+    result.viewDistance =
+        std::exp(std::log(fromDistance) + (std::log(toDistance) - std::log(fromDistance)) * clamped);
     return result;
 }
 
@@ -386,6 +392,9 @@ inline bool ReadEditorViewState(const nlohmann::json& entry, EditorViewState& ou
     view.ortho3D = orthoIt != entry.end() && orthoIt->is_boolean() && orthoIt->get<bool>();
     ReadNumberField(entry, "ortho3dHalfHeight", view.ortho3DHalfHeight);
     view.ortho3DHalfHeight = std::clamp(view.ortho3DHalfHeight, 0.1f, 500.0f);
+    // 注視点距離（旧ファイルに無い項目は既定値のまま）。
+    ReadNumberField(entry, "viewDistance", view.viewDistance);
+    view.viewDistance = std::clamp(view.viewDistance, 0.1f, 1000.0f);
     out = view;
     return true;
 }
@@ -401,6 +410,7 @@ inline nlohmann::json WriteEditorViewState(const EditorViewState& view) {
     entry["orthoHalfHeight"] = view.orthoHalfHeight;
     entry["ortho3d"] = view.ortho3D;
     entry["ortho3dHalfHeight"] = view.ortho3DHalfHeight;
+    entry["viewDistance"] = view.viewDistance;
     return entry;
 }
 

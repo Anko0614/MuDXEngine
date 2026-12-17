@@ -401,8 +401,10 @@ inline bool IsUnderAssetsDirectory(const std::string& normalizedRelativePath) {
 }
 
 // Viewportドロップ位置の計算。レイが当たればその点、y=0 平面と交われば
-// その点、どちらも無い場合はカメラ前方へ一定距離置く（カメラ位置には
-// 置かない）。2D表示ではレイ原点（マウス位置）がそのまま配置位置になる。
+// その点、どちらも無い場合は fallbackDistance 先の点に置く（カメラ位置には
+// 置かない）。fallbackDistance はレイ原点から注視点深度までの距離を渡す
+// （平行投影では原点がカメラの1000後方にあるため、固定距離では後方へ落ちる）。
+// 2D表示ではレイ原点（マウス位置）がそのまま配置位置になる。
 struct DropPosition {
     float x = 0.0f;
     float y = 0.0f;
@@ -411,7 +413,7 @@ struct DropPosition {
 
 inline DropPosition ComputeViewportDropPosition(DropPosition origin, DropPosition rayDirection,
                                                 bool raycastHit, DropPosition hitPoint,
-                                                bool is2D) {
+                                                bool is2D, float fallbackDistance) {
     if (raycastHit) {
         return hitPoint;
     }
@@ -424,11 +426,11 @@ inline DropPosition ComputeViewportDropPosition(DropPosition origin, DropPositio
             return {origin.x + rayDirection.x * t, 0.0f, origin.z + rayDirection.z * t};
         }
     }
-    // 平面と交わらない（上向きレイ等）場合はカメラ前方 5 単位に置く。
-    constexpr float kForwardDistance = 5.0f;
-    DropPosition result{origin.x + rayDirection.x * kForwardDistance,
-                        origin.y + rayDirection.y * kForwardDistance,
-                        origin.z + rayDirection.z * kForwardDistance};
+    // 平面と交わらない（水平レイ等）場合は注視点深度の点に置く。
+    const float distance = fallbackDistance > 0.0f ? fallbackDistance : 5.0f;
+    DropPosition result{origin.x + rayDirection.x * distance,
+                        origin.y + rayDirection.y * distance,
+                        origin.z + rayDirection.z * distance};
     if (result.y < 0.0f) {
         result.y = 0.0f;
     }

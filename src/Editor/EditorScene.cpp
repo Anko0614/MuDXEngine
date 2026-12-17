@@ -633,10 +633,15 @@ Core::Mat4 EditorScene::GetEditorProjection(float aspect) const {
     if (m_editorOrtho) {
         // 軸方向ビューの平行投影。近平面を負にして、カメラより手前の
         // ジオメトリも欠けないようにする（平行投影では奥行きが線形なため問題ない）。
+        // 奥行き範囲は注視点距離に合わせて広げる（遠い注視点でも欠けないように）。
+        const float range = std::max(1000.0f, m_viewDistance * 2.0f);
         return Core::Mat4OrthographicLH(m_ortho3DHalfHeight * 2.0f * aspect,
-                                        m_ortho3DHalfHeight * 2.0f, -1000.0f, 1000.0f);
+                                        m_ortho3DHalfHeight * 2.0f, -range, range);
     }
-    return Core::Mat4PerspectiveFovLH(kEditorFovY, aspect, 0.1f, 200.0f);
+    // 遠平面は注視点距離に合わせて広げる（フォーカスで遠くへ寄った対象が
+    // 遠平面で欠けないようにする）。
+    const float farZ = std::clamp(m_viewDistance * 4.0f, 200.0f, 10000.0f);
+    return Core::Mat4PerspectiveFovLH(kEditorFovY, aspect, 0.1f, farZ);
 }
 
 void EditorScene::GetViewportViewProjection(float aspect, Core::Mat4& outView,
@@ -1016,13 +1021,14 @@ void EditorScene::FocusSelected() {
     if (m_playing || m_selectedIds.empty()) {
         return;
     }
-    if (m_viewTransition.active) {
-        m_currentAxisView = AxisView::None; // 補間途中の視点は軸方向に合っていない
+    // ギズモドラッグ中はカメラを跳ばさない（ドラッグが暴れるため）。
+    if (ImGuizmo::IsUsing()) {
+        return;
     }
-    m_viewTransition.Cancel(); // フォーカス移動と補間を競合させない
-    m_pendingAxisView = AxisView::None;
+    CancelViewTransition(); // フォーカス移動と補間を競合させない
     const SphereBounds bounds = ComputeSelectionBounds();
-    if (!bounds.valid) {
+    if (!bounds.valid || !std::isfinite(bounds.center.x) || !std::isfinite(bounds.center.y) ||
+        !std::isfinite(bounds.center.z) || !std::isfinite(bounds.radius)) {
         return;
     }
     constexpr float kFocusMargin = 1.15f; // 画面端に余白を残す
@@ -1034,7 +1040,11 @@ void EditorScene::FocusSelected() {
             ComputeOrthoHalfHeight(bounds.radius, aspect) * kFocusMargin, 0.5f, 100.0f);
         return;
     }
-    const float distance = ComputeFocusDistance(bounds.radius, kEditorFovY, aspect) * kFocusMargin;
+    float distance = ComputeFocusDistance(bounds.radius, kEditorFovY, aspect) * kFocusMargin;
+    if (m_editorOrtho) {
+        // 平行投影では表示範囲の上限に収まる距離まで寄せる（注視点はずらさない）。
+        distance = std::min(distance, MaxOrthoViewDistance(kEditorFovY));
+    }
     // 現在の向き（yaw/pitch）を保ったまま、対象が正面に来る位置へ移る。
     m_editorCamera.SetPosition(bounds.center - m_editorCamera.GetForward() * distance);
     // 注視点までの距離を更新する（軸方向ビューと投影換算の基準になる）。
@@ -1099,8 +1109,7 @@ void EditorScene::RefreshCameraBookmarkScene() {
             }
         }
         m_bookmarkSceneKey = key;
-        m_viewTransition.Cancel();
-        m_pendingAxisView = AxisView::None;
+        CancelViewTransition();
         m_bookmarkUiState.renameIndex = -1;
     }
 }
@@ -1127,6 +1136,7 @@ EditorViewState EditorScene::CaptureEditorView() const {
     view.orthoHalfHeight = m_orthoHalfHeight;
     view.ortho3D = m_editorOrtho;
     view.ortho3DHalfHeight = m_ortho3DHalfHeight;
+    view.viewDistance = m_viewDistance;
     return view;
 }
 
@@ -1138,6 +1148,9 @@ void EditorScene::ApplyEditorView(const EditorViewState& view) {
     m_orthoHalfHeight = std::clamp(view.orthoHalfHeight, 0.5f, 100.0f);
     m_editorOrtho = view.ortho3D;
     m_ortho3DHalfHeight = std::clamp(view.ortho3DHalfHeight, 0.1f, 500.0f);
+    // 注視点距離も視点と一緒に復元する（透視ブックマーク呼び出し後に
+    // 軸方向ビューが古い距離で回らないようにするため）。
+    m_viewDistance = std::clamp(view.viewDistance, 0.1f, 1000.0f);
     if (view.ortho3D) {
         // 平行投影の表示範囲から注視点までの距離を合わせ直す
         // （透視へ戻したときに同じ大きさで見えるように）。
@@ -1167,26 +1180,38 @@ void EditorScene::GoToEditorView(const EditorViewState& view) {
     m_viewTransition.Start(current, view, 0.25f);
 }
 
+void EditorScene::CancelViewTransition() {
+    if (m_viewTransition.active) {
+        m_currentAxisView = AxisView::None; // 補間途中の視点は軸方向に合っていない
+    }
+    m_viewTransition.Cancel();
+    m_pendingAxisView = AxisView::None;
+}
+
 void EditorScene::GoToAxisView(AxisView view) {
     if (m_playing || m_viewport2D || view == AxisView::None) {
         return;
     }
     // 注視点と距離を決める。選択があればその中心を注視点とし、
     // 現在の距離を保つ。選択が無ければ前方 m_viewDistance の点を注視点とする。
+    // 距離は平行投影の範囲に収める（表示範囲の上限で注視点がずれないように）。
     Core::Vec3 pivot;
     float distance = m_viewDistance;
     const SphereBounds bounds = ComputeSelectionBounds();
-    if (bounds.valid) {
+    if (bounds.valid && std::isfinite(bounds.center.x) && std::isfinite(bounds.center.y) &&
+        std::isfinite(bounds.center.z)) {
         pivot = bounds.center;
         distance = std::max((m_editorCamera.GetPosition() - pivot).Length(), 1.0f);
     } else {
         pivot = m_editorCamera.GetPosition() + m_editorCamera.GetForward() * distance;
     }
+    distance = std::clamp(distance, 1.0f, MaxOrthoViewDistance(kEditorFovY));
     m_viewDistance = distance;
 
     EditorViewState current = CaptureEditorView();
     // 平行投影への切り替えで大きさが跳ばないよう、開始側の表示範囲を合わせる。
     current.ortho3DHalfHeight = OrthoHalfHeightForDistance(distance, kEditorFovY);
+    current.viewDistance = distance;
     const EditorViewState target =
         ComputeAxisViewState(current, pivot, distance, view, kEditorFovY);
     if (EditorViewStatesEqual(CaptureEditorView(), target)) {
@@ -1206,14 +1231,21 @@ void EditorScene::ToggleEditorProjection() {
     if (m_playing || m_viewport2D) {
         return;
     }
-    m_viewTransition.Cancel();
-    m_pendingAxisView = AxisView::None;
+    CancelViewTransition();
     if (m_editorOrtho) {
         // 平行→透視: 表示範囲から距離を換算し、注視点が同じ大きさで見えるようにする。
         m_viewDistance = DistanceForOrthoHalfHeight(m_ortho3DHalfHeight, kEditorFovY);
         m_editorOrtho = false;
     } else {
         // 透視→平行: 現在の距離で同じ高さが見える表示範囲にする。
+        // 距離が平行投影の範囲を超える場合は、注視点を保ったまま寄せる。
+        const float maxDistance = MaxOrthoViewDistance(kEditorFovY);
+        if (m_viewDistance > maxDistance) {
+            const Core::Vec3 pivot =
+                m_editorCamera.GetPosition() + m_editorCamera.GetForward() * m_viewDistance;
+            m_viewDistance = maxDistance;
+            m_editorCamera.SetPosition(pivot - m_editorCamera.GetForward() * m_viewDistance);
+        }
         m_ortho3DHalfHeight = std::clamp(OrthoHalfHeightForDistance(m_viewDistance, kEditorFovY),
                                          0.1f, 500.0f);
         m_editorOrtho = true;
@@ -1236,10 +1268,22 @@ void EditorScene::UpdateViewTransition(float deltaTime) {
     // 補間中に入力があったら中断し、その場の視点に留まる。
     Platform::Input& input = m_engine->GetInput();
     bool interrupted = false;
+    // ギズモドラッグ中は補間を止める（カメラが動くとドラッグが暴れるため）。
+    if (ImGuizmo::IsUsing()) {
+        interrupted = true;
+    }
     if (m_viewportHovered && IsMouseInViewport()) {
         if (input.IsMouseButtonPressed(Platform::MouseButton::Left) ||
             input.IsMouseButtonPressed(Platform::MouseButton::Right) ||
             input.IsMouseButtonPressed(Platform::MouseButton::Middle)) {
+            interrupted = true;
+        }
+        // 補間開始前からボタンを押したままドラッグしている場合も中断する
+        // （押下エッジが無いため上の判定だけでは拾えない）。
+        const Core::Vec2 mouseDelta = input.GetMouseDelta();
+        if ((input.IsMouseButtonDown(Platform::MouseButton::Right) ||
+             input.IsMouseButtonDown(Platform::MouseButton::Middle)) &&
+            (mouseDelta.x != 0.0f || mouseDelta.y != 0.0f)) {
             interrupted = true;
         }
         if (input.GetMouseWheelDelta() != 0.0f) {
@@ -1253,10 +1297,7 @@ void EditorScene::UpdateViewTransition(float deltaTime) {
         }
     }
     if (interrupted) {
-        m_viewTransition.Cancel();
-        // 中断した視点は軸方向に合っていないため、軸方向の表示も外す。
-        m_currentAxisView = AxisView::None;
-        m_pendingAxisView = AxisView::None;
+        CancelViewTransition();
         return;
     }
     ApplyEditorView(m_viewTransition.Advance(deltaTime));
@@ -1355,20 +1396,24 @@ void EditorScene::FrameUpdate(float deltaTime) {
         StartPlay();
         return;
     }
-    if (ShortcutPressed("undo")) {
+    // ドラッグ操作中はシーンを書き換えるショートカットを発火させない。
+    // ドラッグ途中でUndo等が割り込むと、ドラッグの開始状態と食い違って
+    // 結果が壊れるため（離してから操作すれば通常どおり効く）。
+    const bool dragActive = IsDragInteractionActive();
+    if (!dragActive && ShortcutPressed("undo")) {
         Undo();
     }
-    if (ShortcutPressed("redo") || ShortcutPressed("redo_alt")) {
+    if (!dragActive && (ShortcutPressed("redo") || ShortcutPressed("redo_alt"))) {
         Redo();
     }
     if (ShortcutPressed("save_scene")) {
         SaveScene(false);
     }
-    if (ShortcutPressed("duplicate")) {
+    if (!dragActive && ShortcutPressed("duplicate")) {
         DuplicateSelected();
     }
     // 削除は、ウィジェットがキーボードを使っている間も発火させない（従来どおり）。
-    if (!m_selectedIds.empty() && !io.WantCaptureKeyboard &&
+    if (!dragActive && !m_selectedIds.empty() && !io.WantCaptureKeyboard &&
         ShortcutPressed("delete_selection")) {
         DeleteSelection();
     }
@@ -1418,8 +1463,14 @@ void EditorScene::Undo() {
     const std::string json = *target;
     if (m_scene.Deserialize(json)) {
         m_undoHistory.ConfirmUndo(current);
+        // 対象が差し替わったため、ギズモの開始状態を取り直す
+        // （古い開始行列のまま適用するとUndoが打ち消される）。
+        m_gizmoDragging = false;
+        m_multiDragSession.End();
         PruneSelection();
         Core::LogInfo("Editor: undo");
+    } else {
+        Core::LogWarning("Editor: undo failed (history entry could not be applied)");
     }
 }
 
@@ -1435,16 +1486,24 @@ void EditorScene::Redo() {
     const std::string json = *target;
     if (m_scene.Deserialize(json)) {
         m_undoHistory.ConfirmRedo(current);
+        m_gizmoDragging = false;
+        m_multiDragSession.End();
         PruneSelection();
         Core::LogInfo("Editor: redo");
+    } else {
+        Core::LogWarning("Editor: redo failed (history entry could not be applied)");
     }
+}
+
+bool EditorScene::IsDragInteractionActive() const {
+    return ImGui::IsAnyItemActive() || ImGuizmo::IsUsingAny();
 }
 
 void EditorScene::CommitUndoIfChanged() {
     // ドラッグ中（Inspectorの数値ドラッグ、ギズモ操作、文字入力）は確定を待つ。
     // 離した時点で1回だけ履歴に積むことで、1操作=1Undoになる
     // （集約規則はUndoHistory::CommitIfChanged。操作中はシリアライズも省く）。
-    if (m_playing || ImGui::IsAnyItemActive() || ImGuizmo::IsUsingAny()) {
+    if (m_playing || IsDragInteractionActive()) {
         return;
     }
     m_undoHistory.CommitIfChanged(false, false, m_scene.Serialize());
@@ -1452,6 +1511,7 @@ void EditorScene::CommitUndoIfChanged() {
 
 void EditorScene::ResetUndoHistory() {
     m_undoHistory.Reset(m_scene.Serialize());
+    m_multiDragSession.End();
     // シーンが切り替わったらHierarchyの検索と開閉状態も初期化する
     // （Inspectorの欄の開閉は種別ごとの好みとして維持する）。
     m_hierarchySearchBuffer[0] = '\0';
@@ -2257,11 +2317,7 @@ void EditorScene::StartPlay() {
     }
     m_playInitialScenePath = m_playScenePath;
     m_gizmoDragging = false;
-    if (m_viewTransition.active) {
-        m_currentAxisView = AxisView::None; // 補間途中の視点は軸方向に合っていない
-    }
-    m_viewTransition.Cancel(); // Play中はメインカメラ視点のため補間を止める
-    m_pendingAxisView = AxisView::None;
+    CancelViewTransition(); // Play中はメインカメラ視点のため補間を止める
     // 一時停止は解除して開始し、時間倍率は前回の設定を引き継ぐ。
     // 前回のPlayの蓄積が残らないよう時計を初期化する。
     m_paused = false;
@@ -3146,6 +3202,9 @@ void EditorScene::DrawGizmo() {
     ImGuizmo::SetOrthographic(orthographic);
     ImGuizmo::SetDrawlist(ImGui::GetWindowDrawList());
     ImGuizmo::SetRect(m_viewportPosX, m_viewportPosY, m_viewportWidth, m_viewportHeight);
+    // 軸ギズモの範囲内では変換ギズモを掴ませない（軸クリックと競合するため。
+    // ホバー登録より先にクリックが届く場合でも掴まないよう矩形で判定する）。
+    ImGuizmo::Enable(!IsMouseOverAxisGizmo());
 
     const ImGuizmo::OPERATION operation =
         m_gizmoOperation == 1 ? ImGuizmo::ROTATE
@@ -3426,7 +3485,7 @@ void EditorScene::DrawMenuBar() {
             }
             // 時間倍率。固定ステップの蓄積とアニメーション進行に掛かる。
             ImGui::SetNextItemWidth(90.0f);
-            if (ImGui::SliderFloat("Speed", &m_timeScale, 0.1f, 2.0f, "%.2fx")) {
+            if (SliderFloatField("Speed", &m_timeScale, 0.1f, 2.0f, "%.2fx")) {
                 m_engine->SetTimeScale(m_timeScale);
             }
             if (m_paused) {
@@ -3492,11 +3551,11 @@ void EditorScene::DrawMenuBar() {
             // スナップ設定（Ctrl押下中も一時的に有効になる）。
             ImGui::Checkbox("Snap", &m_snapEnabled);
             ImGui::SetNextItemWidth(56.0f);
-            ImGui::DragFloat("Move##SnapMove", &m_snapMove, 0.01f, 0.01f, 10.0f, "%.2f");
+            DragFloatFieldFormatted("Move##SnapMove", &m_snapMove, 0.01f, 0.01f, 10.0f, "%.2f");
             ImGui::SetNextItemWidth(56.0f);
-            ImGui::DragFloat("Rot##SnapRotate", &m_snapRotateDegrees, 0.5f, 1.0f, 180.0f, "%.0f");
+            DragFloatFieldFormatted("Rot##SnapRotate", &m_snapRotateDegrees, 0.5f, 1.0f, 180.0f, "%.0f");
             ImGui::SetNextItemWidth(56.0f);
-            ImGui::DragFloat("Scale##SnapScale", &m_snapScale, 0.01f, 0.01f, 10.0f, "%.2f");
+            DragFloatFieldFormatted("Scale##SnapScale", &m_snapScale, 0.01f, 0.01f, 10.0f, "%.2f");
             if (!m_selectedIds.empty()) {
                 ImGui::Separator();
                 ImGui::TextDisabled("%zu selected", m_selectedIds.size());
@@ -4093,7 +4152,7 @@ void EditorScene::DrawProjectPanel() {
     }
     ImGui::SameLine();
     ImGui::SetNextItemWidth(120.0f);
-    ImGui::SliderFloat("Thumbnail Size", &m_thumbnailSize, 48.0f, 128.0f, "%.0f");
+    SliderFloatField("Thumbnail Size", &m_thumbnailSize, 48.0f, 128.0f, "%.0f");
     ImGui::Separator();
 
     // プロジェクトのシーン一覧（ダブルクリックで開く。開始シーンには印を付ける）。
@@ -4662,71 +4721,110 @@ void EditorScene::DrawInspectorPanel() {
         bool removeTransform = false; // Transformは外せないため使わない
         if (DrawInspectorSection(InspectorSection::Transform, "Transform", false,
                                  removeTransform)) {
-            // 主選択の値を表示し、変化分（デルタ）を全ルートへ適用する。
+            // 表示基準のルート（主選択がルートでない場合はその祖先ルート）の値を
+            // 表示し、ドラッグ開始値からのデルタを全ルートへ適用する。
+            // 開始値から計算するため、ドラッグを往復しても値がドリフトしない。
             // ルート間で食い違う成分は "-" 表示（MixedValue）にする。
-            const auto componentsMixed = [&](const auto& getComponent) {
-                std::array<bool, 3> mixed = {false, false, false};
-                for (std::uint32_t id : roots) {
-                    if (const Engine::Entity* target = m_scene.FindEntity(id)) {
-                        const Core::Vec3 value = getComponent(target->transform);
-                        const Core::Vec3 primary = getComponent(entity->transform);
-                        mixed[0] = mixed[0] || std::abs(value.x - primary.x) > 1e-6f;
-                        mixed[1] = mixed[1] || std::abs(value.y - primary.y) > 1e-6f;
-                        mixed[2] = mixed[2] || std::abs(value.z - primary.z) > 1e-6f;
-                    }
-                }
-                return mixed;
-            };
-            const std::array<bool, 3> positionMixed =
-                componentsMixed([](const Engine::TransformComponent& t) { return t.position; });
-            const std::array<bool, 3> rotationMixed =
-                componentsMixed([](const Engine::TransformComponent& t) { return t.rotation; });
-            const std::array<bool, 3> scaleMixed =
-                componentsMixed([](const Engine::TransformComponent& t) { return t.scale; });
-            float position[3] = {entity->transform.position.x, entity->transform.position.y,
-                                 entity->transform.position.z};
-            if (DragFloat3MixedField("Position", position, positionMixed, 0.05f, 0.0f,
-                                     0.0f)) {
-                const Core::Vec3 delta{position[0] - entity->transform.position.x,
-                                       position[1] - entity->transform.position.y,
-                                       position[2] - entity->transform.position.z};
-                for (std::uint32_t id : roots) {
-                    if (Engine::Entity* target = m_scene.FindEntity(id)) {
-                        target->transform.position = target->transform.position + delta;
-                    }
-                }
+            std::unordered_map<std::uint32_t, std::uint32_t> parentById;
+            parentById.reserve(m_scene.GetEntities().size());
+            for (const Engine::Entity& candidate : m_scene.GetEntities()) {
+                parentById[candidate.id] = candidate.parentId;
             }
-            float rotationDeg[3] = {entity->transform.rotation.x * kRadToDeg,
-                                    entity->transform.rotation.y * kRadToDeg,
-                                    entity->transform.rotation.z * kRadToDeg};
-            if (DragFloat3MixedField("Rotation", rotationDeg, rotationMixed, 0.5f, 0.0f,
-                                     0.0f)) {
-                const Core::Vec3 delta{rotationDeg[0] * kDegToRad - entity->transform.rotation.x,
-                                       rotationDeg[1] * kDegToRad - entity->transform.rotation.y,
-                                       rotationDeg[2] * kDegToRad - entity->transform.rotation.z};
-                for (std::uint32_t id : roots) {
-                    if (Engine::Entity* target = m_scene.FindEntity(id)) {
-                        target->transform.rotation = target->transform.rotation + delta;
+            const std::uint32_t baseId = FindSelectionRootOf(entity->id, roots, parentById);
+            const Engine::Entity* baseEntity = m_scene.FindEntity(baseId);
+            if (baseEntity) {
+                const auto componentsMixed = [&](const auto& getComponent) {
+                    std::array<bool, 3> mixed = {false, false, false};
+                    for (std::uint32_t id : roots) {
+                        if (const Engine::Entity* target = m_scene.FindEntity(id)) {
+                            const Core::Vec3 value = getComponent(target->transform);
+                            const Core::Vec3 base = getComponent(baseEntity->transform);
+                            mixed[0] = mixed[0] || std::abs(value.x - base.x) > 1e-6f;
+                            mixed[1] = mixed[1] || std::abs(value.y - base.y) > 1e-6f;
+                            mixed[2] = mixed[2] || std::abs(value.z - base.z) > 1e-6f;
+                        }
                     }
-                }
-            }
-            float scale[3] = {entity->transform.scale.x, entity->transform.scale.y,
-                              entity->transform.scale.z};
-            if (DragFloat3MixedField("Scale", scale, scaleMixed, 0.02f, 0.01f, 100.0f)) {
-                // スケールは比率で適用する（主選択の現在値が基準）。
-                const auto ratio = [](float next, float current) {
-                    return std::abs(current) > 1e-6f ? next / current : 1.0f;
+                    return mixed;
                 };
-                const Core::Vec3 scaleRatio{ratio(scale[0], entity->transform.scale.x),
-                                            ratio(scale[1], entity->transform.scale.y),
-                                            ratio(scale[2], entity->transform.scale.z)};
-                for (std::uint32_t id : roots) {
-                    if (Engine::Entity* target = m_scene.FindEntity(id)) {
-                        target->transform.scale = {
-                            std::clamp(target->transform.scale.x * scaleRatio.x, 0.01f, 100.0f),
-                            std::clamp(target->transform.scale.y * scaleRatio.y, 0.01f, 100.0f),
-                            std::clamp(target->transform.scale.z * scaleRatio.z, 0.01f, 100.0f)};
+                const std::array<bool, 3> positionMixed = componentsMixed(
+                    [](const Engine::TransformComponent& t) { return t.position; });
+                const std::array<bool, 3> rotationMixed = componentsMixed(
+                    [](const Engine::TransformComponent& t) { return t.rotation; });
+                const std::array<bool, 3> scaleMixed =
+                    componentsMixed([](const Engine::TransformComponent& t) { return t.scale; });
+
+                // 選択が変わっていたら古いセッションを破棄する。
+                if (m_multiDragSession.active && !m_multiDragSession.MatchesRoots(roots)) {
+                    m_multiDragSession.End();
+                }
+                // 表示値: セッション中は保持した表示値、それ以外は基準ルートの現在値。
+                float position[3];
+                float rotationDeg[3];
+                float scale[3];
+                if (m_multiDragSession.active) {
+                    position[0] = m_multiDragSession.displayPosition[0];
+                    position[1] = m_multiDragSession.displayPosition[1];
+                    position[2] = m_multiDragSession.displayPosition[2];
+                    rotationDeg[0] = m_multiDragSession.displayRotationDeg[0];
+                    rotationDeg[1] = m_multiDragSession.displayRotationDeg[1];
+                    rotationDeg[2] = m_multiDragSession.displayRotationDeg[2];
+                    scale[0] = m_multiDragSession.displayScale[0];
+                    scale[1] = m_multiDragSession.displayScale[1];
+                    scale[2] = m_multiDragSession.displayScale[2];
+                } else {
+                    position[0] = baseEntity->transform.position.x;
+                    position[1] = baseEntity->transform.position.y;
+                    position[2] = baseEntity->transform.position.z;
+                    rotationDeg[0] = baseEntity->transform.rotation.x * kRadToDeg;
+                    rotationDeg[1] = baseEntity->transform.rotation.y * kRadToDeg;
+                    rotationDeg[2] = baseEntity->transform.rotation.z * kRadToDeg;
+                    scale[0] = baseEntity->transform.scale.x;
+                    scale[1] = baseEntity->transform.scale.y;
+                    scale[2] = baseEntity->transform.scale.z;
+                }
+                const bool positionChanged =
+                    DragFloat3MixedField("Position", position, positionMixed, 0.05f, 0.0f, 0.0f);
+                const bool rotationChanged =
+                    DragFloat3MixedField("Rotation", rotationDeg, rotationMixed, 0.5f, 0.0f, 0.0f);
+                const bool scaleChanged =
+                    DragFloat3MixedField("Scale", scale, scaleMixed, 0.02f, 0.01f, 100.0f);
+                if (positionChanged || rotationChanged || scaleChanged) {
+                    if (!m_multiDragSession.active) {
+                        // 変化した最初のフレームで開始値を控える（適用前の現在値）。
+                        std::vector<MultiTransformDragSession::RootStart> starts;
+                        starts.reserve(roots.size());
+                        for (std::uint32_t id : roots) {
+                            if (const Engine::Entity* target = m_scene.FindEntity(id)) {
+                                starts.push_back(MultiTransformDragSession::RootStart{
+                                    id, target->transform.position, target->transform.rotation,
+                                    target->transform.scale});
+                            }
+                        }
+                        m_multiDragSession.Begin(baseId, starts, baseEntity->transform.position,
+                                                 baseEntity->transform.rotation,
+                                                 baseEntity->transform.scale);
                     }
+                    m_multiDragSession.displayPosition[0] = position[0];
+                    m_multiDragSession.displayPosition[1] = position[1];
+                    m_multiDragSession.displayPosition[2] = position[2];
+                    m_multiDragSession.displayRotationDeg[0] = rotationDeg[0];
+                    m_multiDragSession.displayRotationDeg[1] = rotationDeg[1];
+                    m_multiDragSession.displayRotationDeg[2] = rotationDeg[2];
+                    m_multiDragSession.displayScale[0] = scale[0];
+                    m_multiDragSession.displayScale[1] = scale[1];
+                    m_multiDragSession.displayScale[2] = scale[2];
+                    for (const MultiTransformDragSession::RootStart& start :
+                         m_multiDragSession.roots) {
+                        if (Engine::Entity* target = m_scene.FindEntity(start.id)) {
+                            target->transform.position = m_multiDragSession.PositionFor(start);
+                            target->transform.rotation = m_multiDragSession.RotationFor(start);
+                            target->transform.scale = m_multiDragSession.ScaleFor(start);
+                        }
+                    }
+                }
+                // 操作が終わったらセッションを閉じる（Undo確定はCommitUndoIfChanged側）。
+                if (!ImGui::IsAnyItemActive()) {
+                    m_multiDragSession.End();
                 }
             }
         }
@@ -4919,7 +5017,7 @@ void EditorScene::DrawInspectorPanel() {
                 ImGui::SameLine();
                 ImGui::TextUnformatted("Model");
             }
-            ImGui::ColorEdit3("Color", &entity->meshRenderer->color.r);
+            ColorEdit3Field("Color", &entity->meshRenderer->color.r);
             ImGui::Checkbox("Checker Texture", &entity->meshRenderer->checkerTexture);
             {
                 const std::string textureLabel = entity->meshRenderer->texturePath.empty()
@@ -5014,7 +5112,7 @@ void EditorScene::DrawInspectorPanel() {
                     entity->spriteRenderer->texturePath.clear();
                 }
             }
-            ImGui::ColorEdit4("Color", &entity->spriteRenderer->color.r);
+            ColorEdit4Field("Color", &entity->spriteRenderer->color.r);
             DragFloat2Field("Size", &entity->spriteRenderer->size.x, 0.05f, 0.01f, 100.0f);
             ImGui::Checkbox("Flip X", &entity->spriteRenderer->flipX);
             ImGui::SameLine();
@@ -5070,7 +5168,7 @@ void EditorScene::DrawInspectorPanel() {
                 }
             }
             DragFloatField("Size", &entity->textRenderer->size, 0.02f, 0.01f, 100.0f);
-            ImGui::ColorEdit4("Color", &entity->textRenderer->color.r);
+            ColorEdit4Field("Color", &entity->textRenderer->color.r);
             const char* alignments[] = {"Left", "Center", "Right"};
             int alignmentIndex = static_cast<int>(entity->textRenderer->alignment);
             if (ImGui::Combo("Alignment", &alignmentIndex, alignments, 3)) {
@@ -5206,8 +5304,8 @@ void EditorScene::DrawInspectorPanel() {
             DragFloat3Field("Gravity", &emitter.gravity.x, 0.05f);
             DragFloatField("Start Size", &emitter.startSize, 0.01f, 0.0f, 100.0f);
             DragFloatField("End Size", &emitter.endSize, 0.01f, 0.0f, 100.0f);
-            ImGui::ColorEdit4("Start Color", &emitter.startColor.r);
-            ImGui::ColorEdit4("End Color", &emitter.endColor.r);
+            ColorEdit4Field("Start Color", &emitter.startColor.r);
+            ColorEdit4Field("End Color", &emitter.endColor.r);
             DragFloatField("Rotation Speed", &emitter.rotationSpeed, 1.0f, -3600.0f, 3600.0f);
             ImGui::Checkbox("Loop", &emitter.loop);
             ImGui::SameLine();
@@ -5967,7 +6065,7 @@ void EditorScene::DrawInspectorPanel() {
     if (entity->light) {
         bool removeLight = false;
         if (DrawInspectorSection(InspectorSection::Light, "Light", true, removeLight)) {
-            ImGui::ColorEdit3("Light Color", &entity->light->color.r);
+            ColorEdit3Field("Light Color", &entity->light->color.r);
             SliderFloatField("Intensity", &entity->light->intensity, 0.0f, 10.0f);
             SliderFloatField("Ambient Strength", &entity->light->ambientStrength, 0.0f,
                              2.0f);
@@ -6655,8 +6753,7 @@ void EditorScene::DrawViewportPanel() {
 
     ImGui::BeginDisabled(m_playing);
     if (ImGui::Checkbox("2D", &m_viewport2D)) {
-        m_viewTransition.Cancel(); // 表示モードの手動切り替えと補間を競合させない
-        m_pendingAxisView = AxisView::None;
+        CancelViewTransition(); // 表示モードの手動切り替えと補間を競合させない
     }
     ImGui::SameLine();
     // カメラブックマーク（保存・呼び出し・名前変更・削除）。Play中は無効。
@@ -6759,12 +6856,21 @@ void EditorScene::DrawViewportPanel() {
                         rayDir = (farPoint - nearPoint).Normalized();
                     }
                     // 平面と交わらない上向きレイ等ではカメラ位置に置かず、
-                    // カメラ前方へ一定距離置く（ComputeViewportDropPosition）。
+                    // 注視点深度の点に置く（ComputeViewportDropPosition）。
+                    // 平行投影ではレイ原点がカメラの後方にあるため、
+                    // 原点から注視点深度までの距離を渡す。
+                    const Core::Vec3 pivotPoint =
+                        m_viewport2D ? origin
+                                     : m_editorCamera.GetPosition() +
+                                           m_editorCamera.GetForward() * m_viewDistance;
+                    const float fallbackDistance =
+                        std::max(Core::Vec3Dot(pivotPoint - origin, rayDir), 0.0f);
                     Engine::RaycastHit hit;
                     const bool raycastHit = m_scene.Raycast(origin, rayDir, 1e9f, 0, hit);
                     const DropPosition computed = ComputeViewportDropPosition(
                         {origin.x, origin.y, origin.z}, {rayDir.x, rayDir.y, rayDir.z},
-                        raycastHit, {hit.point.x, hit.point.y, hit.point.z}, m_viewport2D);
+                        raycastHit, {hit.point.x, hit.point.y, hit.point.z}, m_viewport2D,
+                        fallbackDistance);
                     const Core::Vec3 dropPosition{computed.x, computed.y, computed.z};
                     InstantiatePrefabAsset(dropped, 0, &dropPosition);
                 }
