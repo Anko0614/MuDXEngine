@@ -53,6 +53,9 @@
     <ClInclude Include="src\Editor\CameraBookmarks.h">
       <Filter>src\Editor</Filter>
     </ClInclude>
+    <ClInclude Include="src\Editor\AxisViews.h">
+      <Filter>src\Editor</Filter>
+    </ClInclude>
     <ClInclude Include="src\Editor\ConsoleLog.h">
       <Filter>src\Editor</Filter>
     </ClInclude>

@@ -620,6 +620,12 @@ Core::Mat4 EditorScene::GetEditorProjection(float aspect) const {
         return Core::Mat4OrthographicLH(m_orthoHalfHeight * 2.0f * aspect,
                                         m_orthoHalfHeight * 2.0f, 0.1f, 100.0f);
     }
+    if (m_editorOrtho) {
+        // 軸方向ビューの平行投影。近平面を負にして、カメラより手前の
+        // ジオメトリも欠けないようにする（平行投影では奥行きが線形なため問題ない）。
+        return Core::Mat4OrthographicLH(m_ortho3DHalfHeight * 2.0f * aspect,
+                                        m_ortho3DHalfHeight * 2.0f, -1000.0f, 1000.0f);
+    }
     return Core::Mat4PerspectiveFovLH(kEditorFovY, aspect, 0.1f, 200.0f);
 }
 
@@ -634,7 +640,7 @@ void EditorScene::GetViewportViewProjection(float aspect, Core::Mat4& outView,
     }
     outView = GetEditorView();
     outProjection = GetEditorProjection(aspect);
-    outOrthographic = m_viewport2D;
+    outOrthographic = m_viewport2D || m_editorOrtho;
 }
 
 bool EditorScene::IsMouseInViewport() const {
@@ -697,38 +703,84 @@ void EditorScene::UpdateEditorCamera(float deltaTime) {
 
     // Unity風: 右マウスを押している間だけ視点回転とWASD/QE移動が効く。
     // 移動量は実フレーム時間で進めるため、描画速度によらず滑らかに動く。
+    // 平行投影中は回転を注視点まわりのオービットにし、WASDは画面平面の
+    // 移動にする（前方移動は平行投影では見た目が変わらないため）。
+    // 投影自体はオービットしても平行のまま保たれる（中心クリックや
+    // Persp/Orthoボタンで透視へ戻す）。
     if (viewportHovered && rightHeld) {
-        m_editorCamera.Rotate(mouseDelta.x * 0.005f, -mouseDelta.y * 0.005f);
+        const bool rotated = mouseDelta.x != 0.0f || mouseDelta.y != 0.0f;
+        if (m_editorOrtho) {
+            // 注視点（前方 m_viewDistance の点）を中心に回る。
+            const Core::Vec3 pivot =
+                m_editorCamera.GetPosition() + m_editorCamera.GetForward() * m_viewDistance;
+            m_editorCamera.Rotate(mouseDelta.x * 0.005f, -mouseDelta.y * 0.005f);
+            m_editorCamera.SetPosition(pivot - m_editorCamera.GetForward() * m_viewDistance);
+        } else {
+            m_editorCamera.Rotate(mouseDelta.x * 0.005f, -mouseDelta.y * 0.005f);
+        }
+        if (rotated) {
+            m_currentAxisView = AxisView::None; // 手動回転で軸方向から外れる
+        }
 
         const bool fast = input.IsKeyDown(Platform::Key::LeftShift) ||
                           input.IsKeyDown(Platform::Key::RightShift);
-        const float speed = fast ? 24.0f : 8.0f;
         const Core::Vec3 forward = m_editorCamera.GetForward();
         const Core::Vec3 right = m_editorCamera.GetRight();
         Core::Vec3 move{};
-        if (input.IsKeyDown(Platform::Key::W)) move = move + forward;
-        if (input.IsKeyDown(Platform::Key::S)) move = move - forward;
-        if (input.IsKeyDown(Platform::Key::D)) move = move + right;
-        if (input.IsKeyDown(Platform::Key::A)) move = move - right;
-        if (input.IsKeyDown(Platform::Key::E)) move.y += 1.0f;
-        if (input.IsKeyDown(Platform::Key::Q)) move.y -= 1.0f;
-        if (move.Length() > 0.0f) {
-            m_editorCamera.Move(move.Normalized() * (speed * deltaTime));
+        if (m_editorOrtho) {
+            const Core::Vec3 up = m_editorCamera.GetUpVector();
+            if (input.IsKeyDown(Platform::Key::W)) move = move + up;
+            if (input.IsKeyDown(Platform::Key::S)) move = move - up;
+            if (input.IsKeyDown(Platform::Key::D)) move = move + right;
+            if (input.IsKeyDown(Platform::Key::A)) move = move - right;
+            if (input.IsKeyDown(Platform::Key::E)) move.y += 1.0f;
+            if (input.IsKeyDown(Platform::Key::Q)) move.y -= 1.0f;
+            const float speed = m_ortho3DHalfHeight * (fast ? 4.5f : 1.5f);
+            if (move.Length() > 0.0f) {
+                m_editorCamera.Move(move.Normalized() * (speed * deltaTime));
+            }
+        } else {
+            const float speed = fast ? 24.0f : 8.0f;
+            if (input.IsKeyDown(Platform::Key::W)) move = move + forward;
+            if (input.IsKeyDown(Platform::Key::S)) move = move - forward;
+            if (input.IsKeyDown(Platform::Key::D)) move = move + right;
+            if (input.IsKeyDown(Platform::Key::A)) move = move - right;
+            if (input.IsKeyDown(Platform::Key::E)) move.y += 1.0f;
+            if (input.IsKeyDown(Platform::Key::Q)) move.y -= 1.0f;
+            if (move.Length() > 0.0f) {
+                m_editorCamera.Move(move.Normalized() * (speed * deltaTime));
+            }
         }
     } else if (viewportHovered && middleHeld) {
         // 中マウスドラッグで平行移動（パン）。シーンがマウスについてくる向きに動かす。
-        // 遠くにいるほど速く動くよう、原点からの距離で速度を調整する。
         const Core::Vec3 forward = m_editorCamera.GetForward();
         const Core::Vec3 right = m_editorCamera.GetRight();
         const Core::Vec3 up = Core::Vec3Cross(forward, right);
-        const float distance = m_editorCamera.GetPosition().Length();
-        const float panScale = 0.004f + distance * 0.0015f;
+        float panScale;
+        if (m_editorOrtho) {
+            // 平行投影では表示範囲からワールド/ピクセルを正確に求める。
+            panScale = m_viewportHeight > 0.0f
+                           ? (m_ortho3DHalfHeight * 2.0f) / m_viewportHeight
+                           : 0.01f;
+        } else {
+            // 遠くにいるほど速く動くよう、原点からの距離で速度を調整する。
+            const float distance = m_editorCamera.GetPosition().Length();
+            panScale = 0.004f + distance * 0.0015f;
+        }
         m_editorCamera.Move(right * (-mouseDelta.x * panScale) + up * (mouseDelta.y * panScale));
     }
-    // ホイールの前後移動はViewport上ならいつでも効く（ギズモ操作中を除く）。
+    // ホイールはViewport上ならいつでも効く（ギズモ操作中を除く）。
+    // 透視では前後移動、平行投影では表示範囲のズームになる。
     const float wheel = input.GetMouseWheelDelta();
     if (viewportHovered && !ImGuizmo::IsUsing() && wheel != 0.0f) {
-        m_editorCamera.Move(m_editorCamera.GetForward() * (wheel * 1.5f));
+        if (m_editorOrtho) {
+            m_ortho3DHalfHeight =
+                std::clamp(m_ortho3DHalfHeight * std::pow(0.9f, wheel), 0.1f, 500.0f);
+            m_viewDistance = DistanceForOrthoHalfHeight(m_ortho3DHalfHeight, kEditorFovY);
+        } else {
+            m_editorCamera.Move(m_editorCamera.GetForward() * (wheel * 1.5f));
+            m_viewDistance = std::clamp(m_viewDistance - wheel * 1.5f, 0.5f, 1000.0f);
+        }
     }
 }
 
@@ -954,7 +1006,11 @@ void EditorScene::FocusSelected() {
     if (m_playing || m_selectedIds.empty()) {
         return;
     }
+    if (m_viewTransition.active) {
+        m_currentAxisView = AxisView::None; // 補間途中の視点は軸方向に合っていない
+    }
     m_viewTransition.Cancel(); // フォーカス移動と補間を競合させない
+    m_pendingAxisView = AxisView::None;
     const SphereBounds bounds = ComputeSelectionBounds();
     if (!bounds.valid) {
         return;
@@ -971,6 +1027,13 @@ void EditorScene::FocusSelected() {
     const float distance = ComputeFocusDistance(bounds.radius, kEditorFovY, aspect) * kFocusMargin;
     // 現在の向き（yaw/pitch）を保ったまま、対象が正面に来る位置へ移る。
     m_editorCamera.SetPosition(bounds.center - m_editorCamera.GetForward() * distance);
+    // 注視点までの距離を更新する（軸方向ビューと投影換算の基準になる）。
+    // 平行投影中は表示範囲も合わせて、対象が同じ大きさに収まるようにする。
+    m_viewDistance = distance;
+    if (m_editorOrtho) {
+        m_ortho3DHalfHeight = std::clamp(OrthoHalfHeightForDistance(distance, kEditorFovY),
+                                         0.1f, 500.0f);
+    }
 }
 
 std::string EditorScene::CurrentBookmarkSceneKey() const {
@@ -1027,6 +1090,7 @@ void EditorScene::RefreshCameraBookmarkScene() {
         }
         m_bookmarkSceneKey = key;
         m_viewTransition.Cancel();
+        m_pendingAxisView = AxisView::None;
         m_bookmarkUiState.renameIndex = -1;
     }
 }
@@ -1051,6 +1115,8 @@ EditorViewState EditorScene::CaptureEditorView() const {
     view.pitch = m_editorCamera.GetPitch();
     view.center2D = m_camera2DCenter;
     view.orthoHalfHeight = m_orthoHalfHeight;
+    view.ortho3D = m_editorOrtho;
+    view.ortho3DHalfHeight = m_ortho3DHalfHeight;
     return view;
 }
 
@@ -1060,20 +1126,97 @@ void EditorScene::ApplyEditorView(const EditorViewState& view) {
     m_editorCamera.SetYawPitch(view.yaw, view.pitch);
     m_camera2DCenter = view.center2D;
     m_orthoHalfHeight = std::clamp(view.orthoHalfHeight, 0.5f, 100.0f);
+    m_editorOrtho = view.ortho3D;
+    m_ortho3DHalfHeight = std::clamp(view.ortho3DHalfHeight, 0.1f, 500.0f);
+    if (view.ortho3D) {
+        // 平行投影の表示範囲から注視点までの距離を合わせ直す
+        // （透視へ戻したときに同じ大きさで見えるように）。
+        m_viewDistance = DistanceForOrthoHalfHeight(m_ortho3DHalfHeight, kEditorFovY);
+    }
 }
 
 void EditorScene::GoToEditorView(const EditorViewState& view) {
     if (m_playing) {
         return;
     }
-    const EditorViewState current = CaptureEditorView();
+    // ブックマーク呼び出しでは軸方向の確定は行わない（軸から外れる扱い）。
+    m_currentAxisView = AxisView::None;
+    m_pendingAxisView = AxisView::None;
+    EditorViewState current = CaptureEditorView();
     if (EditorViewStatesEqual(current, view)) {
         m_viewTransition.Cancel();
         ApplyEditorView(view);
         return;
     }
+    if (view.ortho3D && !current.ortho3D) {
+        // 透視→平行の切り替えで大きさが跳ばないよう、補間の開始側の
+        // 表示範囲を現在の距離換算に合わせる。
+        current.ortho3DHalfHeight = OrthoHalfHeightForDistance(m_viewDistance, kEditorFovY);
+    }
     // 0.25秒の補間で滑らかに移動する（補間中の入力で中断できる）。
     m_viewTransition.Start(current, view, 0.25f);
+}
+
+void EditorScene::GoToAxisView(AxisView view) {
+    if (m_playing || m_viewport2D || view == AxisView::None) {
+        return;
+    }
+    // 注視点と距離を決める。選択があればその中心を注視点とし、
+    // 現在の距離を保つ。選択が無ければ前方 m_viewDistance の点を注視点とする。
+    Core::Vec3 pivot;
+    float distance = m_viewDistance;
+    const SphereBounds bounds = ComputeSelectionBounds();
+    if (bounds.valid) {
+        pivot = bounds.center;
+        distance = std::max((m_editorCamera.GetPosition() - pivot).Length(), 1.0f);
+    } else {
+        pivot = m_editorCamera.GetPosition() + m_editorCamera.GetForward() * distance;
+    }
+    m_viewDistance = distance;
+
+    EditorViewState current = CaptureEditorView();
+    // 平行投影への切り替えで大きさが跳ばないよう、開始側の表示範囲を合わせる。
+    current.ortho3DHalfHeight = OrthoHalfHeightForDistance(distance, kEditorFovY);
+    const EditorViewState target =
+        ComputeAxisViewState(current, pivot, distance, view, kEditorFovY);
+    if (EditorViewStatesEqual(CaptureEditorView(), target)) {
+        m_viewTransition.Cancel();
+        ApplyEditorView(target);
+        m_currentAxisView = view;
+        m_pendingAxisView = AxisView::None;
+        return;
+    }
+    // 注視点まわりの円弧で回る（途中で注視点が画面中央から外れない）。
+    // 軸方向は補間が完了した時点で確定する。
+    m_pendingAxisView = view;
+    m_viewTransition.StartPivot(current, target, pivot, 0.25f);
+}
+
+void EditorScene::ToggleEditorProjection() {
+    if (m_playing || m_viewport2D) {
+        return;
+    }
+    m_viewTransition.Cancel();
+    m_pendingAxisView = AxisView::None;
+    if (m_editorOrtho) {
+        // 平行→透視: 表示範囲から距離を換算し、注視点が同じ大きさで見えるようにする。
+        m_viewDistance = DistanceForOrthoHalfHeight(m_ortho3DHalfHeight, kEditorFovY);
+        m_editorOrtho = false;
+    } else {
+        // 透視→平行: 現在の距離で同じ高さが見える表示範囲にする。
+        m_ortho3DHalfHeight = std::clamp(OrthoHalfHeightForDistance(m_viewDistance, kEditorFovY),
+                                         0.1f, 500.0f);
+        m_editorOrtho = true;
+    }
+}
+
+bool EditorScene::IsMouseOverAxisGizmo() const {
+    if (!m_axisGizmoVisible) {
+        return false;
+    }
+    const Core::Vec2 mouse = m_engine->GetInput().GetMousePosition();
+    return mouse.x >= m_axisGizmoMinX && mouse.x < m_axisGizmoMaxX &&
+           mouse.y >= m_axisGizmoMinY && mouse.y < m_axisGizmoMaxY;
 }
 
 void EditorScene::UpdateViewTransition(float deltaTime) {
@@ -1101,9 +1244,17 @@ void EditorScene::UpdateViewTransition(float deltaTime) {
     }
     if (interrupted) {
         m_viewTransition.Cancel();
+        // 中断した視点は軸方向に合っていないため、軸方向の表示も外す。
+        m_currentAxisView = AxisView::None;
+        m_pendingAxisView = AxisView::None;
         return;
     }
     ApplyEditorView(m_viewTransition.Advance(deltaTime));
+    if (!m_viewTransition.active) {
+        // 補間が完了した時点で軸方向を確定する。
+        m_currentAxisView = m_pendingAxisView;
+        m_pendingAxisView = AxisView::None;
+    }
 }
 
 void EditorScene::SaveBookmarkSlot(int slot) {
@@ -1181,7 +1332,8 @@ void EditorScene::FrameUpdate(float deltaTime) {
     // ImGuizmo の IsOver/IsUsing は前フレームの描画結果を指すが、
     // ギズモのホバー状態は急には変わらないため実用上問題ない。
     if (m_viewportHovered && IsMouseInViewport() && !ImGuizmo::IsOver() &&
-        !ImGuizmo::IsUsing() && input.IsMouseButtonPressed(Platform::MouseButton::Left)) {
+        !ImGuizmo::IsUsing() && !IsMouseOverAxisGizmo() &&
+        input.IsMouseButtonPressed(Platform::MouseButton::Left)) {
         PickEntityAtMouse();
     }
 
@@ -1228,6 +1380,17 @@ void EditorScene::FrameUpdate(float deltaTime) {
                 RecallBookmarkSlot(slot);
             }
         }
+    }
+    // 軸方向ビュー（割り当て表経由、既定はテンキー）。2D表示中は無効。
+    // フォーカス条件はブックマークと同じ（ViewportかHierarchy）。
+    if (!m_viewport2D && (m_viewportHovered || m_hierarchyFocused)) {
+        if (ShortcutPressed("view_front")) GoToAxisView(AxisView::Front);
+        if (ShortcutPressed("view_back")) GoToAxisView(AxisView::Back);
+        if (ShortcutPressed("view_right")) GoToAxisView(AxisView::Right);
+        if (ShortcutPressed("view_left")) GoToAxisView(AxisView::Left);
+        if (ShortcutPressed("view_top")) GoToAxisView(AxisView::Top);
+        if (ShortcutPressed("view_bottom")) GoToAxisView(AxisView::Bottom);
+        if (ShortcutPressed("view_toggle_projection")) ToggleEditorProjection();
     }
 }
 
@@ -1764,7 +1927,11 @@ void EditorScene::StartPlay() {
     }
     m_playInitialScenePath = m_playScenePath;
     m_gizmoDragging = false;
+    if (m_viewTransition.active) {
+        m_currentAxisView = AxisView::None; // 補間途中の視点は軸方向に合っていない
+    }
     m_viewTransition.Cancel(); // Play中はメインカメラ視点のため補間を止める
+    m_pendingAxisView = AxisView::None;
     // 一時停止は解除して開始し、時間倍率は前回の設定を引き継ぐ。
     // 前回のPlayの蓄積が残らないよう時計を初期化する。
     m_paused = false;
@@ -2836,6 +3003,62 @@ void EditorScene::DrawMenuBar() {
             if (ImGui::MenuItem("Shortcuts...")) {
                 m_showShortcuts = true;
             }
+            ImGui::EndMenu();
+        }
+        if (ImGui::BeginMenu("View")) {
+            // 軸方向ビューと投影切り替え（Play中・2D表示中は無効）。
+            const auto viewShortcut = [this](const char* commandId) {
+                return m_shortcuts.ShortcutLabel(commandId);
+            };
+            const auto viewLabelOrNull = [](const std::string& label) {
+                return label.empty() ? nullptr : label.c_str();
+            };
+            const std::string frontShortcut = viewShortcut("view_front");
+            const std::string backShortcut = viewShortcut("view_back");
+            const std::string rightShortcut = viewShortcut("view_right");
+            const std::string leftShortcut = viewShortcut("view_left");
+            const std::string topShortcut = viewShortcut("view_top");
+            const std::string bottomShortcut = viewShortcut("view_bottom");
+            const std::string projectionShortcut = viewShortcut("view_toggle_projection");
+            ImGui::BeginDisabled(m_playing || m_viewport2D);
+            if (ImGui::MenuItem("Front", viewLabelOrNull(frontShortcut),
+                                m_currentAxisView == AxisView::Front)) {
+                GoToAxisView(AxisView::Front);
+            }
+            if (ImGui::MenuItem("Back", viewLabelOrNull(backShortcut),
+                                m_currentAxisView == AxisView::Back)) {
+                GoToAxisView(AxisView::Back);
+            }
+            if (ImGui::MenuItem("Right", viewLabelOrNull(rightShortcut),
+                                m_currentAxisView == AxisView::Right)) {
+                GoToAxisView(AxisView::Right);
+            }
+            if (ImGui::MenuItem("Left", viewLabelOrNull(leftShortcut),
+                                m_currentAxisView == AxisView::Left)) {
+                GoToAxisView(AxisView::Left);
+            }
+            if (ImGui::MenuItem("Top", viewLabelOrNull(topShortcut),
+                                m_currentAxisView == AxisView::Top)) {
+                GoToAxisView(AxisView::Top);
+            }
+            if (ImGui::MenuItem("Bottom", viewLabelOrNull(bottomShortcut),
+                                m_currentAxisView == AxisView::Bottom)) {
+                GoToAxisView(AxisView::Bottom);
+            }
+            ImGui::Separator();
+            if (ImGui::MenuItem("Perspective", viewLabelOrNull(projectionShortcut),
+                                !m_editorOrtho)) {
+                if (m_editorOrtho) {
+                    ToggleEditorProjection();
+                }
+            }
+            if (ImGui::MenuItem("Orthographic", viewLabelOrNull(projectionShortcut),
+                                m_editorOrtho)) {
+                if (!m_editorOrtho) {
+                    ToggleEditorProjection();
+                }
+            }
+            ImGui::EndDisabled();
             ImGui::EndMenu();
         }
         ImGui::Separator();
@@ -6063,6 +6286,7 @@ void EditorScene::DrawViewportPanel() {
     ImGui::BeginDisabled(m_playing);
     if (ImGui::Checkbox("2D", &m_viewport2D)) {
         m_viewTransition.Cancel(); // 表示モードの手動切り替えと補間を競合させない
+        m_pendingAxisView = AxisView::None;
     }
     ImGui::SameLine();
     // カメラブックマーク（保存・呼び出し・名前変更・削除）。Play中は無効。
@@ -6075,10 +6299,38 @@ void EditorScene::DrawViewportPanel() {
                               : "Camera bookmarks for this scene\n"
                                 "Ctrl+1..9: save slot, 1..9: recall slot");
     }
+    ImGui::SameLine();
+    // 透視/平行投影の切り替え（3D表示のみ。2D表示中は無効）。
+    ImGui::BeginDisabled(m_viewport2D);
+    if (ImGui::Button(m_editorOrtho ? "Ortho" : "Persp")) {
+        ToggleEditorProjection();
+    }
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+        const std::string projectionShortcut =
+            m_shortcuts.ShortcutLabel("view_toggle_projection");
+        ImGui::SetTooltip("Toggle perspective / orthographic projection%s%s\n"
+                          "Axis views (gizmo at top-right, View menu, numpad) use orthographic.",
+                          projectionShortcut.empty() ? "" : " (",
+                          projectionShortcut.empty() ? "" : (projectionShortcut + ")").c_str());
+    }
+    ImGui::EndDisabled();
     ImGui::EndDisabled();
     ImGui::SameLine();
-    ImGui::TextDisabled(m_playing ? "Playing: main camera view (click to select, gizmo to move)"
-                                  : (m_viewport2D ? "2D view" : "3D view"));
+    if (m_playing) {
+        ImGui::TextDisabled("Playing: main camera view (click to select, gizmo to move)");
+    } else if (m_viewport2D) {
+        ImGui::TextDisabled("2D view");
+    } else {
+        std::string viewLabel = "3D view";
+        if (m_currentAxisView != AxisView::None) {
+            viewLabel += " (";
+            viewLabel += AxisViewName(m_currentAxisView);
+            viewLabel += m_editorOrtho ? ", Ortho)" : ", Persp)";
+        } else if (m_editorOrtho) {
+            viewLabel += " (Ortho)";
+        }
+        ImGui::TextDisabled("%s", viewLabel.c_str());
+    }
     if (!m_playing) {
         const CameraBookmarkPopupResult bookmarkResult = DrawCameraBookmarksPopup(
             CurrentSceneBookmarks(), CaptureEditorView(), m_bookmarkUiState);
@@ -6121,14 +6373,20 @@ void EditorScene::DrawViewportPanel() {
                                   m_camera2DCenter.y + ndcY * m_orthoHalfHeight, 0.0f};
                         rayDir = {0.0f, 0.0f, 1.0f};
                     } else {
-                        const float tanHalf = std::tan(kEditorFovY * 0.5f);
-                        origin = m_editorCamera.GetPosition();
-                        const Core::Vec3 forward = m_editorCamera.GetForward();
-                        const Core::Vec3 right = m_editorCamera.GetRight();
-                        const Core::Vec3 up = Core::Vec3Cross(forward, right);
-                        rayDir = (forward + right * (ndcX * tanHalf * aspect) +
-                                  up * (ndcY * tanHalf))
-                                     .Normalized();
+                        // ピッキングと同じ逆ビュー投影でレイを作る
+                        // （透視・平行のどちらでも正しい原点と方向になる）。
+                        Core::Mat4 view;
+                        Core::Mat4 projection;
+                        bool orthographic = false;
+                        GetViewportViewProjection(aspect, view, projection, orthographic);
+                        const Core::Mat4 inverseViewProjection =
+                            Core::Mat4Inverse(Core::Mat4Multiply(view, projection));
+                        const Core::Vec3 nearPoint =
+                            UnprojectNdc(inverseViewProjection, ndcX, ndcY, 0.0f);
+                        const Core::Vec3 farPoint =
+                            UnprojectNdc(inverseViewProjection, ndcX, ndcY, 1.0f);
+                        origin = nearPoint;
+                        rayDir = (farPoint - nearPoint).Normalized();
                     }
                     // 平面と交わらない上向きレイ等ではカメラ位置に置かず、
                     // カメラ前方へ一定距離置く（ComputeViewportDropPosition）。
@@ -6149,6 +6407,44 @@ void EditorScene::DrawViewportPanel() {
 
     // ギズモはViewport画像の上に描く（このウィンドウのドローリストを使う）。
     DrawGizmo();
+
+    // 軸ギズモ（右上のX/Y/Z向き表示）。クリックで軸方向ビューへ切り替え、
+    // 中心クリックで透視/平行を切り替える。Play中・2D表示中は出さない。
+    m_axisGizmoVisible = false;
+    if (!m_playing && !m_viewport2D && avail.x > 120.0f && avail.y > 120.0f) {
+        constexpr float kGizmoRadius = 30.0f;
+        constexpr float kGizmoHalfSize = 46.0f;
+        const ImVec2 gizmoCenter{imagePos.x + avail.x - kGizmoHalfSize - 6.0f,
+                                 imagePos.y + kGizmoHalfSize + 6.0f};
+        ImGui::SetCursorScreenPos({gizmoCenter.x - kGizmoHalfSize, gizmoCenter.y - kGizmoHalfSize});
+        ImGui::InvisibleButton("##AxisGizmo", {kGizmoHalfSize * 2.0f, kGizmoHalfSize * 2.0f});
+        const bool gizmoHovered = ImGui::IsItemHovered();
+        const bool gizmoClicked = ImGui::IsItemClicked(ImGuiMouseButton_Left);
+        m_axisGizmoVisible = true;
+        m_axisGizmoMinX = gizmoCenter.x - kGizmoHalfSize;
+        m_axisGizmoMinY = gizmoCenter.y - kGizmoHalfSize;
+        m_axisGizmoMaxX = gizmoCenter.x + kGizmoHalfSize;
+        m_axisGizmoMaxY = gizmoCenter.y + kGizmoHalfSize;
+        const AxisGizmoResult gizmoResult = DrawAxisGizmo(
+            ImGui::GetWindowDrawList(), gizmoCenter, kGizmoRadius, m_editorCamera.GetRight(),
+            m_editorCamera.GetUpVector(), m_editorCamera.GetForward(), m_currentAxisView,
+            m_editorOrtho, gizmoHovered, gizmoClicked);
+        if (gizmoResult.viewClicked) {
+            GoToAxisView(gizmoResult.view);
+        } else if (gizmoResult.toggleProjection) {
+            ToggleEditorProjection();
+        }
+        if (gizmoHovered) {
+            if (gizmoResult.hoveredCenter) {
+                ImGui::SetTooltip("Toggle perspective / orthographic");
+            } else if (gizmoResult.hoveredView != AxisView::None) {
+                ImGui::SetTooltip("%s view (orthographic)", AxisViewName(gizmoResult.hoveredView));
+            } else {
+                ImGui::SetTooltip("Axis views: click an axis end to look along it.\n"
+                                  "Center toggles perspective / orthographic.");
+            }
+        }
+    }
 
     // 操作案内を画像下部に重ねる（キー表記は現在の割り当てに追随させる）。
     std::string help;
@@ -6171,6 +6467,9 @@ void EditorScene::DrawViewportPanel() {
                              : ", Right-hold + WASD = Fly (Shift = Fast), Middle-drag = Pan, "
                                "Wheel = Dolly";
         help += ", Views = Camera Bookmarks";
+        if (!m_viewport2D) {
+            help += ", Axis Gizmo (top-right) = Axis Views";
+        }
     }
     ImGui::GetWindowDrawList()->AddText(
         {imagePos.x + 10.0f, imagePos.y + avail.y - 22.0f}, IM_COL32(200, 210, 225, 200),

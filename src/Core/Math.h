@@ -41,6 +41,31 @@ inline Vec3 Vec3Cross(Vec3 a, Vec3 b) {
     return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x};
 }
 
+// ヨー（Y軸まわり）とピッチ（上下）から前方ベクトルを作る。
+// ヨー0・ピッチ0で +Z を向く。エディタカメラと軸方向ビューで共有する。
+inline Vec3 ForwardFromYawPitch(float yaw, float pitch) {
+    const float cosPitch = std::cos(pitch);
+    return {std::sin(yaw) * cosPitch, std::sin(pitch), std::cos(yaw) * cosPitch};
+}
+
+// ヨー・ピッチに対する右方向ベクトル（世界Y軸との外積）。
+// 真上・真下（ピッチ±π/2）では外積が潰れるため、ヨーから右方向を決める
+// （ピッチが極へ近づく場合の極限と一致し、連続に繋がる）。
+inline Vec3 RightFromYawPitch(float yaw, float pitch) {
+    const Vec3 forward = ForwardFromYawPitch(yaw, pitch);
+    const Vec3 right = Vec3Cross({0.0f, 1.0f, 0.0f}, forward);
+    if (right.Length() < 1e-4f) {
+        return {std::cos(yaw), 0.0f, -std::sin(yaw)};
+    }
+    return right.Normalized();
+}
+
+// ヨー・ピッチに対する上方向ベクトル（前方×右）。
+// 真上ビュー（ピッチ-π/2、ヨー0）では +Z、真下ビューでは -Z になる。
+inline Vec3 UpFromYawPitch(float yaw, float pitch) {
+    return Vec3Cross(ForwardFromYawPitch(yaw, pitch), RightFromYawPitch(yaw, pitch));
+}
+
 // RGBAカラー。各成分は 0.0〜1.0。
 struct Color {
     float r = 0.0f;

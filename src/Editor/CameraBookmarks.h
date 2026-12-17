@@ -38,6 +38,8 @@ struct EditorViewState {
     float pitch = -0.25f;                       // 3Dカメラのピッチ（ラジアン）
     Core::Vec2 center2D{0.0f, 0.0f};            // 2D表示の中心
     float orthoHalfHeight = 5.0f;               // 2D表示の平行投影の半分の高さ
+    bool ortho3D = false;                       // 3D表示で平行投影か（軸方向ビュー用）
+    float ortho3DHalfHeight = 5.0f;             // 3D平行投影の半分の高さ
 };
 
 // 2つの視点が完全に一致するか（補間を省略できるかの判定用）。
@@ -45,7 +47,8 @@ inline bool EditorViewStatesEqual(const EditorViewState& a, const EditorViewStat
     return a.is2D == b.is2D && a.position.x == b.position.x && a.position.y == b.position.y &&
            a.position.z == b.position.z && a.yaw == b.yaw && a.pitch == b.pitch &&
            a.center2D.x == b.center2D.x && a.center2D.y == b.center2D.y &&
-           a.orthoHalfHeight == b.orthoHalfHeight;
+           a.orthoHalfHeight == b.orthoHalfHeight && a.ortho3D == b.ortho3D &&
+           a.ortho3DHalfHeight == b.ortho3DHalfHeight;
 }
 
 // 名前付きブックマーク1件。
@@ -221,11 +224,21 @@ inline EditorViewState LerpEditorViewState(const EditorViewState& from,
     const float toZoom = std::max(to.orthoHalfHeight, 0.01f);
     result.orthoHalfHeight =
         std::exp(std::log(fromZoom) + (std::log(toZoom) - std::log(fromZoom)) * clamped);
+    // 3D平行投影も表示モードと同様に開始時点で目標側へ切り替え、
+    // 表示範囲は対数補間する（透視→平行でも見た目の大きさが跳ばないよう、
+    // 呼び出し側で開始側の値を距離換算に合わせておく）。
+    result.ortho3D = to.ortho3D;
+    const float fromZoom3D = std::max(from.ortho3DHalfHeight, 0.01f);
+    const float toZoom3D = std::max(to.ortho3DHalfHeight, 0.01f);
+    result.ortho3DHalfHeight =
+        std::exp(std::log(fromZoom3D) + (std::log(toZoom3D) - std::log(fromZoom3D)) * clamped);
     return result;
 }
 
 // 視点の補間アニメーション（0.25秒の滑らかな移動）。
 // 中断（Cancel）すると、その時点で表示中の視点に留まる。
+// 注視点モード（StartPivot）では、位置を直線補間せず注視点のまわりを
+// 円弧で回る（軸方向ビュー切り替え用。途中で注視点までの距離が縮まない）。
 struct ViewTransition {
     bool active = false;
     EditorViewState from{};
@@ -233,6 +246,10 @@ struct ViewTransition {
     EditorViewState current{}; // 現在表示中の視点（中断時に留まる位置）
     float elapsed = 0.0f;
     float duration = 0.25f;
+    bool usePivot = false;          // 注視点まわりの円弧移動か
+    Core::Vec3 pivot{};             // 注視点
+    float pivotDistanceFrom = 0.0f; // 開始時の注視点までの距離
+    float pivotDistanceTo = 0.0f;   // 終了時の注視点までの距離
 
     void Start(const EditorViewState& fromState, const EditorViewState& toState,
                float durationSeconds = 0.25f) {
@@ -241,7 +258,20 @@ struct ViewTransition {
         current = fromState;
         elapsed = 0.0f;
         duration = durationSeconds;
+        usePivot = false;
         active = true;
+    }
+
+    // 注視点のまわりを回って目標の向きへ移る補間を開始する。
+    // 位置は「注視点 - 前方×距離」で毎フレーム決まるため、
+    // 注視点は画面中央に保たれる。距離は対数補間する。
+    void StartPivot(const EditorViewState& fromState, const EditorViewState& toState,
+                    Core::Vec3 pivotPoint, float durationSeconds = 0.25f) {
+        Start(fromState, toState, durationSeconds);
+        usePivot = true;
+        pivot = pivotPoint;
+        pivotDistanceFrom = (fromState.position - pivotPoint).Length();
+        pivotDistanceTo = (toState.position - pivotPoint).Length();
     }
 
     void Cancel() { active = false; }
@@ -256,6 +286,14 @@ struct ViewTransition {
         const float t = duration > 0.0f ? std::clamp(elapsed / duration, 0.0f, 1.0f) : 1.0f;
         const float eased = t * t * (3.0f - 2.0f * t); // 滑らかな加速・減速
         current = LerpEditorViewState(from, to, eased);
+        if (usePivot && t < 1.0f) {
+            const float fromDistance = std::max(pivotDistanceFrom, 0.01f);
+            const float toDistance = std::max(pivotDistanceTo, 0.01f);
+            const float distance = std::exp(
+                std::log(fromDistance) + (std::log(toDistance) - std::log(fromDistance)) * eased);
+            current.position =
+                pivot - Core::ForwardFromYawPitch(current.yaw, current.pitch) * distance;
+        }
         if (t >= 1.0f) {
             active = false;
             current = to;
@@ -271,8 +309,9 @@ inline std::string FormatEditorViewSummary(const EditorViewState& view) {
         std::snprintf(buffer, sizeof(buffer), "2D  center (%.1f, %.1f)  zoom %.1f",
                       view.center2D.x, view.center2D.y, view.orthoHalfHeight);
     } else {
-        std::snprintf(buffer, sizeof(buffer), "3D  pos (%.1f, %.1f, %.1f)", view.position.x,
-                      view.position.y, view.position.z);
+        std::snprintf(buffer, sizeof(buffer), "3D%s  pos (%.1f, %.1f, %.1f)",
+                      view.ortho3D ? " ortho" : "", view.position.x, view.position.y,
+                      view.position.z);
     }
     return buffer;
 }
@@ -334,14 +373,19 @@ inline bool ReadEditorViewState(const nlohmann::json& entry, EditorViewState& ou
     view.position = {position[0], position[1], position[2]};
     ReadNumberField(entry, "yaw", view.yaw);
     ReadNumberField(entry, "pitch", view.pitch);
-    // カメラ側の制限（真上・真下回避）に合わせて丸める。
-    view.pitch = std::clamp(view.pitch, -1.4f, 1.4f);
+    // カメラ側の制限（真上・真下まで）に合わせて丸める。
+    view.pitch = std::clamp(view.pitch, -1.5707963f, 1.5707963f);
     float center[2] = {view.center2D.x, view.center2D.y};
     if (ReadNumberArray(entry, "center2d", center, 2)) {
         view.center2D = {center[0], center[1]};
     }
     ReadNumberField(entry, "orthoHalfHeight", view.orthoHalfHeight);
     view.orthoHalfHeight = std::clamp(view.orthoHalfHeight, 0.5f, 100.0f);
+    // 3D平行投影（旧ファイルに無い項目は透視投影として読む）。
+    const auto orthoIt = entry.find("ortho3d");
+    view.ortho3D = orthoIt != entry.end() && orthoIt->is_boolean() && orthoIt->get<bool>();
+    ReadNumberField(entry, "ortho3dHalfHeight", view.ortho3DHalfHeight);
+    view.ortho3DHalfHeight = std::clamp(view.ortho3DHalfHeight, 0.1f, 500.0f);
     out = view;
     return true;
 }
@@ -355,6 +399,8 @@ inline nlohmann::json WriteEditorViewState(const EditorViewState& view) {
     entry["pitch"] = view.pitch;
     entry["center2d"] = {view.center2D.x, view.center2D.y};
     entry["orthoHalfHeight"] = view.orthoHalfHeight;
+    entry["ortho3d"] = view.ortho3D;
+    entry["ortho3dHalfHeight"] = view.ortho3DHalfHeight;
     return entry;
 }
 

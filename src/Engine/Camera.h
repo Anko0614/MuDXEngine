@@ -17,8 +17,10 @@ public:
 
     // カメラの前方ベクトル。
     Core::Vec3 GetForward() const;
-    // カメラの右方向ベクトル。
+    // カメラの右方向ベクトル（真上・真下を向いてもヨーから決まる）。
     Core::Vec3 GetRight() const;
+    // カメラの上方向ベクトル（真上ビューでは +Z、真下ビューでは -Z）。
+    Core::Vec3 GetUpVector() const;
 
     void Move(Core::Vec3 delta) { m_position = m_position + delta; }
     void Rotate(float deltaYaw, float deltaPitch);

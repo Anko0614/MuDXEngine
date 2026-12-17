@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "AssetTree.h"
+#include "AxisViews.h"
 #include "CameraBookmarks.h"
 #include "ConsoleLog.h"
 #include "HierarchyDrag.h"
@@ -166,6 +167,13 @@ private:
     // スロット（1〜9）へ現在の視点を保存する／スロットの視点へ移動する。
     void SaveBookmarkSlot(int slot);
     void RecallBookmarkSlot(int slot);
+    // 軸方向ビュー（正面・上・右など）へ注視点まわりの補間で移動する。
+    // 平行投影へ切り替わり、注視点と距離は保たれる。Play中・2D表示中は何もしない。
+    void GoToAxisView(AxisView view);
+    // 透視投影と平行投影を切り替える（見た目の大きさが跳ばないよう換算する）。
+    void ToggleEditorProjection();
+    // マウスが軸ギズモの範囲内にあるか（ピッキングと競合させないため）。
+    bool IsMouseOverAxisGizmo() const;
     void PickEntityAtMouse();
     void UpdateWindowTitle();
 
@@ -379,6 +387,19 @@ private:
     bool m_viewport2D = false;
     Core::Vec2 m_camera2DCenter{0.0f, 0.0f};
     float m_orthoHalfHeight = 5.0f;
+
+    // 3D表示の平行投影と軸方向ビュー。
+    bool m_editorOrtho = false;          // 3D表示で平行投影か
+    float m_ortho3DHalfHeight = 5.0f;    // 3D平行投影の半分の高さ
+    float m_viewDistance = 10.0f;        // 注視点までの距離（軸方向ビューと換算用）
+    AxisView m_currentAxisView = AxisView::None; // 現在合っている軸方向（None: なし）
+    AxisView m_pendingAxisView = AxisView::None; // 補間完了時に確定する軸方向
+    // 軸ギズモの表示矩形（前フレーム分。ピッキング判定に使う）。
+    bool m_axisGizmoVisible = false;
+    float m_axisGizmoMinX = 0.0f;
+    float m_axisGizmoMinY = 0.0f;
+    float m_axisGizmoMaxX = 0.0f;
+    float m_axisGizmoMaxY = 0.0f;
 
     // カメラブックマーク（キーはシーンのプロジェクト基準相対パス、空は未保存シーン分）。
     std::map<std::string, SceneCameraBookmarks> m_cameraBookmarks;

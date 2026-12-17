@@ -7,8 +7,9 @@ namespace MuDX::Engine {
 
 namespace {
 
-// 真上・真下を向くとビュー行列が不安定になるため、ピッチに制限をかける。
-constexpr float kMaxPitch = 1.4f;
+// ピッチは真上・真下（±π/2）まで許す。上方向はヨー・ピッチから
+// 連続に決まる（Core::UpFromYawPitch）ため、極でもビュー行列は安定する。
+constexpr float kMaxPitch = 1.5707963f; // π/2
 
 } // namespace
 
@@ -18,12 +19,15 @@ void Camera::SetYawPitch(float yaw, float pitch) {
 }
 
 Core::Vec3 Camera::GetForward() const {
-    const float cosPitch = std::cos(m_pitch);
-    return {std::sin(m_yaw) * cosPitch, std::sin(m_pitch), std::cos(m_yaw) * cosPitch};
+    return Core::ForwardFromYawPitch(m_yaw, m_pitch);
 }
 
 Core::Vec3 Camera::GetRight() const {
-    return Core::Vec3Cross({0.0f, 1.0f, 0.0f}, GetForward()).Normalized();
+    return Core::RightFromYawPitch(m_yaw, m_pitch);
+}
+
+Core::Vec3 Camera::GetUpVector() const {
+    return Core::UpFromYawPitch(m_yaw, m_pitch);
 }
 
 void Camera::Rotate(float deltaYaw, float deltaPitch) {
@@ -31,7 +35,9 @@ void Camera::Rotate(float deltaYaw, float deltaPitch) {
 }
 
 Core::Mat4 Camera::GetViewMatrix() const {
-    return Core::Mat4LookAtLH(m_position, m_position + GetForward(), {0.0f, 1.0f, 0.0f});
+    // 上方向はヨー・ピッチ由来のものを使う（極以外の角度では
+    // 世界Y軸を上方向にした場合と同じビュー行列になる）。
+    return Core::Mat4LookAtLH(m_position, m_position + GetForward(), GetUpVector());
 }
 
 } // namespace MuDX::Engine
