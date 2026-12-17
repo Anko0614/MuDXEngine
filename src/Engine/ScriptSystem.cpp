@@ -104,6 +104,8 @@ struct NativeApiTable {
     float (MUDX_CDECL* GetMouseDeltaY)();
     float (MUDX_CDECL* RaycastDistance)(float, float, float, float, float, float, float,
                                         std::uint32_t);
+    // 発生源付きログ（level: 0=Info, 1=Warning, 2=Error）。診断・例外のエラージャンプ用。
+    void (MUDX_CDECL* LogWithSource)(const char*, const char*, int, int, int);
 };
 
 // ネイティブAPIが参照する実行中コンテキスト（単一スレッドのゲームループ前提）。
@@ -130,6 +132,18 @@ void MUDX_CDECL NativeLog(const char* message) {
 
 void MUDX_CDECL NativeLogError(const char* message) {
     Core::LogError(message ? message : "");
+}
+
+void MUDX_CDECL NativeLogWithSource(const char* message, const char* sourcePath, int line,
+                                    int column, int level) {
+    Core::LogLevel logLevel = Core::LogLevel::Info;
+    if (level == 1) {
+        logLevel = Core::LogLevel::Warning;
+    } else if (level >= 2) {
+        logLevel = Core::LogLevel::Error;
+    }
+    Core::LogWithSource(logLevel, message ? message : "", sourcePath ? sourcePath : "", line,
+                        column);
 }
 
 int MUDX_CDECL NativeGetEntityName(std::uint32_t id, char* buffer, int capacity) {
@@ -681,6 +695,7 @@ NativeApiTable MakeNativeApiTable() {
     table.GetMouseDeltaX = &NativeGetMouseDeltaX;
     table.GetMouseDeltaY = &NativeGetMouseDeltaY;
     table.RaycastDistance = &NativeRaycastDistance;
+    table.LogWithSource = &NativeLogWithSource;
     return table;
 }
 

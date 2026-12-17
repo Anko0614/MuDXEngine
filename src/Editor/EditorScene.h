@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "AssetTree.h"
+#include "ConsoleLog.h"
 #include "HierarchySearch.h"
 #include "PlayEditCopy.h"
 #include "SelectionMath.h"
@@ -115,6 +116,8 @@ private:
                                                         bool& outHasAlpha);
     void DrawViewportPanel();
     void DrawConsolePanel();
+    // ログの発生源ファイルを開く（VS Codeがあれば行ジャンプ、無ければ通常の開き方）。
+    void OpenLogSource(const Core::LogEntry& entry);
     void DrawResultPopup();
     void DrawUnsavedChangesPopup();
     void DrawProjectSettingsPopup();
@@ -244,6 +247,12 @@ private:
     std::vector<std::uint32_t> m_hierarchyDisplayOrder; // 前フレームのHierarchy表示順（範囲選択用）
     std::vector<std::uint32_t> m_hierarchyDisplayOrderBuilding; // 今フレーム構築中の表示順
     char m_hierarchySearchBuffer[128] = {}; // Hierarchy検索の入力
+    // Consoleパネルの表示状態（フィルタ・検索・選択・自動スクロール）。
+    ConsoleFilter m_consoleFilter;
+    char m_consoleSearchBuffer[128] = {};
+    std::uint64_t m_consoleSelectedSequence = 0; // 選択中ログの通し番号（0: なし）
+    bool m_consoleAutoScroll = true;             // 末尾追従（ユーザーが上へスクロールしたら止まる）
+    std::uint64_t m_consoleLastSequence = 0;     // 前フレーム時点の最新通し番号
     // Hierarchyで開いているエンティティID（検索の強制展開で開閉状態を壊さないため自前で保持）。
     std::unordered_set<std::uint32_t> m_hierarchyOpenIds;
     // Inspectorで閉じているコンポーネント欄（InspectorSection の値。入っていない欄は開いている）。

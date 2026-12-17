@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <cstdio>
 #include <string>
 #include <string_view>
@@ -16,39 +17,106 @@ namespace MuDX::Core {
 // 最小限のロガー。コンソールとデバッガ出力の両方に書く。
 // 開発中はログが見えるよう、コンソールサブシステムを当面残している。
 // ログ本文はコンソールの文字コードで文字化けしないよう英語のままにしている。
-// エディタのConsoleパネルで表示できるよう、直近のログ行も保持する。
+// エディタのConsoleパネルで表示できるよう、直近のログも保持する。
+// エントリはレベル（情報/警告/エラー）と任意の発生源（ファイル・行・列）を持つ。
 
-inline std::vector<std::string>& LogLineStorage() {
-    static std::vector<std::string> lines;
-    return lines;
+enum class LogLevel {
+    Info = 0,
+    Warning = 1,
+    Error = 2,
+};
+
+struct LogEntry {
+    std::uint64_t sequence = 0; // 通し番号（上限破棄後も選択を追えるようにする）
+    LogLevel level = LogLevel::Info;
+    std::string message;
+    std::string sourcePath; // 空なら発生源なし
+    int sourceLine = 0;     // 1始まり。0なら不明
+    int sourceColumn = 0;   // 1始まり。0なら不明
+
+    bool HasSource() const { return !sourcePath.empty(); }
+};
+
+inline std::vector<LogEntry>& LogEntryStorage() {
+    static std::vector<LogEntry> entries;
+    return entries;
 }
 
-inline void AppendLogLine(std::string line) {
-    std::vector<std::string>& lines = LogLineStorage();
-    lines.push_back(std::move(line));
-    if (lines.size() > 500) {
-        lines.erase(lines.begin(), lines.begin() + 100);
+inline std::uint64_t& LogSequenceCounter() {
+    static std::uint64_t counter = 0;
+    return counter;
+}
+
+// ログ保持の上限。超えたら古いものからまとめて捨てる。
+inline constexpr std::size_t kMaxLogEntries = 1000;
+
+inline void AppendLogEntry(LogLevel level, std::string message,
+                           std::string sourcePath = {}, int sourceLine = 0,
+                           int sourceColumn = 0) {
+    std::vector<LogEntry>& entries = LogEntryStorage();
+    LogEntry entry;
+    entry.sequence = ++LogSequenceCounter();
+    entry.level = level;
+    entry.message = std::move(message);
+    entry.sourcePath = std::move(sourcePath);
+    entry.sourceLine = sourceLine;
+    entry.sourceColumn = sourceColumn;
+    entries.push_back(std::move(entry));
+    if (entries.size() > kMaxLogEntries) {
+        entries.erase(entries.begin(),
+                      entries.begin() + static_cast<std::ptrdiff_t>(entries.size() - kMaxLogEntries + 100));
     }
 }
 
-inline const std::vector<std::string>& GetLogLines() {
-    return LogLineStorage();
+inline const std::vector<LogEntry>& GetLogEntries() {
+    return LogEntryStorage();
+}
+
+inline void ClearLogEntries() {
+    LogEntryStorage().clear();
+}
+
+inline const char* LogLevelTag(LogLevel level) {
+    switch (level) {
+    case LogLevel::Warning:
+        return "[MuDX][Warning] ";
+    case LogLevel::Error:
+        return "[MuDX][Error] ";
+    case LogLevel::Info:
+    default:
+        return "[MuDX] ";
+    }
+}
+
+inline void WriteLogToConsole(LogLevel level, std::string_view message) {
+    const char* tag = LogLevelTag(level);
+    std::FILE* out = level == LogLevel::Info ? stdout : stderr;
+    std::fprintf(out, "%s%.*s\n", tag, static_cast<int>(message.size()), message.data());
+    OutputDebugStringA(tag);
+    OutputDebugStringA(message.data());
+    OutputDebugStringA("\n");
 }
 
 inline void LogInfo(std::string_view message) {
-    std::printf("[MuDX] %.*s\n", static_cast<int>(message.size()), message.data());
-    OutputDebugStringA("[MuDX] ");
-    OutputDebugStringA(message.data());
-    OutputDebugStringA("\n");
-    AppendLogLine(std::string(message));
+    WriteLogToConsole(LogLevel::Info, message);
+    AppendLogEntry(LogLevel::Info, std::string(message));
+}
+
+inline void LogWarning(std::string_view message) {
+    WriteLogToConsole(LogLevel::Warning, message);
+    AppendLogEntry(LogLevel::Warning, std::string(message));
 }
 
 inline void LogError(std::string_view message) {
-    std::fprintf(stderr, "[MuDX][Error] %.*s\n", static_cast<int>(message.size()), message.data());
-    OutputDebugStringA("[MuDX][Error] ");
-    OutputDebugStringA(message.data());
-    OutputDebugStringA("\n");
-    AppendLogLine("[Error] " + std::string(message));
+    WriteLogToConsole(LogLevel::Error, message);
+    AppendLogEntry(LogLevel::Error, std::string(message));
+}
+
+// 発生源付きログ。C#スクリプトのコンパイル診断や実行時例外から使う。
+inline void LogWithSource(LogLevel level, std::string_view message, std::string_view sourcePath,
+                          int sourceLine, int sourceColumn) {
+    WriteLogToConsole(level, message);
+    AppendLogEntry(level, std::string(message), std::string(sourcePath), sourceLine, sourceColumn);
 }
 
 // Win32 API が失敗した直後に呼ぶ。GetLastError のコードと説明文をログに残す。
@@ -61,17 +129,23 @@ inline void LogLastError(std::string_view context) {
         nullptr, errorCode, MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT),
         reinterpret_cast<LPSTR>(&buffer), 0, nullptr);
 
-    std::fprintf(stderr, "[MuDX][Error] %.*s failed (error %lu",
-                 static_cast<int>(context.size()), context.data(),
-                 static_cast<unsigned long>(errorCode));
+    std::string message(context);
+    message += " failed (error " + std::to_string(errorCode);
     if (length > 0 && buffer) {
-        std::fprintf(stderr, ": %s", buffer);
+        message += ": ";
+        message += buffer;
+        // FormatMessage の末尾改行を取り除く。
+        while (!message.empty() && (message.back() == '\n' || message.back() == '\r')) {
+            message.pop_back();
+        }
     }
-    std::fprintf(stderr, ")\n");
+    message += ")";
 
     if (buffer) {
         LocalFree(buffer);
     }
+
+    LogError(message);
 }
 
 } // namespace MuDX::Core
