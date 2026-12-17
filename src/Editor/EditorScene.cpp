@@ -801,6 +801,10 @@ void EditorScene::ResetUndoHistory() {
     m_undoStack.clear();
     m_redoStack.clear();
     m_lastEditJson = m_scene.Serialize();
+    // シーンが切り替わったらHierarchyの検索と開閉状態も初期化する
+    // （Inspectorの欄の開閉は種別ごとの好みとして維持する）。
+    m_hierarchySearchBuffer[0] = '\0';
+    m_hierarchyOpenIds.clear();
 }
 
 void EditorScene::DuplicateSelected() {
@@ -1698,7 +1702,10 @@ void EditorScene::DrawMenuBar() {
     }
 }
 
-void EditorScene::DrawHierarchyNode(Engine::Entity& entity) {
+void EditorScene::DrawHierarchyNode(Engine::Entity& entity, const HierarchyFilterResult& filter) {
+    if (!filter.IsVisible(entity.id)) {
+        return;
+    }
     ImGuiTreeNodeFlags flags = ImGuiTreeNodeFlags_OpenOnArrow |
                                ImGuiTreeNodeFlags_SpanAvailWidth;
     if (entity.id == m_selectedId) {
@@ -1706,7 +1713,7 @@ void EditorScene::DrawHierarchyNode(Engine::Entity& entity) {
     }
     bool hasChildren = false;
     for (const Engine::Entity& candidate : m_scene.GetEntities()) {
-        if (candidate.parentId == entity.id) {
+        if (candidate.parentId == entity.id && filter.IsVisible(candidate.id)) {
             hasChildren = true;
             break;
         }
@@ -1716,7 +1723,21 @@ void EditorScene::DrawHierarchyNode(Engine::Entity& entity) {
     }
 
     ImGui::PushID(static_cast<int>(entity.id));
+    if (filter.ShouldExpand(entity.id)) {
+        // 検索中は一致した子孫が見えるよう祖先を強制展開する（保持している開閉は変えない）。
+        ImGui::SetNextItemOpen(true, ImGuiCond_Always);
+    } else {
+        ImGui::SetNextItemOpen(m_hierarchyOpenIds.find(entity.id) != m_hierarchyOpenIds.end(),
+                               ImGuiCond_Always);
+    }
     const bool open = ImGui::TreeNodeEx(entity.name.c_str(), flags);
+    if (!filter.filtering && ImGui::IsItemToggledOpen()) {
+        if (open) {
+            m_hierarchyOpenIds.insert(entity.id);
+        } else {
+            m_hierarchyOpenIds.erase(entity.id);
+        }
+    }
     if (ImGui::IsItemClicked()) {
         m_selectedId = entity.id;
     }
@@ -1739,7 +1760,7 @@ void EditorScene::DrawHierarchyNode(Engine::Entity& entity) {
     if (open) {
         for (Engine::Entity& child : m_scene.GetEntities()) {
             if (child.parentId == entity.id) {
-                DrawHierarchyNode(child);
+                DrawHierarchyNode(child, filter);
             }
         }
         ImGui::TreePop();
@@ -1766,11 +1787,64 @@ void EditorScene::DrawHierarchyPanel() {
         m_scene.DestroyEntity(m_selectedId);
         m_selectedId = 0;
     }
+
+    // 検索ボックス（部分一致、大文字小文字を区別しない）。
+    // 一致したエンティティとその祖先だけを表示する。選択自体は絞り込みで
+    // 隠れても維持する（Inspectorとギズモはそのまま使える）。
+    const bool hasSearchText = m_hierarchySearchBuffer[0] != '\0';
+    const float clearButtonWidth = 52.0f;
+    ImGui::SetNextItemWidth(std::max(40.0f, ImGui::GetContentRegionAvail().x -
+                                                (hasSearchText
+                                                     ? clearButtonWidth +
+                                                           ImGui::GetStyle().ItemSpacing.x
+                                                     : 0.0f)));
+    ImGui::InputTextWithHint("##HierarchySearch", "Search entities...", m_hierarchySearchBuffer,
+                             sizeof(m_hierarchySearchBuffer));
+    if (hasSearchText) {
+        ImGui::SameLine();
+        if (ImGui::Button("Clear", ImVec2(clearButtonWidth, 0.0f))) {
+            m_hierarchySearchBuffer[0] = '\0';
+        }
+    }
+    HierarchyFilterResult filter;
+    if (hasSearchText) {
+        std::vector<HierarchyEntityInfo> infos;
+        infos.reserve(m_scene.GetEntities().size());
+        for (const Engine::Entity& entity : m_scene.GetEntities()) {
+            infos.push_back(HierarchyEntityInfo{entity.id, entity.parentId, entity.name});
+        }
+        filter = ComputeHierarchyFilter(infos, m_hierarchySearchBuffer);
+        ImGui::TextDisabled("%zu matches", filter.matchCount);
+    }
     ImGui::Separator();
 
     for (Engine::Entity& entity : m_scene.GetEntities()) {
         if (entity.parentId == 0) {
-            DrawHierarchyNode(entity);
+            DrawHierarchyNode(entity, filter);
+        }
+    }
+    if (filter.filtering) {
+        // 親が存在しない（親IDが壊れている）エンティティも、一致していれば
+        // ルートとして表示する（検索で見つけられなくなるのを防ぐ）。
+        for (Engine::Entity& entity : m_scene.GetEntities()) {
+            if (entity.parentId != 0 && !m_scene.FindEntity(entity.parentId) &&
+                filter.IsVisible(entity.id)) {
+                DrawHierarchyNode(entity, filter);
+            }
+        }
+    }
+    // 削除されたエンティティの開閉記録を掃除する。
+    if (m_hierarchyOpenIds.size() > m_scene.GetEntities().size()) {
+        std::unordered_set<std::uint32_t> alive;
+        for (const Engine::Entity& entity : m_scene.GetEntities()) {
+            alive.insert(entity.id);
+        }
+        for (auto it = m_hierarchyOpenIds.begin(); it != m_hierarchyOpenIds.end();) {
+            if (alive.find(*it) == alive.end()) {
+                it = m_hierarchyOpenIds.erase(it);
+            } else {
+                ++it;
+            }
         }
     }
 
@@ -2371,6 +2445,36 @@ bool EditorScene::GenerateThumbnail(const std::string& relativePath, AssetThumbn
     return false;
 }
 
+bool EditorScene::DrawInspectorSection(InspectorSection section, const char* label,
+                                       bool removable, bool& removeClicked) {
+    removeClicked = false;
+    const int key = static_cast<int>(section);
+    const bool open = m_closedInspectorSections.find(key) == m_closedInspectorSections.end();
+    // ヘッダー行の右端に Remove ボタンを重ねられるようにする。
+    ImGui::SetNextItemAllowOverlap();
+    ImGui::SetNextItemOpen(open, ImGuiCond_Always);
+    const bool nowOpen = ImGui::CollapsingHeader(label);
+    if (ImGui::IsItemToggledOpen()) {
+        if (nowOpen) {
+            m_closedInspectorSections.erase(key);
+        } else {
+            m_closedInspectorSections.insert(key);
+        }
+    }
+    if (removable) {
+        const float buttonWidth =
+            ImGui::CalcTextSize("Remove").x + ImGui::GetStyle().FramePadding.x * 2.0f;
+        ImGui::SameLine();
+        ImGui::SetCursorPosX(ImGui::GetContentRegionMax().x - buttonWidth);
+        ImGui::PushID(key);
+        if (ImGui::SmallButton("Remove")) {
+            removeClicked = true;
+        }
+        ImGui::PopID();
+    }
+    return nowOpen && !removeClicked;
+}
+
 void EditorScene::DrawInspectorPanel() {
     ImGui::Begin("Inspector");
     Engine::Entity* entity = m_scene.FindEntity(m_selectedId);
@@ -2407,8 +2511,20 @@ void EditorScene::DrawInspectorPanel() {
         ImGui::EndCombo();
     }
 
+    // コンポーネント欄の全開閉。
+    if (ImGui::Button("Expand All")) {
+        m_closedInspectorSections.clear();
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Collapse All")) {
+        for (int i = 0; i < static_cast<int>(InspectorSection::Count); ++i) {
+            m_closedInspectorSections.insert(i);
+        }
+    }
+
     // Transform。
-    if (ImGui::CollapsingHeader("Transform", ImGuiTreeNodeFlags_DefaultOpen)) {
+    bool removeTransform = false; // Transformは外せないため使わない
+    if (DrawInspectorSection(InspectorSection::Transform, "Transform", false, removeTransform)) {
         ImGui::DragFloat3("Position", &entity->transform.position.x, 0.05f);
         float rotationDeg[3] = {entity->transform.rotation.x * kRadToDeg,
                                 entity->transform.rotation.y * kRadToDeg,
@@ -2423,7 +2539,8 @@ void EditorScene::DrawInspectorPanel() {
 
     // MeshRenderer。
     if (entity->meshRenderer) {
-        if (ImGui::CollapsingHeader("Mesh Renderer", ImGuiTreeNodeFlags_DefaultOpen)) {
+        bool removeMeshRenderer = false;
+        if (DrawInspectorSection(InspectorSection::MeshRenderer, "Mesh Renderer", true, removeMeshRenderer)) {
             if (ImGui::BeginCombo("Mesh", MeshTypeName(entity->meshRenderer->mesh))) {
                 const Engine::MeshType types[] = {Engine::MeshType::Cube, Engine::MeshType::Plane,
                                                   Engine::MeshType::Cylinder, Engine::MeshType::Sphere,
@@ -2515,16 +2632,17 @@ void EditorScene::DrawInspectorPanel() {
                                        1.0f);
                 }
             }
-            if (ImGui::Button("Remove Mesh Renderer")) {
-                entity->meshRenderer.reset();
-            }
+        }
+        if (removeMeshRenderer) {
+            entity->meshRenderer.reset();
         }
     }
 
     // SpriteRenderer。
     ImGui::PushID("SpriteRenderer");
     if (entity->spriteRenderer) {
-        if (ImGui::CollapsingHeader("Sprite Renderer", ImGuiTreeNodeFlags_DefaultOpen)) {
+        bool removeSpriteRenderer = false;
+        if (DrawInspectorSection(InspectorSection::SpriteRenderer, "Sprite Renderer", true, removeSpriteRenderer)) {
             const std::string textureLabel = entity->spriteRenderer->texturePath.empty()
                                                  ? "(Drop texture / Click to select)"
                                                  : entity->spriteRenderer->texturePath;
@@ -2562,9 +2680,9 @@ void EditorScene::DrawInspectorPanel() {
             ImGui::SameLine();
             ImGui::Checkbox("Flip Y", &entity->spriteRenderer->flipY);
             ImGui::DragInt("Sorting Order", &entity->spriteRenderer->sortingOrder, 1.0f, -100, 100);
-            if (ImGui::Button("Remove Sprite Renderer")) {
-                entity->spriteRenderer.reset();
-            }
+        }
+        if (removeSpriteRenderer) {
+            entity->spriteRenderer.reset();
         }
     }
     ImGui::PopID();
@@ -2572,7 +2690,8 @@ void EditorScene::DrawInspectorPanel() {
     // TextRenderer。
     ImGui::PushID("TextRenderer");
     if (entity->textRenderer) {
-        if (ImGui::CollapsingHeader("Text Renderer", ImGuiTreeNodeFlags_DefaultOpen)) {
+        bool removeTextRenderer = false;
+        if (DrawInspectorSection(InspectorSection::TextRenderer, "Text Renderer", true, removeTextRenderer)) {
             char textBuffer[512];
             CopyUtf8Truncated(textBuffer, sizeof(textBuffer), entity->textRenderer->text);
             if (ImGui::InputTextMultiline("Text", textBuffer, sizeof(textBuffer),
@@ -2619,9 +2738,9 @@ void EditorScene::DrawInspectorPanel() {
                     static_cast<Engine::TextAlignment>(alignmentIndex);
             }
             ImGui::DragInt("Sorting Order", &entity->textRenderer->sortingOrder, 1.0f, -100, 100);
-            if (ImGui::Button("Remove Text Renderer")) {
-                entity->textRenderer.reset();
-            }
+        }
+        if (removeTextRenderer) {
+            entity->textRenderer.reset();
         }
     }
     ImGui::PopID();
@@ -2629,7 +2748,8 @@ void EditorScene::DrawInspectorPanel() {
     // AudioSource。
     ImGui::PushID("AudioSource");
     if (entity->audioSource) {
-        if (ImGui::CollapsingHeader("Audio Source", ImGuiTreeNodeFlags_DefaultOpen)) {
+        bool removeAudioSource = false;
+        if (DrawInspectorSection(InspectorSection::AudioSource, "Audio Source", true, removeAudioSource)) {
             const std::string clipLabel = entity->audioSource->clipPath.empty()
                                               ? "(Drop audio / Click to select)"
                                               : entity->audioSource->clipPath;
@@ -2669,9 +2789,9 @@ void EditorScene::DrawInspectorPanel() {
             if (ImGui::Button("Stop All")) {
                 m_engine->GetAudio().StopAll();
             }
-            if (ImGui::Button("Remove Audio Source")) {
-                entity->audioSource.reset();
-            }
+        }
+        if (removeAudioSource) {
+            entity->audioSource.reset();
         }
     }
     ImGui::PopID();
@@ -2679,7 +2799,8 @@ void EditorScene::DrawInspectorPanel() {
     // ParticleEmitter。
     ImGui::PushID("ParticleEmitter");
     if (entity->particleEmitter) {
-        if (ImGui::CollapsingHeader("Particle Emitter", ImGuiTreeNodeFlags_DefaultOpen)) {
+        bool removeParticleEmitter = false;
+        if (DrawInspectorSection(InspectorSection::ParticleEmitter, "Particle Emitter", true, removeParticleEmitter)) {
             Engine::ParticleEmitterComponent& emitter = *entity->particleEmitter;
             const std::string textureLabel = emitter.texturePath.empty()
                                                  ? "(Default / Click to select)"
@@ -2742,9 +2863,9 @@ void EditorScene::DrawInspectorPanel() {
                 m_particleSystem.Emit(m_scene, entity->id,
                                       emitter.burstCount > 0 ? emitter.burstCount : 20);
             }
-            if (ImGui::Button("Remove Particle Emitter")) {
-                entity->particleEmitter.reset();
-            }
+        }
+        if (removeParticleEmitter) {
+            entity->particleEmitter.reset();
         }
     }
     ImGui::PopID();
@@ -2752,7 +2873,8 @@ void EditorScene::DrawInspectorPanel() {
     // Animator。
     ImGui::PushID("Animator");
     if (entity->animator) {
-        if (ImGui::CollapsingHeader("Animator", ImGuiTreeNodeFlags_DefaultOpen)) {
+        bool removeAnimator = false;
+        if (DrawInspectorSection(InspectorSection::Animator, "Animator", true, removeAnimator)) {
             Engine::AnimatorComponent& animator = *entity->animator;
             ImGui::Checkbox("Idle (Breathing / Head Sway)", &animator.idleEnabled);
             ImGui::Checkbox("Blink (eye_close)", &animator.blinkEnabled);
@@ -3403,16 +3525,17 @@ void EditorScene::DrawInspectorPanel() {
                 animator.ikChains.push_back(std::move(chain));
             }
             ImGui::TextUnformatted("Blend shapes: Entity.SetBlendShape from C#");
-            if (ImGui::Button("Remove Animator")) {
-                entity->animator.reset();
-            }
+        }
+        if (removeAnimator) {
+            entity->animator.reset();
         }
     }
     ImGui::PopID();
 
     // Light。
     if (entity->light) {
-        if (ImGui::CollapsingHeader("Light", ImGuiTreeNodeFlags_DefaultOpen)) {
+        bool removeLight = false;
+        if (DrawInspectorSection(InspectorSection::Light, "Light", true, removeLight)) {
             ImGui::ColorEdit3("Light Color", &entity->light->color.r);
             ImGui::DragFloat("Intensity", &entity->light->intensity, 0.02f, 0.0f, 5.0f);
             ImGui::DragFloat("Ambient Strength", &entity->light->ambientStrength, 0.02f, 0.0f,
@@ -3438,15 +3561,16 @@ void EditorScene::DrawInspectorPanel() {
                     ImGui::EndCombo();
                 }
             }
-            if (ImGui::Button("Remove Light")) {
-                entity->light.reset();
-            }
+        }
+        if (removeLight) {
+            entity->light.reset();
         }
     }
 
     // Camera。
     if (entity->camera) {
-        if (ImGui::CollapsingHeader("Camera", ImGuiTreeNodeFlags_DefaultOpen)) {
+        bool removeCamera = false;
+        if (DrawInspectorSection(InspectorSection::Camera, "Camera", true, removeCamera)) {
             ImGui::Checkbox("Orthographic (2D)", &entity->camera->orthographic);
             if (entity->camera->orthographic) {
                 ImGui::SliderFloat("Ortho Size", &entity->camera->orthoHalfHeight, 0.5f, 50.0f);
@@ -3467,26 +3591,28 @@ void EditorScene::DrawInspectorPanel() {
                 }
                 entity->camera->isMain = isMain;
             }
-            if (ImGui::Button("Remove Camera")) {
-                entity->camera.reset();
-            }
+        }
+        if (removeCamera) {
+            entity->camera.reset();
         }
     }
 
     // Rotator。
     if (entity->rotator) {
-        if (ImGui::CollapsingHeader("Rotator", ImGuiTreeNodeFlags_DefaultOpen)) {
+        bool removeRotator = false;
+        if (DrawInspectorSection(InspectorSection::Rotator, "Rotator", true, removeRotator)) {
             ImGui::DragFloat3("Degrees Per Second", &entity->rotator->degreesPerSecond.x, 1.0f);
-            if (ImGui::Button("Remove Rotator")) {
-                entity->rotator.reset();
-            }
+        }
+        if (removeRotator) {
+            entity->rotator.reset();
         }
     }
 
     // Collider。
     ImGui::PushID("Collider");
     if (entity->collider) {
-        if (ImGui::CollapsingHeader("Collider", ImGuiTreeNodeFlags_DefaultOpen)) {
+        bool removeCollider = false;
+        if (DrawInspectorSection(InspectorSection::Collider, "Collider", true, removeCollider)) {
             const char* shapeName =
                 entity->collider->shape == Engine::ColliderShape::Sphere ? "Sphere" : "Box";
             if (ImGui::BeginCombo("Shape", shapeName)) {
@@ -3507,9 +3633,9 @@ void EditorScene::DrawInspectorPanel() {
             }
             ImGui::DragFloat3("Offset", &entity->collider->offset.x, 0.05f);
             ImGui::Checkbox("Is Trigger", &entity->collider->isTrigger);
-            if (ImGui::Button("Remove Collider")) {
-                entity->collider.reset();
-            }
+        }
+        if (removeCollider) {
+            entity->collider.reset();
         }
     }
     ImGui::PopID();
@@ -3517,13 +3643,14 @@ void EditorScene::DrawInspectorPanel() {
     // Rigidbody。
     ImGui::PushID("Rigidbody");
     if (entity->rigidbody) {
-        if (ImGui::CollapsingHeader("Rigidbody", ImGuiTreeNodeFlags_DefaultOpen)) {
+        bool removeRigidbody = false;
+        if (DrawInspectorSection(InspectorSection::Rigidbody, "Rigidbody", true, removeRigidbody)) {
             ImGui::DragFloat3("Velocity", &entity->rigidbody->velocity.x, 0.1f);
             ImGui::Checkbox("Use Gravity", &entity->rigidbody->useGravity);
             ImGui::SliderFloat("Bounciness", &entity->rigidbody->bounciness, 0.0f, 1.0f);
-            if (ImGui::Button("Remove Rigidbody")) {
-                entity->rigidbody.reset();
-            }
+        }
+        if (removeRigidbody) {
+            entity->rigidbody.reset();
         }
     }
     ImGui::PopID();
@@ -3531,7 +3658,8 @@ void EditorScene::DrawInspectorPanel() {
     // Script。
     ImGui::PushID("Script");
     if (entity->script) {
-        if (ImGui::CollapsingHeader("Script", ImGuiTreeNodeFlags_DefaultOpen)) {
+        bool removeScript = false;
+        if (DrawInspectorSection(InspectorSection::Script, "Script", true, removeScript)) {
             const std::string scriptLabel = entity->script->scriptPath.empty()
                                                 ? "(Drop .cs / Click to select)"
                                                 : entity->script->scriptPath;
@@ -3568,9 +3696,9 @@ void EditorScene::DrawInspectorPanel() {
             } else if (ImGui::Button("Create Script")) {
                 CreateScriptForEntity(*entity);
             }
-            if (ImGui::Button("Remove Script")) {
-                entity->script.reset();
-            }
+        }
+        if (removeScript) {
+            entity->script.reset();
         }
     }
     ImGui::PopID();

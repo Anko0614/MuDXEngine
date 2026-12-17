@@ -3,9 +3,11 @@
 #include <cstdint>
 #include <map>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include "AssetTree.h"
+#include "HierarchySearch.h"
 #include "ThumbnailCache.h"
 
 #include "../Engine/Camera.h"
@@ -44,7 +46,31 @@ private:
     void BuildDefaultDockLayout(unsigned int dockspaceId);
     void DrawMenuBar();
     void DrawHierarchyPanel();
-    void DrawHierarchyNode(Engine::Entity& entity);
+    void DrawHierarchyNode(Engine::Entity& entity, const HierarchyFilterResult& filter);
+
+    // Inspectorのコンポーネント欄。開閉状態は種別ごとに保持し、
+    // 別のエンティティを選んでも同じ種別の開閉が維持される。
+    enum class InspectorSection {
+        Transform,
+        MeshRenderer,
+        SpriteRenderer,
+        TextRenderer,
+        AudioSource,
+        ParticleEmitter,
+        Animator,
+        Light,
+        Camera,
+        Rotator,
+        Collider,
+        Rigidbody,
+        Script,
+        Count,
+    };
+    // コンポーネント欄のヘッダーを描く。開いていて本文を描くべき場合に true を返す。
+    // removable の場合はヘッダー行の右端に Remove ボタンを出し、押されたら
+    // removeClicked を true にして false を返す（呼び出し側でコンポーネントを外す）。
+    bool DrawInspectorSection(InspectorSection section, const char* label, bool removable,
+                              bool& removeClicked);
     // 作成メニューの項目を描く（parentId が0ならルートに作成）。
     void DrawCreateEntityMenuItems(std::uint32_t parentId);
     // 保留中の作成・削除を実行する（描画中のリスト変更を避けるため）。
@@ -163,6 +189,11 @@ private:
     bool m_dockLayoutBuilt = false;
     unsigned int m_dockspaceId = 0;
     std::uint32_t m_selectedId = 0;
+    char m_hierarchySearchBuffer[128] = {}; // Hierarchy検索の入力
+    // Hierarchyで開いているエンティティID（検索の強制展開で開閉状態を壊さないため自前で保持）。
+    std::unordered_set<std::uint32_t> m_hierarchyOpenIds;
+    // Inspectorで閉じているコンポーネント欄（InspectorSection の値。入っていない欄は開いている）。
+    std::unordered_set<int> m_closedInspectorSections;
     int m_pendingCreateKind = -1;          // 作成する種類（-1: なし）
     std::uint32_t m_pendingCreateParent = 0;
     std::uint32_t m_pendingDeleteId = 0;   // 削除するエンティティID（0: なし）
