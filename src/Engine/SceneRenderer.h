@@ -4,6 +4,8 @@
 #include <map>
 #include <set>
 #include <string>
+#include <unordered_set>
+#include <vector>
 
 #include <d3d11.h>
 #include <wrl/client.h>
@@ -32,12 +34,16 @@ public:
     void SetAssetBaseDirectory(const std::wstring& directory) { m_assetBaseDirectory = directory; }
 
     // ビュー行列と投影行列は呼び出し側が決める（エディタカメラ / メインカメラ）。
-    // selectedId が0なら選択枠なし。drawGrid でグリッドを描く
-    // （gridOnXY が true ならXY平面、false なら地面XZ平面）。
+    // selectedIds が空なら選択枠なし（複数選択では全てに輪郭を描く）。
+    // drawGrid でグリッドを描く（gridOnXY が true ならXY平面、false なら地面XZ平面）。
     void Render(const Scene& scene, const Core::Mat4& view, const Core::Mat4& projection,
-                std::uint32_t selectedId, bool drawGrid, bool gridOnXY = false,
-                const ParticleSystem* particles = nullptr,
+                const std::vector<std::uint32_t>& selectedIds, bool drawGrid,
+                bool gridOnXY = false, const ParticleSystem* particles = nullptr,
                 const AnimationSystem* animation = nullptr);
+
+    // エンティティのメッシュのモデル空間バウンディング球を取得する
+    // （エディタのフォーカス計算用）。メッシュが無い場合は false。
+    bool GetMeshBounds(const Entity& entity, Core::Vec3& outCenter, float& outRadius);
 
     // エンティティのモデル骨格を取得する（エディタのボーン選択・自動検出用）。
     // スキン付きモデルでない場合は nullptr。

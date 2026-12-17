@@ -1822,8 +1822,9 @@ void SceneRenderer::DrawParticles(const Scene& scene, const ParticleSystem& part
 }
 
 void SceneRenderer::Render(const Scene& scene, const Core::Mat4& view,
-                           const Core::Mat4& projection, std::uint32_t selectedId,
-                           bool drawGrid, bool gridOnXY, const ParticleSystem* particles,
+                           const Core::Mat4& projection,
+                           const std::vector<std::uint32_t>& selectedIds, bool drawGrid,
+                           bool gridOnXY, const ParticleSystem* particles,
                            const AnimationSystem* animation) {
     ID3D11DeviceContext* context = m_graphics->GetContext();
 
@@ -1984,42 +1985,61 @@ void SceneRenderer::Render(const Scene& scene, const Core::Mat4& view,
         DrawParticles(scene, *particles, view, viewProjection);
     }
 
-    // 選択中エンティティの枠。
-    if (selectedId != 0) {
-        if (const Entity* selected = scene.FindEntity(selectedId)) {
-            Core::Mat4 world = scene.GetWorldMatrix(*selected);
-            // Unity風の選択輪郭: 選択エンティティと子孫のメッシュを対象に、
-            // ステンシルで本体の場所を避けてシルエットに沿った輪郭を描く。
-            std::vector<RenderItem*> outlineItems;
-            for (RenderItem& item : renderItems) {
-                // 選択エンティティ自身か、その子孫か（親をたどって判定する）。
-                bool inSelection = false;
-                const Entity* cursor = item.entity;
-                for (std::size_t depth = 0; cursor && depth <= scene.GetEntities().size();
-                     ++depth) {
-                    if (cursor->id == selectedId) {
-                        inSelection = true;
+    // 選択中エンティティの枠（複数選択では全てに描く）。
+    if (!selectedIds.empty()) {
+        const std::unordered_set<std::uint32_t> selectedSet(selectedIds.begin(),
+                                                            selectedIds.end());
+        // Unity風の選択輪郭: 選択エンティティと子孫のメッシュを対象に、
+        // ステンシルで本体の場所を避けてシルエットに沿った輪郭を描く。
+        std::vector<RenderItem*> outlineItems;
+        std::unordered_set<std::uint32_t> outlinedEntityIds;
+        for (RenderItem& item : renderItems) {
+            // 選択エンティティ自身か、その子孫か（親をたどって判定する）。
+            bool inSelection = false;
+            const Entity* cursor = item.entity;
+            for (std::size_t depth = 0; cursor && depth <= scene.GetEntities().size();
+                 ++depth) {
+                if (selectedSet.find(cursor->id) != selectedSet.end()) {
+                    inSelection = true;
+                    break;
+                }
+                cursor = cursor->parentId != 0 ? scene.FindEntity(cursor->parentId) : nullptr;
+            }
+            if (inSelection) {
+                outlineItems.push_back(&item);
+                outlinedEntityIds.insert(item.entity->id);
+            }
+        }
+        if (!outlineItems.empty()) {
+            DrawSelectionOutline(outlineItems, viewProjection, {1.0f, 0.55f, 0.1f, 1.0f});
+        }
+        for (std::uint32_t selectedId : selectedIds) {
+            const Entity* selected = scene.FindEntity(selectedId);
+            if (!selected) {
+                continue;
+            }
+            // メッシュ輪郭で描かれていない選択（スプライト・メッシュ無し）はワイヤ枠で示す。
+            // 子孫のメッシュで輪郭が描かれている場合は枠を重ねない。
+            bool hasOutline = outlinedEntityIds.find(selectedId) != outlinedEntityIds.end();
+            if (!hasOutline) {
+                for (const RenderItem* item : outlineItems) {
+                    if (scene.IsDescendantOf(item->entity->id, selectedId)) {
+                        hasOutline = true;
                         break;
                     }
-                    cursor = cursor->parentId != 0 ? scene.FindEntity(cursor->parentId)
-                                                   : nullptr;
-                }
-                if (inSelection) {
-                    outlineItems.push_back(&item);
                 }
             }
-            if (!outlineItems.empty()) {
-                DrawSelectionOutline(outlineItems, viewProjection, {1.0f, 0.55f, 0.1f, 1.0f});
-            } else if (selected->spriteRenderer) {
-                // スプライトは四角形の大きさに合わせた薄い枠にする。
-                world = Core::Mat4Multiply(
-                    Core::Mat4Scaling(selected->spriteRenderer->size.x * 1.08f,
-                                      selected->spriteRenderer->size.y * 1.08f, 0.1f),
-                    world);
-            } else {
-                world = Core::Mat4Multiply(Core::Mat4Scaling(1.08f, 1.08f, 1.08f), world);
-            }
-            if (outlineItems.empty()) {
+            if (!hasOutline) {
+                Core::Mat4 world = scene.GetWorldMatrix(*selected);
+                if (selected->spriteRenderer) {
+                    // スプライトは四角形の大きさに合わせた薄い枠にする。
+                    world = Core::Mat4Multiply(
+                        Core::Mat4Scaling(selected->spriteRenderer->size.x * 1.08f,
+                                          selected->spriteRenderer->size.y * 1.08f, 0.1f),
+                        world);
+                } else {
+                    world = Core::Mat4Multiply(Core::Mat4Scaling(1.08f, 1.08f, 1.08f), world);
+                }
                 DrawMesh(m_wireCubeMesh, world, viewProjection, m_whiteTexture,
                          {1.0f, 0.85f, 0.25f, 1.0f}, 1.0f, D3D11_PRIMITIVE_TOPOLOGY_LINELIST,
                          false, false, nullptr, false);
@@ -2196,12 +2216,44 @@ bool SceneRenderer::RenderModelThumbnail(const std::string& relativePath,
     m_graphics->BindRenderTarget(target);
     // 背景はパネルに合う落ち着いた単色にする。
     m_graphics->ClearRenderTarget(target, {0.16f, 0.18f, 0.22f, 1.0f});
-    Render(thumbnailScene, view, projection, 0, false, false, nullptr, nullptr);
+    Render(thumbnailScene, view, projection, {}, false, false, nullptr, nullptr);
     // MSAA結果を表示用テクスチャへ解決してから状態を戻す。
     m_graphics->ResolveRenderTarget(target);
 
     savedState.Restore(context);
     return true;
+}
+
+bool SceneRenderer::GetMeshBounds(const Entity& entity, Core::Vec3& outCenter,
+                                  float& outRadius) {
+    if (!entity.meshRenderer) {
+        return false;
+    }
+    outCenter = {0.0f, 0.0f, 0.0f};
+    switch (entity.meshRenderer->mesh) {
+    case MeshType::Cube:
+        outRadius = 0.8660254f; // 単位立方体の外接球
+        return true;
+    case MeshType::Plane:
+        outRadius = 0.7071068f; // 単位平面（XZ）の外接円
+        return true;
+    case MeshType::Cylinder:
+        outRadius = 0.7071068f; // 半径0.5・高さ1の外接球
+        return true;
+    case MeshType::Sphere:
+        outRadius = 0.5f;
+        return true;
+    case MeshType::Custom: {
+        Mesh& mesh = GetModelMesh(entity.meshRenderer->modelPath);
+        if (!mesh.boundsValid) {
+            return false;
+        }
+        outCenter = mesh.boundsCenter;
+        outRadius = mesh.boundsRadius;
+        return true;
+    }
+    }
+    return false;
 }
 
 const ModelSkeleton* SceneRenderer::GetModelSkeleton(const Entity& entity) {

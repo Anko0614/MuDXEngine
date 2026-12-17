@@ -676,7 +676,140 @@ void EditorScene::PickEntityAtMouse() {
             bestId = entity.id;
         }
     }
-    m_selectedId = bestId;
+    // Ctrl/Shift+クリックは選択の追加/解除、通常クリックは単一選択。
+    // 空き領域の通常クリックは全解除し、修飾キー付きでは選択を維持する。
+    Platform::Input& input = m_engine->GetInput();
+    const bool toggle = input.IsKeyDown(Platform::Key::LeftControl) ||
+                        input.IsKeyDown(Platform::Key::RightControl) ||
+                        input.IsKeyDown(Platform::Key::LeftShift) ||
+                        input.IsKeyDown(Platform::Key::RightShift);
+    if (bestId == 0) {
+        if (!toggle) {
+            ClearSelection();
+        }
+        return;
+    }
+    if (toggle) {
+        ToggleSelection(bestId);
+    } else {
+        SetSingleSelection(bestId);
+    }
+    m_selectionAnchorId = bestId;
+}
+
+void EditorScene::SetSingleSelection(std::uint32_t id) {
+    m_selectedIds.clear();
+    if (id != 0) {
+        m_selectedIds.push_back(id);
+    }
+}
+
+void EditorScene::ClearSelection() {
+    m_selectedIds.clear();
+    m_selectionAnchorId = 0;
+}
+
+void EditorScene::ToggleSelection(std::uint32_t id) {
+    const auto it = std::find(m_selectedIds.begin(), m_selectedIds.end(), id);
+    if (it != m_selectedIds.end()) {
+        m_selectedIds.erase(it);
+    } else {
+        m_selectedIds.push_back(id);
+    }
+}
+
+void EditorScene::PruneSelection() {
+    std::erase_if(m_selectedIds,
+                  [this](std::uint32_t id) { return m_scene.FindEntity(id) == nullptr; });
+    if (m_selectionAnchorId != 0 && m_scene.FindEntity(m_selectionAnchorId) == nullptr) {
+        m_selectionAnchorId = 0;
+    }
+}
+
+std::vector<std::uint32_t> EditorScene::SelectionRoots() const {
+    std::unordered_map<std::uint32_t, std::uint32_t> parentById;
+    parentById.reserve(m_scene.GetEntities().size());
+    for (const Engine::Entity& entity : m_scene.GetEntities()) {
+        parentById[entity.id] = entity.parentId;
+    }
+    return ComputeSelectionRoots(m_selectedIds, parentById);
+}
+
+void EditorScene::DeleteSelection() {
+    if (m_playing || m_selectedIds.empty()) {
+        return;
+    }
+    // 親子同時選択でも子孫は親の削除で一緒に消えるため、ルートだけを消す。
+    for (std::uint32_t id : SelectionRoots()) {
+        m_scene.DestroyEntity(id);
+    }
+    ClearSelection();
+}
+
+SphereBounds EditorScene::ComputeSelectionBounds() {
+    SphereBounds bounds;
+    if (m_selectedIds.empty()) {
+        return bounds;
+    }
+    const std::unordered_set<std::uint32_t> selected(m_selectedIds.begin(),
+                                                     m_selectedIds.end());
+    for (const Engine::Entity& entity : m_scene.GetEntities()) {
+        // 選択エンティティ自身か、その子孫か（親をたどって判定する）。
+        bool inSelection = false;
+        const Engine::Entity* cursor = &entity;
+        for (std::size_t depth = 0; cursor && depth <= m_scene.GetEntities().size(); ++depth) {
+            if (selected.find(cursor->id) != selected.end()) {
+                inSelection = true;
+                break;
+            }
+            cursor = cursor->parentId != 0 ? m_scene.FindEntity(cursor->parentId) : nullptr;
+        }
+        if (!inSelection) {
+            continue;
+        }
+        const Core::Mat4 world = m_scene.GetWorldMatrix(entity);
+        const float worldScale = std::max(
+            {Core::Vec3{world.m[0][0], world.m[0][1], world.m[0][2]}.Length(),
+             Core::Vec3{world.m[1][0], world.m[1][1], world.m[1][2]}.Length(),
+             Core::Vec3{world.m[2][0], world.m[2][1], world.m[2][2]}.Length()});
+        Core::Vec3 localCenter{};
+        float localRadius = 0.5f;
+        if (entity.meshRenderer &&
+            m_sceneRenderer.GetMeshBounds(entity, localCenter, localRadius)) {
+            // メッシュのモデル空間バウンディング球をワールドへ移す。
+        } else if (entity.spriteRenderer) {
+            localRadius = 0.5f * std::max(entity.spriteRenderer->size.x,
+                                          entity.spriteRenderer->size.y);
+        }
+        SphereBounds entityBounds;
+        entityBounds.center = Core::Mat4TransformPoint(world, localCenter);
+        entityBounds.radius = localRadius * std::max(worldScale, 0.01f);
+        entityBounds.valid = true;
+        bounds = MergeSphereBounds(bounds, entityBounds);
+    }
+    return bounds;
+}
+
+void EditorScene::FocusSelected() {
+    if (m_playing || m_selectedIds.empty()) {
+        return;
+    }
+    const SphereBounds bounds = ComputeSelectionBounds();
+    if (!bounds.valid) {
+        return;
+    }
+    constexpr float kFocusMargin = 1.15f; // 画面端に余白を残す
+    const float aspect =
+        m_viewportHeight > 0.0f ? m_viewportWidth / m_viewportHeight : 1.0f;
+    if (m_viewport2D) {
+        m_camera2DCenter = {bounds.center.x, bounds.center.y};
+        m_orthoHalfHeight = std::clamp(
+            ComputeOrthoHalfHeight(bounds.radius, aspect) * kFocusMargin, 0.5f, 100.0f);
+        return;
+    }
+    const float distance = ComputeFocusDistance(bounds.radius, kEditorFovY, aspect) * kFocusMargin;
+    // 現在の向き（yaw/pitch）を保ったまま、対象が正面に来る位置へ移る。
+    m_editorCamera.SetPosition(bounds.center - m_editorCamera.GetForward() * distance);
 }
 
 void EditorScene::FrameUpdate(float deltaTime) {
@@ -713,10 +846,15 @@ void EditorScene::FrameUpdate(float deltaTime) {
     }
 
     // Deleteキーで選択中エンティティを削除する（文字入力中は除く）。
-    if (m_selectedId != 0 && !io.WantCaptureKeyboard &&
+    if (!m_selectedIds.empty() && !io.WantCaptureKeyboard &&
         input.IsKeyPressed(Platform::Key::Delete)) {
-        m_scene.DestroyEntity(m_selectedId);
-        m_selectedId = 0;
+        DeleteSelection();
+    }
+
+    // Fキーで選択全体へフォーカスする（ViewportかHierarchyにフォーカスがあるとき）。
+    if (!m_selectedIds.empty() && !io.WantTextInput &&
+        (m_viewportHovered || m_hierarchyFocused) && ImGui::IsKeyPressed(ImGuiKey_F)) {
+        FocusSelected();
     }
 
     // 編集ショートカット（文字入力中はImGui側の操作を優先する）。
@@ -753,9 +891,7 @@ void EditorScene::Undo() {
     m_undoStack.pop_back();
     if (m_scene.Deserialize(json)) {
         m_lastEditJson = json;
-        if (m_selectedId != 0 && !m_scene.FindEntity(m_selectedId)) {
-            m_selectedId = 0;
-        }
+        PruneSelection();
         Core::LogInfo("Editor: undo");
     }
 }
@@ -769,9 +905,7 @@ void EditorScene::Redo() {
     m_redoStack.pop_back();
     if (m_scene.Deserialize(json)) {
         m_lastEditJson = json;
-        if (m_selectedId != 0 && !m_scene.FindEntity(m_selectedId)) {
-            m_selectedId = 0;
-        }
+        PruneSelection();
         Core::LogInfo("Editor: redo");
     }
 }
@@ -808,12 +942,20 @@ void EditorScene::ResetUndoHistory() {
 }
 
 void EditorScene::DuplicateSelected() {
-    if (m_playing || m_selectedId == 0) {
+    if (m_playing || m_selectedIds.empty()) {
         return;
     }
-    const std::uint32_t newId = m_scene.DuplicateEntity(m_selectedId);
-    if (newId != 0) {
-        m_selectedId = newId;
+    // 親子同時選択では子は親の複製で一緒に増えるため、ルートだけを複製する。
+    std::vector<std::uint32_t> newIds;
+    for (std::uint32_t id : SelectionRoots()) {
+        const std::uint32_t newId = m_scene.DuplicateEntity(id);
+        if (newId != 0) {
+            newIds.push_back(newId);
+        }
+    }
+    if (!newIds.empty()) {
+        m_selectedIds = newIds;
+        m_selectionAnchorId = newIds.back();
         Core::LogInfo("Editor: entity duplicated");
     }
 }
@@ -863,7 +1005,7 @@ void EditorScene::LoadSceneForPlay(const std::string& relativePath) {
         return;
     }
     m_playScenePath = target;
-    m_selectedId = 0;
+    ClearSelection();
     // スクリプトのStart()より先にシステム側を開始する（Play開始時と同じ順序）。
     m_particleSystem.StartScene(m_scene);
     m_animationSystem.StartScene(m_scene);
@@ -892,7 +1034,7 @@ void EditorScene::NewScene() {
     ground.meshRenderer =
         Engine::MeshRendererComponent{Engine::MeshType::Plane, {0.9f, 0.95f, 1.0f, 1.0f}, true, 10.0f};
 
-    m_selectedId = 0;
+    ClearSelection();
     m_scenePath.clear();
     m_savedJson = m_scene.Serialize();
     ResetUndoHistory();
@@ -917,7 +1059,7 @@ void EditorScene::OpenSceneFile(const std::wstring& path) {
     }
     m_scenePath = path;
     m_savedJson = m_scene.Serialize();
-    m_selectedId = 0;
+    ClearSelection();
     m_particleSystem.Reset(); // 前のシーンの粒子状態を持ち越さない。
     m_animationSystem.Reset();
     ResetUndoHistory();
@@ -1265,9 +1407,7 @@ void EditorScene::StopPlay() {
     m_animationSystem.Reset();
     m_lastEditJson = m_playSnapshot;
     m_playing = false;
-    if (m_selectedId != 0 && !m_scene.FindEntity(m_selectedId)) {
-        m_selectedId = 0;
-    }
+    PruneSelection();
     Core::LogInfo("Editor: play stopped, scene restored");
 }
 
@@ -1349,12 +1489,12 @@ void EditorScene::CreateEntityFromAsset(const std::string& relativePath) {
         Engine::ScriptComponent script;
         script.scriptPath = relativePath;
         entity.script = script;
-        m_selectedId = entity.id;
+        SetSingleSelection(entity.id);
     } else if (IsModelPath(relativePath)) {
         Engine::Entity& entity = m_scene.CreateEntity("Model");
         entity.meshRenderer = Engine::MeshRendererComponent{
             Engine::MeshType::Custom, {1.0f, 1.0f, 1.0f, 1.0f}, false, 1.0f, {}, relativePath};
-        m_selectedId = entity.id;
+        SetSingleSelection(entity.id);
     } else if (IsTexturePath(relativePath)) {
         // 画像アセットはスプライトとして配置する。
         Engine::Entity& entity = m_scene.CreateEntity("Sprite");
@@ -1362,7 +1502,7 @@ void EditorScene::CreateEntityFromAsset(const std::string& relativePath) {
         Engine::SpriteRendererComponent sprite;
         sprite.texturePath = relativePath;
         entity.spriteRenderer = sprite;
-        m_selectedId = entity.id;
+        SetSingleSelection(entity.id);
     }
 }
 
@@ -1382,7 +1522,7 @@ void EditorScene::ApplyAssetDrop(const std::string& relativePath, bool createEnt
         CreateEntityFromAsset(relativePath);
         return;
     }
-    Engine::Entity* entity = m_scene.FindEntity(m_selectedId);
+    Engine::Entity* entity = m_scene.FindEntity(PrimarySelectedId());
     if (IsAudioPath(relativePath)) {
         if (entity && entity->audioSource) {
             entity->audioSource->clipPath = relativePath;
@@ -1391,7 +1531,7 @@ void EditorScene::ApplyAssetDrop(const std::string& relativePath, bool createEnt
         Engine::Entity& created = m_scene.CreateEntity("Audio Source");
         created.audioSource = Engine::AudioSourceComponent{};
         created.audioSource->clipPath = relativePath;
-        m_selectedId = created.id;
+        SetSingleSelection(created.id);
         return;
     }
     if (IsFontPath(relativePath)) {
@@ -1402,7 +1542,7 @@ void EditorScene::ApplyAssetDrop(const std::string& relativePath, bool createEnt
         Engine::Entity& created = m_scene.CreateEntity("Text");
         created.textRenderer = Engine::TextRendererComponent{};
         created.textRenderer->fontPath = relativePath;
-        m_selectedId = created.id;
+        SetSingleSelection(created.id);
         return;
     }
     if (IsTexturePath(relativePath)) {
@@ -1554,8 +1694,19 @@ void EditorScene::BuildDefaultDockLayout(unsigned int dockspaceId) {
 }
 
 void EditorScene::DrawGizmo() {
-    Engine::Entity* entity = m_scene.FindEntity(m_selectedId);
-    if (!entity || m_playing || m_viewportWidth <= 0.0f || m_viewportHeight <= 0.0f) {
+    if (m_playing || m_viewportWidth <= 0.0f || m_viewportHeight <= 0.0f) {
+        m_gizmoDragging = false;
+        return;
+    }
+    // 変換を直接適用する対象（親子同時選択では子を除く）。
+    const std::vector<std::uint32_t> roots = SelectionRoots();
+    if (roots.empty()) {
+        m_gizmoDragging = false;
+        return;
+    }
+    Engine::Entity* primary = m_scene.FindEntity(PrimarySelectedId());
+    if (!primary) {
+        m_gizmoDragging = false;
         return;
     }
 
@@ -1563,8 +1714,46 @@ void EditorScene::DrawGizmo() {
     const Core::Mat4 view = GetEditorView();
     const Core::Mat4 projection = GetEditorProjection(aspect);
 
-    // ImGuizmoは本エンジンと同じ行優先・行ベクトル規約のため、行列をそのまま渡せる。
-    Core::Mat4 world = m_scene.GetWorldMatrix(*entity);
+    // ピボット行列を作る。単一選択では対象のワールド行列そのもの、
+    // 複数選択では選択全体の中心に置く（回転は主選択の向き、拡縮は1）。
+    const auto buildPivot = [this, &roots, primary]() {
+        if (roots.size() == 1) {
+            return m_scene.GetWorldMatrix(*primary);
+        }
+        std::vector<Core::Vec3> positions;
+        positions.reserve(roots.size());
+        for (std::uint32_t id : roots) {
+            if (const Engine::Entity* entity = m_scene.FindEntity(id)) {
+                const Core::Mat4 world = m_scene.GetWorldMatrix(*entity);
+                positions.push_back({world.m[3][0], world.m[3][1], world.m[3][2]});
+            }
+        }
+        const Core::Vec3 center = ComputePivotCenter(positions);
+        Core::Vec3 primaryPos{};
+        Core::Vec3 primaryRot{};
+        Core::Vec3 primaryScale{};
+        Core::Mat4DecomposeTRS(m_scene.GetWorldMatrix(*primary), primaryPos, primaryRot,
+                               primaryScale);
+        return Core::Mat4ComposeTRS(center, primaryRot, {1.0f, 1.0f, 1.0f});
+    };
+
+    // ドラッグ中に対象が変わったら、現在の状態からドラッグをやり直す。
+    if (m_gizmoDragging) {
+        bool sameTargets = m_gizmoStartWorlds.size() == roots.size();
+        for (std::size_t i = 0; sameTargets && i < roots.size(); ++i) {
+            sameTargets = m_gizmoStartWorlds[i].first == roots[i];
+        }
+        if (!sameTargets) {
+            m_gizmoDragging = false;
+        }
+    }
+
+    // ドラッグ開始フレームでも差分を落とさないよう、操作前のピボットを控えておく。
+    Core::Mat4 pivotBeforeDrag = m_gizmoPivotCurrent;
+    if (!m_gizmoDragging) {
+        pivotBeforeDrag = buildPivot();
+        m_gizmoPivotCurrent = pivotBeforeDrag;
+    }
 
     ImGuizmo::SetOrthographic(m_viewport2D);
     ImGuizmo::SetDrawlist(ImGui::GetWindowDrawList());
@@ -1575,10 +1764,46 @@ void EditorScene::DrawGizmo() {
                               : (m_gizmoOperation == 2 ? ImGuizmo::SCALE : ImGuizmo::TRANSLATE);
     const ImGuizmo::MODE mode = m_gizmoLocal ? ImGuizmo::LOCAL : ImGuizmo::WORLD;
 
-    ImGuizmo::Manipulate(&view.m[0][0], &projection.m[0][0], operation, mode, &world.m[0][0]);
+    // ImGuizmoは本エンジンと同じ行優先・行ベクトル規約のため、行列をそのまま渡せる。
+    ImGuizmo::Manipulate(&view.m[0][0], &projection.m[0][0], operation, mode,
+                         &m_gizmoPivotCurrent.m[0][0]);
 
-    if (ImGuizmo::IsUsing()) {
+    if (!ImGuizmo::IsUsing()) {
+        m_gizmoDragging = false;
+        return;
+    }
+    if (!m_gizmoDragging) {
+        // ドラッグ開始: 開始時のピボットと各対象のワールド行列を保持する。
+        // 以後は開始時からの差分を適用するため、スナップで丸めても
+        // ドラッグの蓄積が失われず、親子同時選択でも二重に動かない。
+        m_gizmoDragging = true;
+        m_gizmoPivotStart = pivotBeforeDrag;
+        m_gizmoStartWorlds.clear();
+        for (std::uint32_t id : roots) {
+            if (const Engine::Entity* entity = m_scene.FindEntity(id)) {
+                m_gizmoStartWorlds.emplace_back(id, m_scene.GetWorldMatrix(*entity));
+            }
+        }
+    }
+
+    // スナップ（有効化チェック、またはCtrl押下中）。
+    Platform::Input& input = m_engine->GetInput();
+    const bool snapActive = m_snapEnabled || input.IsKeyDown(Platform::Key::LeftControl) ||
+                            input.IsKeyDown(Platform::Key::RightControl);
+    const Core::Mat4 pivotApplied =
+        snapActive ? SnapPivotMatrix(m_gizmoPivotStart, m_gizmoPivotCurrent,
+                                     static_cast<GizmoSnapOperation>(m_gizmoOperation),
+                                     m_snapMove, m_snapRotateDegrees, m_snapScale)
+                   : m_gizmoPivotCurrent;
+    const Core::Mat4 delta = ComputeGroupDelta(m_gizmoPivotStart, pivotApplied);
+
+    for (const auto& [id, startWorld] : m_gizmoStartWorlds) {
+        Engine::Entity* entity = m_scene.FindEntity(id);
+        if (!entity) {
+            continue;
+        }
         // ワールド行列の変更をローカルTransformへ戻す。
+        const Core::Mat4 world = ApplyGroupDelta(startWorld, delta);
         Core::Mat4 local = world;
         if (const Engine::Entity* parent = m_scene.FindEntity(entity->parentId)) {
             local = Core::Mat4Multiply(world, Core::Mat4Inverse(m_scene.GetWorldMatrix(*parent)));
@@ -1660,12 +1885,14 @@ void EditorScene::DrawMenuBar() {
                 Redo();
             }
             ImGui::Separator();
-            if (ImGui::MenuItem("Duplicate", "Ctrl+D", false, m_selectedId != 0)) {
+            if (ImGui::MenuItem("Duplicate", "Ctrl+D", false, !m_selectedIds.empty())) {
                 DuplicateSelected();
             }
-            if (ImGui::MenuItem("Delete", "Del", false, m_selectedId != 0)) {
-                m_scene.DestroyEntity(m_selectedId);
-                m_selectedId = 0;
+            if (ImGui::MenuItem("Delete", "Del", false, !m_selectedIds.empty())) {
+                DeleteSelection();
+            }
+            if (ImGui::MenuItem("Frame Selected", "F", false, !m_selectedIds.empty())) {
+                FocusSelected();
             }
             ImGui::EndDisabled();
             ImGui::EndMenu();
@@ -1697,6 +1924,19 @@ void EditorScene::DrawMenuBar() {
             toolButton("Rotate (E)", 1);
             toolButton("Scale (R)", 2);
             ImGui::Checkbox("Local", &m_gizmoLocal);
+            ImGui::Separator();
+            // スナップ設定（Ctrl押下中も一時的に有効になる）。
+            ImGui::Checkbox("Snap", &m_snapEnabled);
+            ImGui::SetNextItemWidth(56.0f);
+            ImGui::DragFloat("Move##SnapMove", &m_snapMove, 0.01f, 0.01f, 10.0f, "%.2f");
+            ImGui::SetNextItemWidth(56.0f);
+            ImGui::DragFloat("Rot##SnapRotate", &m_snapRotateDegrees, 0.5f, 1.0f, 180.0f, "%.0f");
+            ImGui::SetNextItemWidth(56.0f);
+            ImGui::DragFloat("Scale##SnapScale", &m_snapScale, 0.01f, 0.01f, 10.0f, "%.2f");
+            if (!m_selectedIds.empty()) {
+                ImGui::Separator();
+                ImGui::TextDisabled("%zu selected", m_selectedIds.size());
+            }
         }
         ImGui::EndMainMenuBar();
     }
@@ -1706,9 +1946,11 @@ void EditorScene::DrawHierarchyNode(Engine::Entity& entity, const HierarchyFilte
     if (!filter.IsVisible(entity.id)) {
         return;
     }
+    // Shift範囲選択の判定に使う表示順を記録する（判定には前フレームの完全な順序を使う）。
+    m_hierarchyDisplayOrderBuilding.push_back(entity.id);
     ImGuiTreeNodeFlags flags = ImGuiTreeNodeFlags_OpenOnArrow |
                                ImGuiTreeNodeFlags_SpanAvailWidth;
-    if (entity.id == m_selectedId) {
+    if (IsSelected(entity.id)) {
         flags |= ImGuiTreeNodeFlags_Selected;
     }
     bool hasChildren = false;
@@ -1739,20 +1981,37 @@ void EditorScene::DrawHierarchyNode(Engine::Entity& entity, const HierarchyFilte
         }
     }
     if (ImGui::IsItemClicked()) {
-        m_selectedId = entity.id;
+        // 通常クリックは単一選択、Ctrl+クリックは追加/解除、
+        // Shift+クリックはアンカーからの範囲選択（表示順）。
+        const ImGuiIO& io = ImGui::GetIO();
+        if (io.KeyShift && m_selectionAnchorId != 0) {
+            m_selectedIds =
+                ComputeRangeSelection(m_hierarchyDisplayOrder, m_selectionAnchorId, entity.id);
+        } else if (io.KeyCtrl) {
+            ToggleSelection(entity.id);
+            m_selectionAnchorId = entity.id;
+        } else {
+            SetSingleSelection(entity.id);
+            m_selectionAnchorId = entity.id;
+        }
     }
     if (ImGui::BeginPopupContextItem("EntityContext")) {
-        m_selectedId = entity.id;
+        // 右クリック対象が選択に含まれていれば選択全体を、含まれていなければ
+        // その対象だけを選択して操作対象にする（Unity風）。
+        if (!IsSelected(entity.id)) {
+            SetSingleSelection(entity.id);
+            m_selectionAnchorId = entity.id;
+        }
         ImGui::BeginDisabled(m_playing);
         if (ImGui::BeginMenu("Create Child")) {
             DrawCreateEntityMenuItems(entity.id);
             ImGui::EndMenu();
         }
         if (ImGui::MenuItem("Duplicate")) {
-            m_pendingDuplicateId = entity.id;
+            m_pendingDuplicateIds = SelectionRoots();
         }
         if (ImGui::MenuItem("Delete")) {
-            m_pendingDeleteId = entity.id;
+            m_pendingDeleteIds = SelectionRoots();
         }
         ImGui::EndDisabled();
         ImGui::EndPopup();
@@ -1770,6 +2029,8 @@ void EditorScene::DrawHierarchyNode(Engine::Entity& entity, const HierarchyFilte
 
 void EditorScene::DrawHierarchyPanel() {
     ImGui::Begin("Hierarchy");
+    m_hierarchyFocused = ImGui::IsWindowFocused(ImGuiFocusedFlags_ChildWindows);
+    m_hierarchyDisplayOrderBuilding.clear();
 
     char sceneNameBuffer[128];
     CopyUtf8Truncated(sceneNameBuffer, sizeof(sceneNameBuffer), m_scene.name);
@@ -1780,12 +2041,12 @@ void EditorScene::DrawHierarchyPanel() {
     if (ImGui::Button("+ Add Cube")) {
         Engine::Entity& entity = m_scene.CreateEntity("Cube");
         entity.meshRenderer = Engine::MeshRendererComponent{};
-        m_selectedId = entity.id;
+        SetSingleSelection(entity.id);
+        m_selectionAnchorId = entity.id;
     }
     ImGui::SameLine();
-    if (ImGui::Button("Delete") && m_selectedId != 0) {
-        m_scene.DestroyEntity(m_selectedId);
-        m_selectedId = 0;
+    if (ImGui::Button("Delete") && !m_selectedIds.empty()) {
+        DeleteSelection();
     }
 
     // 検索ボックス（部分一致、大文字小文字を区別しない）。
@@ -1870,6 +2131,8 @@ void EditorScene::DrawHierarchyPanel() {
         ImGui::EndDragDropTarget();
     }
     ExecutePendingHierarchyAction();
+    // 次フレームの範囲選択で使う表示順を確定する。
+    m_hierarchyDisplayOrder = m_hierarchyDisplayOrderBuilding;
     ImGui::End();
 }
 
@@ -1892,16 +2155,26 @@ void EditorScene::DrawCreateEntityMenuItems(std::uint32_t parentId) {
 }
 
 void EditorScene::ExecutePendingHierarchyAction() {
-    if (m_pendingDeleteId != 0) {
-        m_scene.DestroyEntity(m_pendingDeleteId);
-        if (m_selectedId == m_pendingDeleteId) {
-            m_selectedId = 0;
+    if (!m_pendingDeleteIds.empty()) {
+        for (std::uint32_t id : m_pendingDeleteIds) {
+            m_scene.DestroyEntity(id);
         }
-        m_pendingDeleteId = 0;
+        m_pendingDeleteIds.clear();
+        PruneSelection();
     }
-    if (m_pendingDuplicateId != 0) {
-        m_selectedId = m_scene.DuplicateEntity(m_pendingDuplicateId);
-        m_pendingDuplicateId = 0;
+    if (!m_pendingDuplicateIds.empty()) {
+        std::vector<std::uint32_t> newIds;
+        for (std::uint32_t id : m_pendingDuplicateIds) {
+            const std::uint32_t newId = m_scene.DuplicateEntity(id);
+            if (newId != 0) {
+                newIds.push_back(newId);
+            }
+        }
+        m_pendingDuplicateIds.clear();
+        if (!newIds.empty()) {
+            m_selectedIds = newIds;
+            m_selectionAnchorId = newIds.back();
+        }
     }
     if (m_pendingCreateKind < 0) {
         return;
@@ -1963,7 +2236,8 @@ void EditorScene::ExecutePendingHierarchyAction() {
     default: return;
     }
     entity->parentId = parentId;
-    m_selectedId = entity->id;
+    SetSingleSelection(entity->id);
+    m_selectionAnchorId = entity->id;
 }
 
 void EditorScene::DrawProjectPanel() {
@@ -2477,10 +2751,84 @@ bool EditorScene::DrawInspectorSection(InspectorSection section, const char* lab
 
 void EditorScene::DrawInspectorPanel() {
     ImGui::Begin("Inspector");
-    Engine::Entity* entity = m_scene.FindEntity(m_selectedId);
+    Engine::Entity* entity = m_scene.FindEntity(PrimarySelectedId());
     if (!entity) {
         ImGui::TextDisabled("No entity selected");
         ImGui::TextDisabled("Click an entity in the viewport or hierarchy.");
+        ImGui::End();
+        return;
+    }
+
+    // 複数選択時はTransformの相対変化だけを編集できるようにする。
+    if (m_selectedIds.size() > 1) {
+        ImGui::Text("%zu entities selected", m_selectedIds.size());
+        for (std::uint32_t id : m_selectedIds) {
+            if (const Engine::Entity* selected = m_scene.FindEntity(id)) {
+                ImGui::BulletText("%s", selected->name.c_str());
+            }
+        }
+        ImGui::Separator();
+        ImGui::TextDisabled("Transform edits apply as a delta to all selected roots.");
+        ImGui::TextDisabled("Select a single entity to edit its components.");
+
+        const std::vector<std::uint32_t> roots = SelectionRoots();
+        bool removeTransform = false; // Transformは外せないため使わない
+        if (DrawInspectorSection(InspectorSection::Transform, "Transform", false,
+                                 removeTransform)) {
+            // 主選択の値を表示し、変化分（デルタ）を全ルートへ適用する。
+            float position[3] = {entity->transform.position.x, entity->transform.position.y,
+                                 entity->transform.position.z};
+            if (ImGui::DragFloat3("Position", position, 0.05f)) {
+                const Core::Vec3 delta{position[0] - entity->transform.position.x,
+                                       position[1] - entity->transform.position.y,
+                                       position[2] - entity->transform.position.z};
+                for (std::uint32_t id : roots) {
+                    if (Engine::Entity* target = m_scene.FindEntity(id)) {
+                        target->transform.position = target->transform.position + delta;
+                    }
+                }
+            }
+            float rotationDeg[3] = {entity->transform.rotation.x * kRadToDeg,
+                                    entity->transform.rotation.y * kRadToDeg,
+                                    entity->transform.rotation.z * kRadToDeg};
+            if (ImGui::DragFloat3("Rotation", rotationDeg, 0.5f)) {
+                const Core::Vec3 delta{rotationDeg[0] * kDegToRad - entity->transform.rotation.x,
+                                       rotationDeg[1] * kDegToRad - entity->transform.rotation.y,
+                                       rotationDeg[2] * kDegToRad - entity->transform.rotation.z};
+                for (std::uint32_t id : roots) {
+                    if (Engine::Entity* target = m_scene.FindEntity(id)) {
+                        target->transform.rotation = target->transform.rotation + delta;
+                    }
+                }
+            }
+            float scale[3] = {entity->transform.scale.x, entity->transform.scale.y,
+                              entity->transform.scale.z};
+            if (ImGui::DragFloat3("Scale", scale, 0.02f, 0.01f, 100.0f)) {
+                // スケールは比率で適用する（主選択の現在値が基準）。
+                const auto ratio = [](float next, float current) {
+                    return std::abs(current) > 1e-6f ? next / current : 1.0f;
+                };
+                const Core::Vec3 scaleRatio{ratio(scale[0], entity->transform.scale.x),
+                                            ratio(scale[1], entity->transform.scale.y),
+                                            ratio(scale[2], entity->transform.scale.z)};
+                for (std::uint32_t id : roots) {
+                    if (Engine::Entity* target = m_scene.FindEntity(id)) {
+                        target->transform.scale = {
+                            std::clamp(target->transform.scale.x * scaleRatio.x, 0.01f, 100.0f),
+                            std::clamp(target->transform.scale.y * scaleRatio.y, 0.01f, 100.0f),
+                            std::clamp(target->transform.scale.z * scaleRatio.z, 0.01f, 100.0f)};
+                    }
+                }
+            }
+        }
+        ImGui::Separator();
+        if (ImGui::Button("Duplicate Selected")) {
+            DuplicateSelected();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Delete Selected")) {
+            DeleteSelection();
+        }
         ImGui::End();
         return;
     }
@@ -3993,8 +4341,8 @@ void EditorScene::DrawViewportPanel() {
     const char* help =
         m_playing ? "Playing: main camera view. Press Stop to return to editing."
                   : (m_viewport2D
-                         ? "Viewport 2D: Left-click = Select, W/E/R = Gizmo, Drag = Pan, Wheel = Zoom"
-                         : "Viewport: Left-click = Select, W/E/R = Gizmo, Right-hold + WASD = Fly (Shift = Fast), Middle-drag = Pan, Wheel = Dolly");
+                         ? "Viewport 2D: Left-click = Select, Ctrl+click = Multi-select, F = Frame Selected, W/E/R = Gizmo, Drag = Pan, Wheel = Zoom"
+                         : "Viewport: Left-click = Select, Ctrl+click = Multi-select, F = Frame Selected, W/E/R = Gizmo, Right-hold + WASD = Fly (Shift = Fast), Middle-drag = Pan, Wheel = Dolly");
     ImGui::GetWindowDrawList()->AddText(
         {imagePos.x + 10.0f, imagePos.y + avail.y - 22.0f}, IM_COL32(200, 210, 225, 200), help);
 
@@ -4017,12 +4365,13 @@ void EditorScene::Render() {
         Core::Mat4 view;
         Core::Mat4 projection;
         if (m_playing && m_scene.GetMainCameraProjection(aspect, view, projection)) {
-            m_sceneRenderer.Render(m_scene, view, projection, 0, false, false, &m_particleSystem,
+            m_sceneRenderer.Render(m_scene, view, projection, {}, false, false, &m_particleSystem,
                                    &m_animationSystem);
         } else {
+            static const std::vector<std::uint32_t> kNoSelection;
             m_sceneRenderer.Render(m_scene, GetEditorView(), GetEditorProjection(aspect),
-                                   m_playing ? 0 : m_selectedId, !m_playing, m_viewport2D,
-                                   &m_particleSystem, &m_animationSystem);
+                                   m_playing ? kNoSelection : m_selectedIds, !m_playing,
+                                   m_viewport2D, &m_particleSystem, &m_animationSystem);
         }
         // MSAA描画結果を表示用テクスチャへ解決してからViewportに表示する。
         graphics.ResolveRenderTarget(m_viewportTarget);
