@@ -1466,7 +1466,7 @@ void SceneRenderer::DrawMesh(Mesh& mesh, const Core::Mat4& world, const Core::Ma
                              D3D11_PRIMITIVE_TOPOLOGY topology, bool useSubMeshTextures,
                              bool transparentPass, const SkinningData* skinning,
                              bool receiveShadow, float materialRoughness,
-                             float materialMetallic) {
+                             float materialMetallic, DrawCallKind drawCallKind) {
     ID3D11DeviceContext* context = m_graphics->GetContext();
 
     SceneConstants constants;
@@ -1571,7 +1571,7 @@ void SceneRenderer::DrawMesh(Mesh& mesh, const Core::Mat4& world, const Core::Ma
                 context->OMSetBlendState(m_alphaToCoverageBlendState.Get(), nullptr, 0xFFFFFFFF);
             }
             context->DrawIndexed(subMesh.indexCount, subMesh.indexOffset, 0);
-            CountDrawCall(DrawCallKind::Main);
+            CountDrawCall(drawCallKind);
             if (useAlphaToCoverage) {
                 context->OMSetBlendState(savedBlendState.Get(), savedBlendFactor,
                                          savedSampleMask);
@@ -1592,7 +1592,7 @@ void SceneRenderer::DrawMesh(Mesh& mesh, const Core::Mat4& world, const Core::Ma
     ID3D11ShaderResourceView* view = texture.GetView();
     context->PSSetShaderResources(0, 1, &view);
     context->DrawIndexed(mesh.indexBuffer.GetCount(), 0, 0);
-    CountDrawCall(DrawCallKind::Main);
+    CountDrawCall(drawCallKind);
 }
 
 void SceneRenderer::DrawSprites(const Scene& scene, const Core::Mat4& view,
@@ -2054,7 +2054,7 @@ void SceneRenderer::Render(const Scene& scene, const Core::Mat4& view,
                 }
                 DrawMesh(m_wireCubeMesh, world, viewProjection, m_whiteTexture,
                          {1.0f, 0.85f, 0.25f, 1.0f}, 1.0f, D3D11_PRIMITIVE_TOPOLOGY_LINELIST,
-                         false, false, nullptr, false);
+                         false, false, nullptr, false, -1.0f, -1.0f, DrawCallKind::Outline);
             }
 
             // 選択中エンティティのコライダ形状（緑、トリガーは水色）。
@@ -2111,7 +2111,8 @@ void SceneRenderer::Render(const Scene& scene, const Core::Mat4& view,
                 DrawMesh(collider.shape == ColliderShape::Sphere ? m_wireSphereMesh
                                                                  : m_wireCubeMesh,
                          colliderWorld, viewProjection, m_whiteTexture, colliderColor, 1.0f,
-                         D3D11_PRIMITIVE_TOPOLOGY_LINELIST, false, false, nullptr, false);
+                         D3D11_PRIMITIVE_TOPOLOGY_LINELIST, false, false, nullptr, false,
+                         -1.0f, -1.0f, DrawCallKind::Outline);
             }
         }
     }
@@ -2152,6 +2153,16 @@ bool SceneRenderer::GetTextureStatsInfo(const std::string& relativePath, bool mo
     out.resolved = m_failedAssets.count(relativePath) == 0;
     out.width = out.resolved ? texture.GetWidth() : 0;
     out.height = out.resolved ? texture.GetHeight() : 0;
+    return true;
+}
+
+bool SceneRenderer::GetFontStatsInfo(const std::string& fontPath, MeshTextureStatsRef& out) {
+    FontEntry& entry = GetFont(fontPath);
+    out.key = "font:" + (fontPath.empty() ? std::string("<default>") : fontPath);
+    out.resolved = !entry.loadFailed;
+    // アトラスは固定サイズで、GPUテクスチャは最初の文字描画時に作られる。
+    out.width = out.resolved ? static_cast<std::uint32_t>(Font::kAtlasSize) : 0;
+    out.height = out.resolved ? static_cast<std::uint32_t>(Font::kAtlasSize) : 0;
     return true;
 }
 
@@ -2360,7 +2371,11 @@ bool SceneRenderer::RenderModelThumbnail(const std::string& relativePath,
     m_graphics->BindRenderTarget(target);
     // 背景はパネルに合う落ち着いた単色にする。
     m_graphics->ClearRenderTarget(target, {0.16f, 0.18f, 0.22f, 1.0f});
+    // サムネイル描画はシーン描画のドローコール統計に含めない
+    // （Render が統計を確定するため、退避して戻す）。
+    const DrawCallStats savedDrawCallStats = m_lastDrawCallStats;
     Render(thumbnailScene, view, projection, {}, false, false, nullptr, nullptr);
+    m_lastDrawCallStats = savedDrawCallStats;
     // MSAA結果を表示用テクスチャへ解決してから状態を戻す。
     m_graphics->ResolveRenderTarget(target);
 

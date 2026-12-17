@@ -114,6 +114,15 @@ public:
     bool IsMouseButtonDown(int button) const;
     bool IsMouseButtonPressed(int button) const;
 
+    // 外部（エディタのマルチビューポート等）から入力状態を注入する。
+    // メインウィンドウがフォーカスを失っている間、プラットフォーム
+    // ウィンドウ側で受けたキー・マウスをゲーム入力として扱うために使う。
+    // BeginFrame の後（フレーム処理中）に呼ぶ前提で、今フレーム分と
+    // ステップ用の両方へ即座に反映する。マウス抑止中はステップ側へ渡さない。
+    void InjectKeyState(Key key, bool down);
+    void InjectMouseButtonState(MouseButton button, bool down);
+    void InjectMouseDelta(Core::Vec2 delta);
+
 private:
     static int KeyToVirtualKey(Key key);
     static int MouseButtonToVirtualKey(MouseButton button);

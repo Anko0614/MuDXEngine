@@ -166,6 +166,8 @@
     <ClInclude Include="src\Editor\UndoHistory.h" />
     <ClInclude Include="src\Editor\Autosave.h" />
     <ClInclude Include="src\Editor\SceneStats.h" />
+    <ClInclude Include="src\Editor\EditorSettings.h" />
+    <ClInclude Include="src\Editor\ViewportMath.h" />
     <ClInclude Include="src\Editor\ConsoleLog.h" />
     <ClInclude Include="src\Editor\SelectionMath.h" />
     <ClInclude Include="src\Editor\PlayEditCopy.h" />

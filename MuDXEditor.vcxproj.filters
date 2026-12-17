@@ -68,6 +68,12 @@
     <ClInclude Include="src\Editor\SceneStats.h">
       <Filter>src\Editor</Filter>
     </ClInclude>
+    <ClInclude Include="src\Editor\EditorSettings.h">
+      <Filter>src\Editor</Filter>
+    </ClInclude>
+    <ClInclude Include="src\Editor\ViewportMath.h">
+      <Filter>src\Editor</Filter>
+    </ClInclude>
     <ClInclude Include="src\Editor\ConsoleLog.h">
       <Filter>src\Editor</Filter>
     </ClInclude>

@@ -39,7 +39,8 @@ bool Engine::Initialize(const EngineConfig& config) {
 }
 
 int Engine::Run(const UpdateCallback& update, const RenderCallback& render,
-                const FrameUpdateCallback& frameUpdate) {
+                const FrameUpdateCallback& frameUpdate,
+                const AfterPresentCallback& afterPresent) {
     using Clock = std::chrono::steady_clock;
 
     auto previousTime = Clock::now();
@@ -139,6 +140,10 @@ int Engine::Run(const UpdateCallback& update, const RenderCallback& render,
             render();
         }
         m_graphics.EndFrame(m_config.vsync);
+        // メインのPresent後に行う処理（エディタのプラットフォームウィンドウ描画など）。
+        if (afterPresent) {
+            afterPresent();
+        }
     }
 
     Core::LogInfo("MuDXEngine shutting down");

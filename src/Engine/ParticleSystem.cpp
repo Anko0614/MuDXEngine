@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <unordered_set>
 #include <utility>
 
 namespace MuDX::Engine {
@@ -159,6 +160,25 @@ Core::Color ParticleSystem::EvaluateColor(const ParticleEmitterComponent& emitte
 }
 
 void ParticleSystem::Update(const Scene& scene, float deltaTime) {
+    // シーンから消えたエミッタ（エンティティ削除・コンポーネント除去）の
+    // 状態を掃除する。残すと粒子は描かれず寿命も進まないまま凍結し、
+    // 生存数の集計に幽霊粒子が含まれ続ける。一時停止中（dt=0）の削除にも
+    // 追随するため、dtの判定より前に行う。
+    if (!m_states.empty()) {
+        std::unordered_set<std::uint32_t> liveEmitterIds;
+        for (const Entity& entity : scene.GetEntities()) {
+            if (entity.particleEmitter) {
+                liveEmitterIds.insert(entity.id);
+            }
+        }
+        for (auto it = m_states.begin(); it != m_states.end();) {
+            if (liveEmitterIds.count(it->first) == 0) {
+                it = m_states.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
     if (!std::isfinite(deltaTime) || deltaTime <= 0.0f) {
         return;
     }

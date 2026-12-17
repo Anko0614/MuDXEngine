@@ -1,7 +1,9 @@
 #include "EditorScene.h"
 
 #include "BuildAssetScan.h"
+#include "EditorSettings.h"
 #include "InspectorFields.h"
+#include "ViewportMath.h"
 
 #include <algorithm>
 #include <array>
@@ -135,6 +137,61 @@ std::filesystem::path GetShortcutsFilePath() {
         return std::filesystem::path(buffer) / L"MuDXEditor" / L"shortcuts.json";
     }
     return std::filesystem::path(GetExeDirectory()) / L"shortcuts.json";
+}
+
+// エディタ設定ファイルのパス（ショートカット設定と同じフォルダ）。
+std::filesystem::path GetEditorSettingsFilePath() {
+    wchar_t buffer[MAX_PATH]{};
+    const DWORD length = GetEnvironmentVariableW(L"LOCALAPPDATA", buffer, MAX_PATH);
+    if (length > 0 && length < MAX_PATH) {
+        return std::filesystem::path(buffer) / L"MuDXEditor" / L"editor_settings.json";
+    }
+    return std::filesystem::path(GetExeDirectory()) / L"editor_settings.json";
+}
+
+// Platform::Key を ImGuiKey へ変換する（マルチビューポート時の入力転送用）。
+// 対応しないキーは ImGuiKey_None を返す。
+ImGuiKey ToImGuiKey(Platform::Key key) {
+    switch (key) {
+    case Platform::Key::Left: return ImGuiKey_LeftArrow;
+    case Platform::Key::Right: return ImGuiKey_RightArrow;
+    case Platform::Key::Up: return ImGuiKey_UpArrow;
+    case Platform::Key::Down: return ImGuiKey_DownArrow;
+    case Platform::Key::W: return ImGuiKey_W;
+    case Platform::Key::A: return ImGuiKey_A;
+    case Platform::Key::S: return ImGuiKey_S;
+    case Platform::Key::D: return ImGuiKey_D;
+    case Platform::Key::Q: return ImGuiKey_Q;
+    case Platform::Key::E: return ImGuiKey_E;
+    case Platform::Key::R: return ImGuiKey_R;
+    case Platform::Key::Space: return ImGuiKey_Space;
+    case Platform::Key::Escape: return ImGuiKey_Escape;
+    case Platform::Key::Enter: return ImGuiKey_Enter;
+    case Platform::Key::Delete: return ImGuiKey_Delete;
+    case Platform::Key::Num1: return ImGuiKey_1;
+    case Platform::Key::Num2: return ImGuiKey_2;
+    case Platform::Key::Num3: return ImGuiKey_3;
+    case Platform::Key::F1: return ImGuiKey_F1;
+    case Platform::Key::M: return ImGuiKey_M;
+    case Platform::Key::Z: return ImGuiKey_Z;
+    case Platform::Key::Y: return ImGuiKey_Y;
+    case Platform::Key::LeftShift: return ImGuiKey_LeftShift;
+    case Platform::Key::RightShift: return ImGuiKey_RightShift;
+    case Platform::Key::LeftControl: return ImGuiKey_LeftCtrl;
+    case Platform::Key::RightControl: return ImGuiKey_RightCtrl;
+    case Platform::Key::LeftAlt: return ImGuiKey_LeftAlt;
+    case Platform::Key::RightAlt: return ImGuiKey_RightAlt;
+    }
+    return ImGuiKey_None;
+}
+
+ImGuiMouseButton ToImGuiMouseButton(Platform::MouseButton button) {
+    switch (button) {
+    case Platform::MouseButton::Left: return ImGuiMouseButton_Left;
+    case Platform::MouseButton::Right: return ImGuiMouseButton_Right;
+    case Platform::MouseButton::Middle: return ImGuiMouseButton_Middle;
+    }
+    return ImGuiMouseButton_Left;
 }
 
 // ファイル名として安全な文字列にする（ビルド出力のexe名用）。
@@ -529,12 +586,27 @@ bool EditorScene::Initialize(Engine::Engine& engine) {
     m_editorCamera.SetPosition({6.0f, 5.0f, -8.0f});
     m_editorCamera.SetYawPitch(-0.64f, -0.46f);
 
+    // マルチビューポートの有効/無効はImGui初期化時に決まるため、
+    // コンテキスト作成前にエディタ設定を読み込む。
+    LoadEditorSettings();
+    m_multiViewportEnabled = m_multiViewportSetting;
+
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
     ImGuiIO& io = ImGui::GetIO();
     io.ConfigFlags |= ImGuiConfigFlags_DockingEnable;
+    if (m_multiViewportEnabled) {
+        io.ConfigFlags |= ImGuiConfigFlags_ViewportsEnable;
+    }
     LoadEditorFont(io);
     ImGui::StyleColorsDark();
+    if (m_multiViewportEnabled) {
+        // プラットフォームウィンドウでは角丸と半透明背景が不自然になるため、
+        // ImGuiの推奨どおり角丸なし・不透明背景にする。
+        ImGuiStyle& style = ImGui::GetStyle();
+        style.WindowRounding = 0.0f;
+        style.Colors[ImGuiCol_WindowBg].w = 1.0f;
+    }
 
     if (!ImGui_ImplWin32_Init(engine.GetWindow().GetHandle())) {
         Core::LogError("ImGui_ImplWin32_Init failed");
@@ -555,6 +627,138 @@ bool EditorScene::Initialize(Engine::Engine& engine) {
     LoadShortcuts();
     RefreshCameraBookmarkScene();
     return true;
+}
+
+void EditorScene::LoadEditorSettings() {
+    const std::filesystem::path path = GetEditorSettingsFilePath();
+    std::ifstream file(path);
+    if (!file) {
+        return; // 設定ファイルが無ければ既定値（マルチビューポート有効）のまま
+    }
+    const std::string text{std::istreambuf_iterator<char>(file),
+                           std::istreambuf_iterator<char>()};
+    EditorSettings settings;
+    if (!ParseEditorSettings(text, settings)) {
+        // 壊れた設定では既定値で起動する（エディタ自体は止めない）。
+        Core::LogWarning("Editor: editor settings file is invalid, using defaults");
+        return;
+    }
+    m_multiViewportSetting = settings.multiViewport;
+}
+
+void EditorScene::SaveEditorSettings() {
+    const std::filesystem::path path = GetEditorSettingsFilePath();
+    std::error_code error;
+    std::filesystem::create_directories(path.parent_path(), error);
+    std::ofstream file(path);
+    if (!file) {
+        Core::LogWarning("Editor: could not save editor settings file");
+        return;
+    }
+    EditorSettings settings;
+    settings.multiViewport = m_multiViewportSetting;
+    file << SerializeEditorSettings(settings);
+}
+
+bool EditorScene::IsMainWindowForeground() const {
+    return m_engine && GetForegroundWindow() == m_engine->GetWindow().GetHandle();
+}
+
+Core::Vec2 EditorScene::GetEditorMousePosition() const {
+    if (m_multiViewportEnabled) {
+        // マルチビューポート時はImGui座標（画面座標）で統一する。
+        // Viewport矩形もGetCursorScreenPos由来の同じ座標系になる。
+        const ImVec2 mouse = ImGui::GetMousePos();
+        return {mouse.x, mouse.y};
+    }
+    return m_engine->GetInput().GetMousePosition();
+}
+
+Core::Vec2 EditorScene::GetEditorMouseDelta() const {
+    // メインウィンドウにフォーカスがある間はRaw Input由来の移動量を使う
+    // （ポインタ加速の影響を受けないため）。プラットフォームウィンドウ側では
+    // メインへ移動量が届かないためImGui側の移動量を使う。
+    if (m_multiViewportEnabled && !IsMainWindowForeground()) {
+        const ImVec2 delta = ImGui::GetIO().MouseDelta;
+        return {delta.x, delta.y};
+    }
+    return m_engine->GetInput().GetMouseDelta();
+}
+
+float EditorScene::GetEditorMouseWheel() const {
+    if (m_multiViewportEnabled && !IsMainWindowForeground()) {
+        return ImGui::GetIO().MouseWheel;
+    }
+    return m_engine->GetInput().GetMouseWheelDelta();
+}
+
+bool EditorScene::IsEditorMouseDown(Platform::MouseButton button) const {
+    if (m_engine->GetInput().IsMouseButtonDown(button)) {
+        return true;
+    }
+    return m_multiViewportEnabled && ImGui::IsMouseDown(ToImGuiMouseButton(button));
+}
+
+bool EditorScene::IsEditorMousePressed(Platform::MouseButton button) const {
+    if (m_engine->GetInput().IsMouseButtonPressed(button)) {
+        return true;
+    }
+    return m_multiViewportEnabled && ImGui::IsMouseClicked(ToImGuiMouseButton(button));
+}
+
+bool EditorScene::IsEditorKeyDown(Platform::Key key) const {
+    if (m_engine->GetInput().IsKeyDown(key)) {
+        return true;
+    }
+    if (!m_multiViewportEnabled) {
+        return false;
+    }
+    const ImGuiKey imguiKey = ToImGuiKey(key);
+    return imguiKey != ImGuiKey_None && ImGui::IsKeyDown(imguiKey);
+}
+
+void EditorScene::ForwardPlatformViewportInput() {
+    // Play中、Viewportがプラットフォームウィンドウ内にあり、そちらへ
+    // フォーカスがあるときだけ転送する。外部パネル（Inspector等）の操作は
+    // Viewportフォーカスが無いためゲームへ漏れない。
+    if (!m_playing || !m_multiViewportEnabled || !m_viewportFocused ||
+        IsMainWindowForeground()) {
+        return;
+    }
+    const ImGuiIO& io = ImGui::GetIO();
+    if (io.WantTextInput) {
+        return;
+    }
+    Platform::Input& input = m_engine->GetInput();
+    const Platform::Key keys[] = {
+        Platform::Key::Left,  Platform::Key::Right, Platform::Key::Up,
+        Platform::Key::Down,  Platform::Key::W,     Platform::Key::A,
+        Platform::Key::S,     Platform::Key::D,     Platform::Key::Q,
+        Platform::Key::E,     Platform::Key::R,     Platform::Key::Space,
+        Platform::Key::Escape, Platform::Key::Enter, Platform::Key::Delete,
+        Platform::Key::Num1,  Platform::Key::Num2,  Platform::Key::Num3,
+        Platform::Key::F1,    Platform::Key::M,     Platform::Key::Z,
+        Platform::Key::Y,     Platform::Key::LeftShift, Platform::Key::RightShift,
+        Platform::Key::LeftControl, Platform::Key::RightControl,
+        Platform::Key::LeftAlt, Platform::Key::RightAlt,
+    };
+    for (const Platform::Key key : keys) {
+        const ImGuiKey imguiKey = ToImGuiKey(key);
+        if (imguiKey != ImGuiKey_None) {
+            input.InjectKeyState(key, ImGui::IsKeyDown(imguiKey));
+        }
+    }
+    // マウスはViewport上にあるときだけ転送する（別モニタへ動かした
+    // 移動量でカメラが回らないように）。
+    if (m_viewportHovered && IsMouseInViewport()) {
+        input.InjectMouseButtonState(Platform::MouseButton::Left,
+                                     ImGui::IsMouseDown(ImGuiMouseButton_Left));
+        input.InjectMouseButtonState(Platform::MouseButton::Right,
+                                     ImGui::IsMouseDown(ImGuiMouseButton_Right));
+        input.InjectMouseButtonState(Platform::MouseButton::Middle,
+                                     ImGui::IsMouseDown(ImGuiMouseButton_Middle));
+        input.InjectMouseDelta({io.MouseDelta.x, io.MouseDelta.y});
+    }
 }
 
 void EditorScene::LoadShortcuts() {
@@ -659,12 +863,9 @@ void EditorScene::GetViewportViewProjection(float aspect, Core::Mat4& outView,
 }
 
 bool EditorScene::IsMouseInViewport() const {
-    if (m_viewportWidth <= 0.0f || m_viewportHeight <= 0.0f) {
-        return false;
-    }
-    const Core::Vec2 mouse = m_engine->GetInput().GetMousePosition();
-    return mouse.x >= m_viewportPosX && mouse.x < m_viewportPosX + m_viewportWidth &&
-           mouse.y >= m_viewportPosY && mouse.y < m_viewportPosY + m_viewportHeight;
+    const Core::Vec2 mouse = GetEditorMousePosition();
+    const ViewportRect rect{m_viewportPosX, m_viewportPosY, m_viewportWidth, m_viewportHeight};
+    return IsPointInViewportRect(mouse.x, mouse.y, rect);
 }
 
 void EditorScene::UpdateEditorCamera(float deltaTime) {
@@ -672,11 +873,10 @@ void EditorScene::UpdateEditorCamera(float deltaTime) {
     // （パネル配置は急には変わらないため実用上問題ない）。
     // キー・マウスの状態そのものは Platform::Input の今フレーム分を使う。
     ImGuiIO& io = ImGui::GetIO();
-    Platform::Input& input = m_engine->GetInput();
     const bool viewportHovered = m_viewportHovered && IsMouseInViewport();
-    const bool rightHeld = input.IsMouseButtonDown(Platform::MouseButton::Right);
-    const bool middleHeld = input.IsMouseButtonDown(Platform::MouseButton::Middle);
-    const Core::Vec2 mouseDelta = input.GetMouseDelta();
+    const bool rightHeld = IsEditorMouseDown(Platform::MouseButton::Right);
+    const bool middleHeld = IsEditorMouseDown(Platform::MouseButton::Middle);
+    const Core::Vec2 mouseDelta = GetEditorMouseDelta();
 
     // ギズモのモード切替（割り当て表経由、既定はW/E/R）。
     // 右ボタン飛行中とウィジェットのキーボード使用中は除く（従来どおり）。
@@ -695,20 +895,20 @@ void EditorScene::UpdateEditorCamera(float deltaTime) {
             m_camera2DCenter.y += mouseDelta.y * worldPerPixel;
         }
         if (viewportHovered && rightHeld) {
-            const bool fast = input.IsKeyDown(Platform::Key::LeftShift) ||
-                              input.IsKeyDown(Platform::Key::RightShift);
+            const bool fast = IsEditorKeyDown(Platform::Key::LeftShift) ||
+                              IsEditorKeyDown(Platform::Key::RightShift);
             const float speed = m_orthoHalfHeight * (fast ? 4.5f : 1.5f);
             Core::Vec2 move{};
-            if (input.IsKeyDown(Platform::Key::W)) move.y += 1.0f;
-            if (input.IsKeyDown(Platform::Key::S)) move.y -= 1.0f;
-            if (input.IsKeyDown(Platform::Key::D)) move.x += 1.0f;
-            if (input.IsKeyDown(Platform::Key::A)) move.x -= 1.0f;
+            if (IsEditorKeyDown(Platform::Key::W)) move.y += 1.0f;
+            if (IsEditorKeyDown(Platform::Key::S)) move.y -= 1.0f;
+            if (IsEditorKeyDown(Platform::Key::D)) move.x += 1.0f;
+            if (IsEditorKeyDown(Platform::Key::A)) move.x -= 1.0f;
             const float length = move.Length();
             if (length > 0.0f) {
                 m_camera2DCenter = m_camera2DCenter + move * (speed * deltaTime / length);
             }
         }
-        const float wheel = input.GetMouseWheelDelta();
+        const float wheel = GetEditorMouseWheel();
         if (viewportHovered && !ImGuizmo::IsUsing() && wheel != 0.0f) {
             m_orthoHalfHeight =
                 std::clamp(m_orthoHalfHeight * std::pow(0.9f, wheel), 0.5f, 100.0f);
@@ -737,31 +937,31 @@ void EditorScene::UpdateEditorCamera(float deltaTime) {
             m_currentAxisView = AxisView::None; // 手動回転で軸方向から外れる
         }
 
-        const bool fast = input.IsKeyDown(Platform::Key::LeftShift) ||
-                          input.IsKeyDown(Platform::Key::RightShift);
+        const bool fast = IsEditorKeyDown(Platform::Key::LeftShift) ||
+                          IsEditorKeyDown(Platform::Key::RightShift);
         const Core::Vec3 forward = m_editorCamera.GetForward();
         const Core::Vec3 right = m_editorCamera.GetRight();
         Core::Vec3 move{};
         if (m_editorOrtho) {
             const Core::Vec3 up = m_editorCamera.GetUpVector();
-            if (input.IsKeyDown(Platform::Key::W)) move = move + up;
-            if (input.IsKeyDown(Platform::Key::S)) move = move - up;
-            if (input.IsKeyDown(Platform::Key::D)) move = move + right;
-            if (input.IsKeyDown(Platform::Key::A)) move = move - right;
-            if (input.IsKeyDown(Platform::Key::E)) move.y += 1.0f;
-            if (input.IsKeyDown(Platform::Key::Q)) move.y -= 1.0f;
+            if (IsEditorKeyDown(Platform::Key::W)) move = move + up;
+            if (IsEditorKeyDown(Platform::Key::S)) move = move - up;
+            if (IsEditorKeyDown(Platform::Key::D)) move = move + right;
+            if (IsEditorKeyDown(Platform::Key::A)) move = move - right;
+            if (IsEditorKeyDown(Platform::Key::E)) move.y += 1.0f;
+            if (IsEditorKeyDown(Platform::Key::Q)) move.y -= 1.0f;
             const float speed = m_ortho3DHalfHeight * (fast ? 4.5f : 1.5f);
             if (move.Length() > 0.0f) {
                 m_editorCamera.Move(move.Normalized() * (speed * deltaTime));
             }
         } else {
             const float speed = fast ? 24.0f : 8.0f;
-            if (input.IsKeyDown(Platform::Key::W)) move = move + forward;
-            if (input.IsKeyDown(Platform::Key::S)) move = move - forward;
-            if (input.IsKeyDown(Platform::Key::D)) move = move + right;
-            if (input.IsKeyDown(Platform::Key::A)) move = move - right;
-            if (input.IsKeyDown(Platform::Key::E)) move.y += 1.0f;
-            if (input.IsKeyDown(Platform::Key::Q)) move.y -= 1.0f;
+            if (IsEditorKeyDown(Platform::Key::W)) move = move + forward;
+            if (IsEditorKeyDown(Platform::Key::S)) move = move - forward;
+            if (IsEditorKeyDown(Platform::Key::D)) move = move + right;
+            if (IsEditorKeyDown(Platform::Key::A)) move = move - right;
+            if (IsEditorKeyDown(Platform::Key::E)) move.y += 1.0f;
+            if (IsEditorKeyDown(Platform::Key::Q)) move.y -= 1.0f;
             if (move.Length() > 0.0f) {
                 m_editorCamera.Move(move.Normalized() * (speed * deltaTime));
             }
@@ -786,7 +986,7 @@ void EditorScene::UpdateEditorCamera(float deltaTime) {
     }
     // ホイールはViewport上ならいつでも効く（ギズモ操作中を除く）。
     // 透視では前後移動、平行投影では表示範囲のズームになる。
-    const float wheel = input.GetMouseWheelDelta();
+    const float wheel = GetEditorMouseWheel();
     if (viewportHovered && !ImGuizmo::IsUsing() && wheel != 0.0f) {
         if (m_editorOrtho) {
             m_ortho3DHalfHeight =
@@ -803,9 +1003,12 @@ void EditorScene::PickEntityAtMouse() {
     if (m_viewportWidth <= 0.0f || m_viewportHeight <= 0.0f) {
         return;
     }
-    const Core::Vec2 mouse = m_engine->GetInput().GetMousePosition();
-    const float ndcX = ((mouse.x - m_viewportPosX) / m_viewportWidth) * 2.0f - 1.0f;
-    const float ndcY = 1.0f - ((mouse.y - m_viewportPosY) / m_viewportHeight) * 2.0f;
+    const Core::Vec2 mouse = GetEditorMousePosition();
+    float ndcX = 0.0f;
+    float ndcY = 0.0f;
+    ViewportNdcFromPoint(mouse.x, mouse.y,
+                         {m_viewportPosX, m_viewportPosY, m_viewportWidth, m_viewportHeight},
+                         ndcX, ndcY);
     const float aspect = m_viewportWidth / m_viewportHeight;
 
     // 表示中カメラ（Play中はメインカメラ）のビュー投影を逆変換してレイを作る。
@@ -900,11 +1103,10 @@ void EditorScene::PickEntityAtMouse() {
     }
     // Ctrl/Shift+クリックは選択の追加/解除、通常クリックは単一選択。
     // 空き領域の通常クリックは全解除し、修飾キー付きでは選択を維持する。
-    Platform::Input& input = m_engine->GetInput();
-    const bool toggle = input.IsKeyDown(Platform::Key::LeftControl) ||
-                        input.IsKeyDown(Platform::Key::RightControl) ||
-                        input.IsKeyDown(Platform::Key::LeftShift) ||
-                        input.IsKeyDown(Platform::Key::RightShift);
+    const bool toggle = IsEditorKeyDown(Platform::Key::LeftControl) ||
+                        IsEditorKeyDown(Platform::Key::RightControl) ||
+                        IsEditorKeyDown(Platform::Key::LeftShift) ||
+                        IsEditorKeyDown(Platform::Key::RightShift);
     if (bestId == 0) {
         if (!toggle) {
             ClearSelection();
@@ -1256,7 +1458,7 @@ bool EditorScene::IsMouseOverAxisGizmo() const {
     if (!m_axisGizmoVisible) {
         return false;
     }
-    const Core::Vec2 mouse = m_engine->GetInput().GetMousePosition();
+    const Core::Vec2 mouse = GetEditorMousePosition();
     return mouse.x >= m_axisGizmoMinX && mouse.x < m_axisGizmoMaxX &&
            mouse.y >= m_axisGizmoMinY && mouse.y < m_axisGizmoMaxY;
 }
@@ -1266,33 +1468,32 @@ void EditorScene::UpdateViewTransition(float deltaTime) {
         return;
     }
     // 補間中に入力があったら中断し、その場の視点に留まる。
-    Platform::Input& input = m_engine->GetInput();
     bool interrupted = false;
     // ギズモドラッグ中は補間を止める（カメラが動くとドラッグが暴れるため）。
     if (ImGuizmo::IsUsing()) {
         interrupted = true;
     }
     if (m_viewportHovered && IsMouseInViewport()) {
-        if (input.IsMouseButtonPressed(Platform::MouseButton::Left) ||
-            input.IsMouseButtonPressed(Platform::MouseButton::Right) ||
-            input.IsMouseButtonPressed(Platform::MouseButton::Middle)) {
+        if (IsEditorMousePressed(Platform::MouseButton::Left) ||
+            IsEditorMousePressed(Platform::MouseButton::Right) ||
+            IsEditorMousePressed(Platform::MouseButton::Middle)) {
             interrupted = true;
         }
         // 補間開始前からボタンを押したままドラッグしている場合も中断する
         // （押下エッジが無いため上の判定だけでは拾えない）。
-        const Core::Vec2 mouseDelta = input.GetMouseDelta();
-        if ((input.IsMouseButtonDown(Platform::MouseButton::Right) ||
-             input.IsMouseButtonDown(Platform::MouseButton::Middle)) &&
+        const Core::Vec2 mouseDelta = GetEditorMouseDelta();
+        if ((IsEditorMouseDown(Platform::MouseButton::Right) ||
+             IsEditorMouseDown(Platform::MouseButton::Middle)) &&
             (mouseDelta.x != 0.0f || mouseDelta.y != 0.0f)) {
             interrupted = true;
         }
-        if (input.GetMouseWheelDelta() != 0.0f) {
+        if (GetEditorMouseWheel() != 0.0f) {
             interrupted = true;
         }
-        if (input.IsMouseButtonDown(Platform::MouseButton::Right) &&
-            (input.IsKeyDown(Platform::Key::W) || input.IsKeyDown(Platform::Key::A) ||
-             input.IsKeyDown(Platform::Key::S) || input.IsKeyDown(Platform::Key::D) ||
-             input.IsKeyDown(Platform::Key::Q) || input.IsKeyDown(Platform::Key::E))) {
+        if (IsEditorMouseDown(Platform::MouseButton::Right) &&
+            (IsEditorKeyDown(Platform::Key::W) || IsEditorKeyDown(Platform::Key::A) ||
+             IsEditorKeyDown(Platform::Key::S) || IsEditorKeyDown(Platform::Key::D) ||
+             IsEditorKeyDown(Platform::Key::Q) || IsEditorKeyDown(Platform::Key::E))) {
             interrupted = true;
         }
     }
@@ -1330,8 +1531,16 @@ void EditorScene::RecallBookmarkSlot(int slot) {
 }
 
 void EditorScene::FrameUpdate(float deltaTime) {
-    // フレーム時間を統計表示用に記録する（実測値）。
-    m_frameStats.AddSample(deltaTime * 1000.0f);
+    // フレーム間隔を統計表示用に実測する。エンジン側の deltaTime は
+    // 0.25秒でクランプされており、長いヒッチが250msとして記録されて
+    // しまうため、steady_clock で自前に測る。
+    const std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
+    if (m_hasLastFrameTime) {
+        m_frameStats.AddSample(
+            std::chrono::duration<float, std::milli>(now - m_lastFrameTime).count());
+    }
+    m_lastFrameTime = now;
+    m_hasLastFrameTime = true;
     // アニメーションとパーティクルはシミュレーション時間で進める。
     // Play中は一時停止・コマ送り・時間倍率が効き（一時停止中は0、
     // コマ送り時は1ステップ分）、編集プレビューでは実時間で進める。
@@ -1354,6 +1563,9 @@ void EditorScene::FrameUpdate(float deltaTime) {
     ImGuizmo::BeginFrame();
 
     if (m_playing) {
+        // プラットフォームウィンドウ内のViewportへフォーカスがあるときは、
+        // ImGui側の入力をゲーム入力へ転送する（固定ステップより前に行う）。
+        ForwardPlatformViewportInput();
         // Play中も選択（ピッキング）だけは受け付け、Inspectorとギズモで
         // 値を試せるようにする。構造変更・Undo・保存ショートカットは無効のまま。
         // 入力は消費しないため、スクリプト側のマウス入力には影響しない。
@@ -1383,12 +1595,11 @@ void EditorScene::FrameUpdate(float deltaTime) {
     UpdateAutosave(deltaTime);
 
     ImGuiIO& io = ImGui::GetIO();
-    Platform::Input& input = m_engine->GetInput();
     // ImGuizmo の IsOver/IsUsing は前フレームの描画結果を指すが、
     // ギズモのホバー状態は急には変わらないため実用上問題ない。
     if (m_viewportHovered && IsMouseInViewport() && !ImGuizmo::IsOver() &&
         !ImGuizmo::IsUsing() && !IsMouseOverAxisGizmo() &&
-        input.IsMouseButtonPressed(Platform::MouseButton::Left)) {
+        IsEditorMousePressed(Platform::MouseButton::Left)) {
         PickEntityAtMouse();
     }
 
@@ -3237,9 +3448,8 @@ void EditorScene::DrawGizmo() {
     }
 
     // スナップ（有効化チェック、またはCtrl押下中）。
-    Platform::Input& input = m_engine->GetInput();
-    const bool snapActive = m_snapEnabled || input.IsKeyDown(Platform::Key::LeftControl) ||
-                            input.IsKeyDown(Platform::Key::RightControl);
+    const bool snapActive = m_snapEnabled || IsEditorKeyDown(Platform::Key::LeftControl) ||
+                            IsEditorKeyDown(Platform::Key::RightControl);
     const Core::Mat4 pivotApplied =
         snapActive ? SnapPivotMatrix(m_gizmoPivotStart, m_gizmoPivotCurrent,
                                      static_cast<GizmoSnapOperation>(m_gizmoOperation),
@@ -3453,6 +3663,22 @@ void EditorScene::DrawMenuBar() {
             ImGui::Separator();
             if (ImGui::MenuItem("Scene Stats", nullptr, m_showSceneStats)) {
                 m_showSceneStats = !m_showSceneStats;
+            }
+            // マルチビューポート（パネルをメインウィンドウ外へ出せる）。
+            // ImGui初期化時に決まるため、切替は次回起動から反映される。
+            if (ImGui::MenuItem("Multi-Viewport", nullptr, m_multiViewportSetting)) {
+                m_multiViewportSetting = !m_multiViewportSetting;
+                SaveEditorSettings();
+                Core::LogInfo(m_multiViewportSetting
+                                  ? "Editor: multi-viewport enabled (restart to apply)"
+                                  : "Editor: multi-viewport disabled (restart to apply)");
+            }
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Allow panels to be dragged outside the main window.\n"
+                                  "Takes effect after restarting the editor.%s",
+                                  m_multiViewportSetting == m_multiViewportEnabled
+                                      ? ""
+                                      : "\nRestart the editor to apply this change.");
             }
             ImGui::EndMenu();
         }
@@ -6343,7 +6569,11 @@ void EditorScene::RefreshSceneStats() {
                                         Engine::MeshTextureStatsRef& out) {
         return m_sceneRenderer.GetTextureStatsInfo(path, modelTexture, out);
     };
-    m_sceneStats = ComputeSceneStats(m_scene, meshResolver, textureResolver);
+    const auto fontResolver = [this](const std::string& fontPath,
+                                     Engine::MeshTextureStatsRef& out) {
+        return m_sceneRenderer.GetFontStatsInfo(fontPath, out);
+    };
+    m_sceneStats = ComputeSceneStats(m_scene, meshResolver, textureResolver, 8, fontResolver);
     m_sceneStatsValid = true;
 }
 
@@ -6872,6 +7102,7 @@ void EditorScene::DrawViewportPanel() {
     m_viewportWidth = avail.x;
     m_viewportHeight = avail.y;
     m_viewportHovered = ImGui::IsWindowHovered();
+    m_viewportFocused = ImGui::IsWindowFocused();
 
     if (m_viewportTarget.shaderResourceView && avail.x > 0.0f && avail.y > 0.0f) {
         ImGui::Image(reinterpret_cast<ImTextureID>(m_viewportTarget.shaderResourceView.Get()),
@@ -6885,8 +7116,11 @@ void EditorScene::DrawViewportPanel() {
                     // ピッキングと同じレイでドロップ位置を求める
                     // （コライダへのヒット優先、無ければ y=0 平面）。
                     const ImVec2 mousePos = ImGui::GetMousePos();
-                    const float ndcX = ((mousePos.x - imagePos.x) / avail.x) * 2.0f - 1.0f;
-                    const float ndcY = 1.0f - ((mousePos.y - imagePos.y) / avail.y) * 2.0f;
+                    float ndcX = 0.0f;
+                    float ndcY = 0.0f;
+                    ViewportNdcFromPoint(mousePos.x, mousePos.y,
+                                         {imagePos.x, imagePos.y, avail.x, avail.y}, ndcX,
+                                         ndcY);
                     const float aspect = avail.x / avail.y;
                     Core::Vec3 origin;
                     Core::Vec3 rayDir;
@@ -7073,6 +7307,22 @@ void EditorScene::Render() {
 
     ImGui::Render();
     ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+    if (m_multiViewportEnabled) {
+        // プラットフォームウィンドウの描画はメインのPresent後に行う
+        // （ImGuiの推奨順序）。実際の描画は AfterPresent で行う。
+        m_platformWindowsPending = true;
+    }
+}
+
+void EditorScene::AfterPresent() {
+    if (!m_initialized || !m_multiViewportEnabled || !m_platformWindowsPending) {
+        return;
+    }
+    m_platformWindowsPending = false;
+    ImGui::UpdatePlatformWindows();
+    ImGui::RenderPlatformWindowsDefault();
+    // プラットフォームウィンドウ側の描画でレンダーターゲットが切り替わるが、
+    // メイン側は次フレームのBeginFrameでバックバッファを取り直すため問題ない。
 }
 
 } // namespace MuDX::Editor
