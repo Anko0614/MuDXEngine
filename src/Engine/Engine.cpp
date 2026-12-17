@@ -91,9 +91,18 @@ int Engine::Run(const UpdateCallback& update, const RenderCallback& render,
         // 一時停止中はコマ送り要求分だけ、通常時は倍率を掛けた蓄積分だけ進む。
         // FrameUpdate 側（アニメーション・パーティクル）は GetFrameSimulationTime
         // を見て同じ量だけ進めるため、先に確定しておく。
+        const bool pausedAtAdvance = m_clock.IsPaused();
         const SimulationClock::AdvanceResult advance = m_clock.Advance(frameTime);
         m_frameSimulationTime = advance.simulationTime;
         m_frameStepCount = advance.steps;
+        m_stopStepsThisFrame = false;
+
+        // 入力破棄は Advance 時点の一時停止状態で判定する。FrameUpdate 内で
+        // 再開しても、一時停止中に溜まったエッジとマウス移動量は漏れない。
+        // 押しっぱなしの状態（IsKeyDown）は残る。
+        if (advance.discardStepInput) {
+            m_input.ConsumeStepEdges();
+        }
 
         // フレーム単位の処理（カメラ、UI、クリック選択など）。
         // 入力の確定直後にちょうど1回実行されるため、取りこぼしや二重適用がない。
@@ -101,20 +110,28 @@ int Engine::Run(const UpdateCallback& update, const RenderCallback& render,
             frameUpdate(frameTime);
         }
 
-        // 固定タイムステップでシミュレーションを進める。描画の速さにゲームの速度が引きずられない。
-        // ステップ用エッジは最初のステップで消費され、ステップが走らなかった
-        // フレームのエッジは次フレームへ持ち越される。
-        for (int step = 0; step < advance.steps; ++step) {
-            if (update) {
-                update(m_config.fixedDeltaTime);
+        // FrameUpdate 内で一時停止へ変わったら、このフレームのステップは
+        // 実行せず入力エッジも破棄する（止めた瞬間から止まる）。
+        const bool pausedInFrameUpdate = !pausedAtAdvance && m_clock.IsPaused();
+        if (pausedInFrameUpdate) {
+            m_input.ConsumeStepEdges();
+            m_frameStepCount = 0;
+        } else {
+            // 固定タイムステップでシミュレーションを進める。描画の速さにゲームの速度が引きずられない。
+            // ステップ用エッジは最初のステップで消費され、ステップが走らなかった
+            // フレームのエッジは次フレームへ持ち越される。
+            // 固定dtは時計側の値に統一する（設定値が不正でも時計の代替値と一致させる）。
+            for (int step = 0; step < advance.steps; ++step) {
+                if (update) {
+                    update(m_clock.GetFixedDeltaTime());
+                }
+                m_input.ConsumeStepEdges();
+                if (m_stopStepsThisFrame) {
+                    // シーン遷移を消費したフレームは残りステップを実行しない
+                    // （遷移先シーンが同フレームで進まないように）。
+                    break;
+                }
             }
-            m_input.ConsumeStepEdges();
-        }
-        if (m_clock.IsPaused() && advance.steps == 0) {
-            // 一時停止中に溜まった入力エッジとマウス移動量は捨てる。
-            // 残すと、Stepボタンを押すためのマウス移動などがコマ送り時に
-            // 一気に適用されてしまう。押しっぱなしの状態（IsKeyDown）は残る。
-            m_input.ConsumeStepEdges();
         }
 
         m_graphics.BeginFrame(m_config.clearColor);

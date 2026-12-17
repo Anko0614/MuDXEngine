@@ -68,6 +68,10 @@ public:
     float GetTimeScale() const { return m_clock.GetTimeScale(); }
     // 蓄積時間とコマ送り要求を捨てる（Play開始・終了時に呼ぶ）。
     void ResetSimulationClock() { m_clock.Reset(); }
+    // 今フレームの残り固定ステップを実行しないよう要求する。
+    // シーン遷移を消費したステップから呼び、遷移先シーンが同フレームで
+    // 進んでしまわないようにする。
+    void StopRemainingStepsThisFrame() { m_stopStepsThisFrame = true; }
     // 今フレームでシミュレーションが進んだ時間（秒）。
     // フレーム単位で進むシステム（アニメーション・パーティクル）はこちらを使う。
     // 一時停止中はコマ送り分だけ、通常時は実経過時間×倍率になる。
@@ -88,6 +92,7 @@ private:
     float m_frameDeltaTime = 0.0f;
     float m_frameSimulationTime = 0.0f;
     int m_frameStepCount = 0;
+    bool m_stopStepsThisFrame = false; // 遷移消費時に残りステップを止める
 };
 
 } // namespace MuDX::Engine

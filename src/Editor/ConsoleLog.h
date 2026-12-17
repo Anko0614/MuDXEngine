@@ -22,8 +22,11 @@ struct ConsoleFilter {
 };
 
 struct ConsoleRow {
-    const Core::LogEntry* entry = nullptr; // 代表エントリ（最初に現れたもの）
-    int count = 1;                          // 折りたたみ時の重複件数
+    // 代表エントリ（最初に現れたもの）の通し番号だけを保持する。
+    // ポインタを保持すると、描画中のログ追加（再確保・上限破棄）で
+    // 無効化されてしまうため、描画時に通し番号から引き直す。
+    std::uint64_t sequence = 0;
+    int count = 1; // 折りたたみ時の重複件数
 };
 
 inline std::string ToLowerAscii(std::string_view text) {
@@ -65,8 +68,9 @@ inline bool ConsoleEntryVisible(const ConsoleFilter& filter, const Core::LogEntr
     return ConsoleLevelVisible(filter, entry.level) && ConsoleSearchMatches(filter, entry);
 }
 
-// フィルタ適用後の表示行を作る。折りたたみ時は「レベル＋本文＋発生源」が同じ
-// エントリを件数付きで1行にまとめ、初出の順序を保つ。
+// フィルタ適用後の表示行を作る。折りたたみ時は「レベル＋本文＋発生源
+// （パス・行・列）」が同じエントリを件数付きで1行にまとめ、初出の順序を保つ。
+// キーは長さ前置で組み立て、本文やパスに区切り文字が含まれても衝突しない。
 inline std::vector<ConsoleRow> BuildConsoleRows(const std::vector<Core::LogEntry>& entries,
                                                 const ConsoleFilter& filter) {
     std::vector<ConsoleRow> rows;
@@ -76,27 +80,43 @@ inline std::vector<ConsoleRow> BuildConsoleRows(const std::vector<Core::LogEntry
             continue;
         }
         if (!filter.collapseDuplicates) {
-            rows.push_back(ConsoleRow{&entry, 1});
+            rows.push_back(ConsoleRow{entry.sequence, 1});
             continue;
         }
         std::string key;
-        key.reserve(entry.message.size() + entry.sourcePath.size() + 16);
-        key.push_back(static_cast<char>('0' + static_cast<int>(entry.level)));
-        key.push_back('\n');
+        key.reserve(entry.message.size() + entry.sourcePath.size() + 32);
+        key += std::to_string(static_cast<int>(entry.level));
+        key.push_back(':');
+        key += std::to_string(entry.message.size());
+        key.push_back(':');
         key += entry.message;
-        key.push_back('\n');
+        key += std::to_string(entry.sourcePath.size());
+        key.push_back(':');
         key += entry.sourcePath;
         key.push_back(':');
         key += std::to_string(entry.sourceLine);
+        key.push_back(':');
+        key += std::to_string(entry.sourceColumn);
         const auto it = rowIndexByKey.find(key);
         if (it == rowIndexByKey.end()) {
             rowIndexByKey.emplace(std::move(key), rows.size());
-            rows.push_back(ConsoleRow{&entry, 1});
+            rows.push_back(ConsoleRow{entry.sequence, 1});
         } else {
             rows[it->second].count++;
         }
     }
     return rows;
+}
+
+// 通し番号からエントリを引き直す（上限破棄で消えていれば nullptr）。
+inline const Core::LogEntry* FindConsoleEntry(const std::vector<Core::LogEntry>& entries,
+                                              std::uint64_t sequence) {
+    for (const Core::LogEntry& entry : entries) {
+        if (entry.sequence == sequence) {
+            return &entry;
+        }
+    }
+    return nullptr;
 }
 
 struct ConsoleLevelCounts {

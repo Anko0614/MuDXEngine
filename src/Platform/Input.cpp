@@ -100,20 +100,43 @@ void Input::BeginFrame() {
     // Raw Input の移動量があればそちらを優先する（ポインタ加速なし）。
     m_frameMouseDelta = m_rawSeen ? m_pendingRawDelta : m_pendingMouseDelta;
     // ステップ用は、ステップが走るまで持ち越して蓄積する。
-    m_stepMouseDelta.x += m_frameMouseDelta.x;
-    m_stepMouseDelta.y += m_frameMouseDelta.y;
+    // マウス抑止中（UI操作のクリック）はステップ側へ移動量もエッジも渡さない。
+    if (m_mouseSuppressed) {
+        const int mouseVks[] = {VK_LBUTTON, VK_RBUTTON, VK_MBUTTON};
+        for (int vk : mouseVks) {
+            m_stepPressed[vk] = false;
+            m_stepReleased[vk] = false;
+        }
+        m_stepMouseDelta = {};
+    } else {
+        m_stepMouseDelta.x += m_frameMouseDelta.x;
+        m_stepMouseDelta.y += m_frameMouseDelta.y;
+    }
     m_pendingMouseDelta = {};
     m_pendingRawDelta = {};
     m_rawSeen = false;
 
     m_frameWheel = m_pendingWheel;
     m_pendingWheel = 0.0f;
+
+    // 全マウスボタンが離された状態で1フレーム確定したら抑止を解除する
+    // （離上エッジと離上までの移動量を捨て終えてから解除するため）。
+    if (m_mouseSuppressed && !m_down[VK_LBUTTON] && !m_down[VK_RBUTTON] &&
+        !m_down[VK_MBUTTON]) {
+        m_mouseSuppressed = false;
+    }
 }
 
 void Input::ConsumeStepEdges() {
     std::memset(m_stepPressed, 0, sizeof(m_stepPressed));
     std::memset(m_stepReleased, 0, sizeof(m_stepReleased));
     m_stepMouseDelta = {};
+}
+
+void Input::SuppressMouseUntilRelease() {
+    // 蓄積済みのステップ用状態を捨て、押下中なら離上まで抑止を続ける。
+    ClearStepState();
+    m_mouseSuppressed = m_down[VK_LBUTTON] || m_down[VK_RBUTTON] || m_down[VK_MBUTTON];
 }
 
 void Input::ClearStepState() {
@@ -285,6 +308,7 @@ void Input::ClearAllState() {
     m_pendingRawDelta = {};
     m_rawSeen = false;
     m_pendingWheel = 0.0f;
+    m_mouseSuppressed = false;
     // フォーカス復帰時の位置ジャンプを防ぐため、位置の基準も捨てる。
     m_hasMousePosition = false;
     UpdateCapture();
@@ -350,6 +374,11 @@ float Input::GetMouseWheelDelta() const {
 }
 
 bool Input::IsMouseButtonDown(MouseButton button) const {
+    // UI操作のクリック抑止中は、物理的に押されていても押下として見せない
+    // （コマ送りボタンの押し続けがスクリプトのマウス押下にならないように）。
+    if (m_mouseSuppressed) {
+        return false;
+    }
     return m_down[MouseButtonToVirtualKey(button)];
 }
 

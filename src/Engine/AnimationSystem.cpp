@@ -993,7 +993,12 @@ void AnimationSystem::Reset() {
 }
 
 void AnimationSystem::Update(Scene& scene, float deltaTime) {
-    const float dt = std::clamp(deltaTime, 0.0f, 0.25f);
+    // 時間進行は固定ステップ（1/60秒）以下のチャンクに分割して進める。
+    // 一括で進めると、時間倍率やヒッチで大きなdtが来たときに遷移評価や
+    // フェードが飛び、物理時間とアニメーション時間が恒久的にずれるため。
+    // 上限1秒は SimulationClock のステップ上限（60ステップ）に対応する。
+    const float totalDt = std::isfinite(deltaTime) ? std::clamp(deltaTime, 0.0f, 1.0f) : 0.0f;
+    constexpr float kChunkDt = 1.0f / 60.0f;
     for (Entity& entity : scene.GetEntities()) {
         if (!entity.animator) {
             continue;
@@ -1002,24 +1007,12 @@ void AnimationSystem::Update(Scene& scene, float deltaTime) {
         state.motionPath = entity.animator->motionPath;
         state.animator = *entity.animator;
         state.hasAnimator = true;
-        state.lastDeltaTime = dt; // ルートモーションのフェード積分に使う
-        const float timeAdvance = dt * entity.animator->speed;
-        state.time += std::isfinite(timeAdvance) ? timeAdvance : 0.0f;
-        if (!std::isfinite(state.time)) {
-            state.time = 0.0f;
-        }
-        state.blinkWeight = entity.animator->blinkEnabled ? ComputeBlinkWeight(state.time) : 0.0f;
-        // スプリングボーンのシミュレーション時間を蓄積する（消費は ComputePalettes）。
-        state.spring.accumulator = std::min(state.spring.accumulator + dt, 0.25f);
-        // IK（視線平滑化・遊脚判定）の時間も同様に蓄積する。
-        state.ikAccumulatedTime = std::min(state.ikAccumulatedTime + dt, 0.25f);
-        if (state.fadeElapsed < state.fadeDuration) {
-            state.fadeElapsed += dt;
-        }
+        state.lastDeltaTime = totalDt; // ルートモーションのフェード積分に使う
         // ルートモーションの移動を適用する（前フレームの描画で積まれた分）。
         // 物理ステップの後に位置を直接動かす方式のため、めり込みは
-        // 次の物理ステップで押し戻される。
-        if (m_applyRootMotionToEntities) {
+        // 次の物理ステップで押し戻される。dt=0（一時停止直後など）では
+        // 適用せず保持する（止めた瞬間に滑らないように）。
+        if (m_applyRootMotionToEntities && totalDt > 0.0f) {
             const Core::Vec3 pending = state.pendingRootDelta;
             state.pendingRootDelta = {};
             if (pending.x != 0.0f || pending.z != 0.0f) {
@@ -1031,43 +1024,63 @@ void AnimationSystem::Update(Scene& scene, float deltaTime) {
                                        scene.GetWorldPosition(entity) + worldDelta);
             }
         }
-        if (entity.animator->HasStateMachine()) {
-            UpdateStateMachine(*entity.animator, state, dt);
-            continue;
-        }
-        if (state.playing && !state.clipFinished) {
-            const float clipAdvance = dt * entity.animator->speed;
-            state.clipTime += std::isfinite(clipAdvance) ? clipAdvance : 0.0f;
-            if (!std::isfinite(state.clipTime)) {
-                state.clipTime = 0.0f;
-                state.rootOffsetValid = false; // ルート変位の基準を取り直す
-                state.rootWrapCount = 0;
+        float remaining = totalDt;
+        while (remaining > 0.0f) {
+            const float dt = std::min(remaining, kChunkDt);
+            remaining -= dt;
+            const float timeAdvance = dt * entity.animator->speed;
+            state.time += std::isfinite(timeAdvance) ? timeAdvance : 0.0f;
+            if (!std::isfinite(state.time)) {
+                state.time = 0.0f;
             }
-            if (const MotionData* motion = GetMotion(entity.animator->motionPath)) {
-                const std::string clipName =
-                    state.clipName.empty() ? entity.animator->clipName : state.clipName;
-                if (const AnimationClipData* clip = motion->FindClip(clipName)) {
-                    if (clip->duration > 0.0f && state.clipTime >= clip->duration) {
-                        if (entity.animator->loop) {
-                            // 1フレームで複数回巻き戻る場合も回数を数える
-                            // （ルートモーションの移動量を落とさないため）。
-                            const float wraps =
-                                std::floor(state.clipTime / clip->duration);
-                            state.rootWrapCount += static_cast<int>(wraps);
-                            state.clipTime -= wraps * clip->duration;
-                        } else {
-                            state.clipTime = clip->duration;
-                            state.clipFinished = true;
-                        }
-                    } else if (clip->duration > 0.0f && state.clipTime < 0.0f) {
-                        // 負の速度では時刻を負へ進ませない（ルート変位の暴走防止）。
-                        if (entity.animator->loop) {
-                            const float wraps =
-                                std::ceil(-state.clipTime / clip->duration);
-                            state.rootWrapCount -= static_cast<int>(wraps);
-                            state.clipTime += wraps * clip->duration;
-                        } else {
-                            state.clipTime = 0.0f;
+            state.blinkWeight =
+                entity.animator->blinkEnabled ? ComputeBlinkWeight(state.time) : 0.0f;
+            // スプリングボーンのシミュレーション時間を蓄積する（消費は ComputePalettes）。
+            state.spring.accumulator = std::min(state.spring.accumulator + dt, 1.0f);
+            // IK（視線平滑化・遊脚判定）の時間も同様に蓄積する。
+            state.ikAccumulatedTime = std::min(state.ikAccumulatedTime + dt, 1.0f);
+            if (state.fadeElapsed < state.fadeDuration) {
+                state.fadeElapsed += dt;
+            }
+            if (entity.animator->HasStateMachine()) {
+                // 遷移評価もチャンクごとに行い、大きなdtで遷移が飛ばないようにする。
+                UpdateStateMachine(*entity.animator, state, dt);
+                continue;
+            }
+            if (state.playing && !state.clipFinished) {
+                const float clipAdvance = dt * entity.animator->speed;
+                state.clipTime += std::isfinite(clipAdvance) ? clipAdvance : 0.0f;
+                if (!std::isfinite(state.clipTime)) {
+                    state.clipTime = 0.0f;
+                    state.rootOffsetValid = false; // ルート変位の基準を取り直す
+                    state.rootWrapCount = 0;
+                }
+                if (const MotionData* motion = GetMotion(entity.animator->motionPath)) {
+                    const std::string clipName =
+                        state.clipName.empty() ? entity.animator->clipName : state.clipName;
+                    if (const AnimationClipData* clip = motion->FindClip(clipName)) {
+                        if (clip->duration > 0.0f && state.clipTime >= clip->duration) {
+                            if (entity.animator->loop) {
+                                // 1フレームで複数回巻き戻る場合も回数を数える
+                                // （ルートモーションの移動量を落とさないため）。
+                                const float wraps =
+                                    std::floor(state.clipTime / clip->duration);
+                                state.rootWrapCount += static_cast<int>(wraps);
+                                state.clipTime -= wraps * clip->duration;
+                            } else {
+                                state.clipTime = clip->duration;
+                                state.clipFinished = true;
+                            }
+                        } else if (clip->duration > 0.0f && state.clipTime < 0.0f) {
+                            // 負の速度では時刻を負へ進ませない（ルート変位の暴走防止）。
+                            if (entity.animator->loop) {
+                                const float wraps =
+                                    std::ceil(-state.clipTime / clip->duration);
+                                state.rootWrapCount -= static_cast<int>(wraps);
+                                state.clipTime += wraps * clip->duration;
+                            } else {
+                                state.clipTime = 0.0f;
+                            }
                         }
                     }
                 }
@@ -3006,8 +3019,11 @@ void AnimationSystem::ApplySpringBones(State& state, const AnimatorComponent& an
     // 固定タイムステップでシミュレーションする。
     constexpr float kStep = 1.0f / 60.0f;
     constexpr float kGravity = -9.8f;
+    // 蓄積分を消化できる上限にする（蓄積上限1秒＝60ステップに対応）。
+    // 上限が小さいと時間倍率やヒッチでスプリングだけ遅れてしまう。
+    constexpr int kMaxSpringSteps = 60;
     int steps = static_cast<int>(runtime.accumulator / kStep);
-    steps = std::min(steps, 4);
+    steps = std::min(steps, kMaxSpringSteps);
     runtime.accumulator -= static_cast<float>(steps) * kStep;
     if (runtime.accumulator >= kStep) {
         runtime.accumulator = 0.0f; // 消化しきれない分は捨てて暴走を防ぐ

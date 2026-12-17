@@ -122,6 +122,8 @@ void PlayerApp::Update(float deltaTime) {
             m_engine->GetAudio().PlaySceneSources(m_scene);
             m_scriptSystem.Start(m_scene, &m_engine->GetInput());
         }
+        // 遷移を消費したフレームは残りステップを実行しない。
+        m_engine->StopRemainingStepsThisFrame();
     }
 }
 

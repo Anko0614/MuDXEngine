@@ -82,6 +82,12 @@ public:
     // マウス移動や、前シーンで押されたキー）が新しいシーンへ混入しないようにする。
     // 押されている状態（IsKeyDown）は保持する。
     void ClearStepState();
+    // エディタのUI操作（一時停止・コマ送り・再開ボタン等）の直後に呼ぶ。
+    // そのクリックのマウス押下状態・ステップ用エッジ・ステップ用移動量が
+    // スクリプトへ漏れないよう、物理的に離されるまでマウス入力を抑止する。
+    // フレーム単位の判定（IsMouseButtonPressed 等、エディタ自身の操作用）は
+    // 抑止しない。マウスが既に離れている場合は蓄積分の破棄だけを行う。
+    void SuppressMouseUntilRelease();
 
     bool IsKeyDown(Key key) const;
     bool IsKeyPressed(Key key) const;
@@ -143,6 +149,9 @@ private:
     Core::Vec2 m_stepMouseDelta{}; // ステップ用（持ち越しあり、消費でゼロになる）
     float m_pendingWheel = 0.0f;
     float m_frameWheel = 0.0f;
+    // UI操作のクリックをスクリプトへ漏らさないためのマウス抑止中か。
+    // 全マウスボタンが物理的に離された時点で解除される。
+    bool m_mouseSuppressed = false;
 };
 
 } // namespace MuDX::Platform
