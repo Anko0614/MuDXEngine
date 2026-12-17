@@ -123,6 +123,7 @@ enum class DialogKind {
     Font,
     Audio,
     Motion,
+    Prefab,
 };
 
 std::wstring ShowFileDialog(HWND owner, bool saveDialog, DialogKind kind,
@@ -192,6 +193,13 @@ std::wstring ShowFileDialog(HWND owner, bool saveDialog, DialogKind kind,
             {L"All Files (*.*)", L"*.*"},
         };
         dialog->SetFileTypes(static_cast<UINT>(std::size(filters)), filters);
+    } else if (kind == DialogKind::Prefab) {
+        const COMDLG_FILTERSPEC filters[] = {
+            {L"MuDX Prefab (*.prefab.json)", L"*.prefab.json"},
+            {L"All Files (*.*)", L"*.*"},
+        };
+        dialog->SetFileTypes(static_cast<UINT>(std::size(filters)), filters);
+        dialog->SetDefaultExtension(L"prefab.json");
     } else if (kind == DialogKind::Asset) {
         const COMDLG_FILTERSPEC filters[] = {
             {L"Assets (*.png;*.jpg;*.jpeg;*.bmp;*.obj;*.fbx;*.cs)",
@@ -274,6 +282,10 @@ bool IsScenePath(const std::string& path) {
     return ClassifyAssetPath(path) == AssetKind::Scene;
 }
 
+bool IsPrefabPath(const std::string& path) {
+    return ClassifyAssetPath(path) == AssetKind::Prefab;
+}
+
 // Projectパネルで種類ラベルに使う色。
 ImVec4 AssetKindColor(AssetKind kind) {
     switch (kind) {
@@ -282,15 +294,17 @@ ImVec4 AssetKindColor(AssetKind kind) {
     case AssetKind::Script: return {1.00f, 0.85f, 0.45f, 1.0f};
     case AssetKind::Audio: return {1.00f, 0.60f, 0.85f, 1.0f};
     case AssetKind::Font: return {0.80f, 0.70f, 1.00f, 1.0f};
+    case AssetKind::Prefab: return {0.45f, 0.95f, 0.85f, 1.0f};
     case AssetKind::Scene: return {1.00f, 0.70f, 0.40f, 1.0f};
     case AssetKind::Other: return {0.70f, 0.70f, 0.70f, 1.0f};
     }
     return {0.70f, 0.70f, 0.70f, 1.0f};
 }
 
-// サムネイルを生成する種類か（画像・モデル・フォント）。
+// サムネイルを生成する種類か（画像・モデル・フォント・モデルを持つプレハブ）。
 bool AssetHasThumbnail(AssetKind kind) {
-    return kind == AssetKind::Model || kind == AssetKind::Texture || kind == AssetKind::Font;
+    return kind == AssetKind::Model || kind == AssetKind::Texture || kind == AssetKind::Font ||
+           kind == AssetKind::Prefab;
 }
 
 // ファイルの更新情報（サムネイルの鮮度判定用）を取得する。
@@ -1506,7 +1520,213 @@ void EditorScene::CreateEntityFromAsset(const std::string& relativePath) {
     }
 }
 
+bool EditorScene::LoadPrefabText(const std::string& relativePath, std::string& outText) {
+    namespace fs = std::filesystem;
+    const fs::path fullPath = fs::path(GetProjectDirectory()) /
+                              fs::path(std::u8string(relativePath.begin(), relativePath.end()));
+    return ReadTextFile(fullPath.wstring(), outText);
+}
+
+Engine::Scene::PrefabLoader EditorScene::MakePrefabLoader() {
+    return [this](const std::string& prefabPath, std::string& outJsonText) {
+        return LoadPrefabText(prefabPath, outJsonText);
+    };
+}
+
+void EditorScene::InstantiatePrefabAsset(const std::string& relativePath, std::uint32_t parentId,
+                                         const Core::Vec3* worldPosition) {
+    if (m_playing) {
+        return;
+    }
+    std::string prefabJson;
+    if (!LoadPrefabText(relativePath, prefabJson)) {
+        ShowResult("Instantiate Prefab Failed", "Could not read the prefab file:\n" + relativePath);
+        return;
+    }
+    const std::uint32_t newId =
+        m_scene.InstantiatePrefab(prefabJson, relativePath, parentId, MakePrefabLoader());
+    if (newId == 0) {
+        ShowResult("Instantiate Prefab Failed",
+                   "Could not instantiate the prefab (see Console for details):\n" + relativePath);
+        return;
+    }
+    if (worldPosition) {
+        if (Engine::Entity* placed = m_scene.FindEntity(newId)) {
+            m_scene.SetWorldPosition(*placed, *worldPosition);
+        }
+    }
+    SetSingleSelection(newId);
+    m_selectionAnchorId = newId;
+    Core::LogInfo("Editor: prefab instantiated");
+}
+
+void EditorScene::CreatePrefabsFromSelection() {
+    if (m_playing) {
+        return;
+    }
+    namespace fs = std::filesystem;
+    const std::vector<std::uint32_t> roots = SelectionRoots();
+    if (roots.empty()) {
+        return;
+    }
+    const fs::path projectDir(GetProjectDirectory());
+    std::error_code error;
+    fs::create_directories(projectDir / L"assets", error);
+
+    // 保存先をプロジェクト基準の相対パスへ変換する（外側なら失敗）。
+    const auto toRelativePath = [&](const fs::path& fullPath, std::string& outRelative) {
+        const fs::path relative = fs::relative(fullPath, projectDir, error);
+        if (error || relative.empty() || relative.native().rfind(L"..", 0) == 0) {
+            return false;
+        }
+        outRelative = WideToUtf8(relative.generic_wstring());
+        return true;
+    };
+    // プレハブ1件を保存してリンクする。
+    const auto saveOne = [&](std::uint32_t rootId, const fs::path& destination) {
+        const std::string prefabJson = m_scene.SerializePrefab(rootId);
+        if (prefabJson.empty() || !WriteTextFile(destination.wstring(), prefabJson)) {
+            return false;
+        }
+        std::string relativePath;
+        if (!toRelativePath(destination, relativePath)) {
+            return false;
+        }
+        if (Engine::Entity* entity = m_scene.FindEntity(rootId)) {
+            entity->prefabPath = relativePath;
+        }
+        return true;
+    };
+
+    if (roots.size() == 1) {
+        const Engine::Entity* entity = m_scene.FindEntity(roots[0]);
+        if (!entity) {
+            return;
+        }
+        const std::wstring defaultName = SanitizeFileName(entity->name) + L".prefab.json";
+        std::wstring chosen =
+            ShowFileDialog(m_engine->GetWindow().GetHandle(), true, DialogKind::Prefab,
+                           defaultName);
+        if (chosen.empty()) {
+            return;
+        }
+        fs::path destination(chosen);
+        if (!AssetPathHasExtension(WideToUtf8(destination.generic_wstring()), ".prefab.json")) {
+            destination += L".prefab.json";
+        }
+        if (!saveOne(roots[0], destination)) {
+            ShowResult("Create Prefab Failed",
+                       "Could not save the prefab inside the project folder.");
+            return;
+        }
+        Core::LogInfo("Editor: prefab created");
+        return;
+    }
+
+    // 複数選択時はダイアログを繰り返さず、assets/ 配下へ名前で直接保存する。
+    int savedCount = 0;
+    for (std::uint32_t rootId : roots) {
+        const Engine::Entity* entity = m_scene.FindEntity(rootId);
+        if (!entity) {
+            continue;
+        }
+        fs::path destination =
+            projectDir / L"assets" / (SanitizeFileName(entity->name) + L".prefab.json");
+        for (int suffix = 1; fs::exists(destination); ++suffix) {
+            destination = projectDir / L"assets" /
+                          (SanitizeFileName(entity->name) + L"_" + std::to_wstring(suffix) +
+                           L".prefab.json");
+        }
+        if (saveOne(rootId, destination)) {
+            ++savedCount;
+        }
+    }
+    ShowResult("Create Prefabs",
+               std::to_string(savedCount) + " prefab(s) saved under assets/.");
+    Core::LogInfo("Editor: prefabs created");
+}
+
+void EditorScene::ExecutePendingPrefabAction() {
+    const PrefabAction action = m_pendingPrefabAction;
+    const std::uint32_t rootId = m_pendingPrefabRootId;
+    m_pendingPrefabAction = PrefabAction::None;
+    m_pendingPrefabRootId = 0;
+    if (action == PrefabAction::None || m_playing) {
+        return;
+    }
+    const Engine::Entity* root = m_scene.FindEntity(rootId);
+    if (!root || root->prefabPath.empty()) {
+        return;
+    }
+    const std::string prefabPath = root->prefabPath;
+
+    if (action == PrefabAction::Unpack) {
+        m_scene.UnpackPrefabInstance(rootId);
+        Core::LogInfo("Editor: prefab unpacked");
+        return;
+    }
+    if (action == PrefabAction::Revert) {
+        std::string prefabJson;
+        if (!LoadPrefabText(prefabPath, prefabJson)) {
+            ShowResult("Revert Prefab Failed", "Could not read the prefab file:\n" + prefabPath);
+            return;
+        }
+        const std::uint32_t newId =
+            m_scene.ReplacePrefabInstance(rootId, prefabJson, MakePrefabLoader());
+        if (newId == 0) {
+            ShowResult("Revert Prefab Failed",
+                       "Could not revert the prefab (see Console for details).");
+            return;
+        }
+        SetSingleSelection(newId);
+        m_selectionAnchorId = newId;
+        Core::LogInfo("Editor: prefab reverted");
+        return;
+    }
+    // Apply: インスタンスの内容でプレハブファイルを上書きし、他のインスタンスを追随させる。
+    // ファイルの変更はUndo対象外（シーン側の追随だけがUndoで戻る）。
+    const std::string prefabJson = m_scene.SerializePrefab(rootId);
+    namespace fs = std::filesystem;
+    const fs::path fullPath = fs::path(GetProjectDirectory()) /
+                              fs::path(std::u8string(prefabPath.begin(), prefabPath.end()));
+    if (prefabJson.empty() || !WriteTextFile(fullPath.wstring(), prefabJson)) {
+        ShowResult("Apply Prefab Failed", "Could not write the prefab file:\n" + prefabPath);
+        return;
+    }
+    // 追随対象は外側のインスタンスから処理する（内側は外側の置換で作り直されるため）。
+    std::vector<std::uint32_t> followers;
+    for (const Engine::Entity& entity : m_scene.GetEntities()) {
+        if (entity.id != rootId && entity.prefabPath == prefabPath) {
+            followers.push_back(entity.id);
+        }
+    }
+    const auto depthOf = [this](std::uint32_t id) {
+        int depth = 0;
+        std::vector<std::uint32_t> visited;
+        const Engine::Entity* current = m_scene.FindEntity(id);
+        while (current && current->parentId != 0 &&
+               std::find(visited.begin(), visited.end(), current->id) == visited.end()) {
+            visited.push_back(current->id);
+            ++depth;
+            current = m_scene.FindEntity(current->parentId);
+        }
+        return depth;
+    };
+    std::sort(followers.begin(), followers.end(),
+              [&](std::uint32_t a, std::uint32_t b) { return depthOf(a) < depthOf(b); });
+    for (std::uint32_t followerId : followers) {
+        // 外側の置換で消えたIDは FindEntity で弾かれる。
+        m_scene.ReplacePrefabInstance(followerId, prefabJson, MakePrefabLoader());
+    }
+    Core::LogInfo("Editor: prefab applied");
+}
+
 void EditorScene::ApplyAssetDrop(const std::string& relativePath, bool createEntity) {
+    // プレハブのドロップは配置する（適用先の概念がないため常に配置）。
+    if (IsPrefabPath(relativePath)) {
+        InstantiatePrefabAsset(relativePath, 0);
+        return;
+    }
     // シーンファイルのドロップは、そのシーンを開く。
     if (IsScenePath(relativePath)) {
         if (!m_playing) {
@@ -1972,7 +2192,18 @@ void EditorScene::DrawHierarchyNode(Engine::Entity& entity, const HierarchyFilte
         ImGui::SetNextItemOpen(m_hierarchyOpenIds.find(entity.id) != m_hierarchyOpenIds.end(),
                                ImGuiCond_Always);
     }
+    // プレハブインスタンスのルートは名前を青緑色にして見分けられるようにする。
+    const bool isPrefabRoot = !entity.prefabPath.empty();
+    if (isPrefabRoot) {
+        ImGui::PushStyleColor(ImGuiCol_Text, AssetKindColor(AssetKind::Prefab));
+    }
     const bool open = ImGui::TreeNodeEx(entity.name.c_str(), flags);
+    if (isPrefabRoot) {
+        ImGui::PopStyleColor();
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Prefab: %s", entity.prefabPath.c_str());
+        }
+    }
     if (!filter.filtering && ImGui::IsItemToggledOpen()) {
         if (open) {
             m_hierarchyOpenIds.insert(entity.id);
@@ -2010,11 +2241,26 @@ void EditorScene::DrawHierarchyNode(Engine::Entity& entity, const HierarchyFilte
         if (ImGui::MenuItem("Duplicate")) {
             m_pendingDuplicateIds = SelectionRoots();
         }
+        if (ImGui::MenuItem("Create Prefab")) {
+            m_pendingCreatePrefab = true;
+        }
         if (ImGui::MenuItem("Delete")) {
             m_pendingDeleteIds = SelectionRoots();
         }
         ImGui::EndDisabled();
         ImGui::EndPopup();
+    }
+    // プレハブをエンティティへドロップすると、その子として配置する。
+    if (ImGui::BeginDragDropTarget()) {
+        if (const ImGuiPayload* payload = ImGui::AcceptDragDropPayload("MUDX_ASSET")) {
+            const std::string dropped(static_cast<const char*>(payload->Data),
+                                      static_cast<std::size_t>(payload->DataSize - 1));
+            if (IsPrefabPath(dropped)) {
+                m_pendingInstantiatePrefabPath = dropped;
+                m_pendingInstantiatePrefabParent = entity.id;
+            }
+        }
+        ImGui::EndDragDropTarget();
     }
     if (open) {
         for (Engine::Entity& child : m_scene.GetEntities()) {
@@ -2155,6 +2401,15 @@ void EditorScene::DrawCreateEntityMenuItems(std::uint32_t parentId) {
 }
 
 void EditorScene::ExecutePendingHierarchyAction() {
+    if (!m_pendingInstantiatePrefabPath.empty()) {
+        InstantiatePrefabAsset(m_pendingInstantiatePrefabPath, m_pendingInstantiatePrefabParent);
+        m_pendingInstantiatePrefabPath.clear();
+        m_pendingInstantiatePrefabParent = 0;
+    }
+    if (m_pendingCreatePrefab) {
+        m_pendingCreatePrefab = false;
+        CreatePrefabsFromSelection();
+    }
     if (!m_pendingDeleteIds.empty()) {
         for (std::uint32_t id : m_pendingDeleteIds) {
             m_scene.DestroyEntity(id);
@@ -2490,13 +2745,20 @@ void EditorScene::HandleAssetItemInteraction(const AssetTreeNode& node) {
     }
     if (ImGui::BeginPopupContextItem("AssetContext")) {
         m_selectedAssetPath = node.path;
-        if (ImGui::MenuItem("Apply")) {
-            m_pendingAssetPath = node.path;
-            m_pendingAssetCreate = false;
-        }
-        if (ImGui::MenuItem("Create Entity")) {
-            m_pendingAssetPath = node.path;
-            m_pendingAssetCreate = true;
+        if (node.kind == AssetKind::Prefab) {
+            if (ImGui::MenuItem("Instantiate")) {
+                m_pendingAssetPath = node.path;
+                m_pendingAssetCreate = true;
+            }
+        } else {
+            if (ImGui::MenuItem("Apply")) {
+                m_pendingAssetPath = node.path;
+                m_pendingAssetCreate = false;
+            }
+            if (ImGui::MenuItem("Create Entity")) {
+                m_pendingAssetPath = node.path;
+                m_pendingAssetCreate = true;
+            }
         }
         ImGui::EndPopup();
     }
@@ -2653,9 +2915,10 @@ void EditorScene::ProcessThumbnailQueue() {
             succeeded) {
             m_thumbnails[request->path] = std::move(thumbnail);
         }
-        if (ClassifyAssetPath(request->path) == AssetKind::Model) {
+        const AssetKind generatedKind = ClassifyAssetPath(request->path);
+        if (generatedKind == AssetKind::Model || generatedKind == AssetKind::Prefab) {
             generatedModel = true;
-            break; // モデル生成は重いため1フレームに1件まで
+            break; // モデル生成は重いため1フレームに1件まで（プレハブのモデル描画も含む）
         }
     }
     if (generatedModel) {
@@ -2701,6 +2964,40 @@ bool EditorScene::GenerateThumbnail(const std::string& relativePath, AssetThumbn
         out.height = kThumbnailTextureSize;
         out.hasAlpha = false;
         return true;
+    }
+    if (kind == AssetKind::Prefab) {
+        // モデルを持つプレハブは、そのモデルのプレビューをサムネイルにする。
+        // モデルが無いプレハブ（プリミティブ等）は種類バッジ表示に任せる。
+        std::string prefabJson;
+        if (!LoadPrefabText(relativePath, prefabJson)) {
+            return false;
+        }
+        Engine::Scene prefabScene;
+        if (!prefabScene.Deserialize(prefabJson)) {
+            return false;
+        }
+        std::string modelPath;
+        for (const Engine::Entity& entity : prefabScene.GetEntities()) {
+            if (entity.meshRenderer && !entity.meshRenderer->modelPath.empty()) {
+                modelPath = entity.meshRenderer->modelPath;
+                break;
+            }
+        }
+        if (modelPath.empty()) {
+            return false;
+        }
+        if (!graphics.CreateRenderTarget(out.modelTarget, kThumbnailTextureSize,
+                                         kThumbnailTextureSize)) {
+            return false;
+        }
+        if (!m_sceneRenderer.RenderModelThumbnail(modelPath, out.modelTarget)) {
+            return false;
+        }
+        out.useModelTarget = true;
+        out.width = kThumbnailTextureSize;
+        out.height = kThumbnailTextureSize;
+        out.hasAlpha = false;
+        return out.modelTarget.shaderResourceView != nullptr;
     }
     if (kind == AssetKind::Model) {
         if (!graphics.CreateRenderTarget(out.modelTarget, kThumbnailTextureSize,
@@ -2857,6 +3154,39 @@ void EditorScene::DrawInspectorPanel() {
             ImGui::PopID();
         }
         ImGui::EndCombo();
+    }
+
+    // プレハブ欄（インスタンス選択時のみ）。
+    if (const std::uint32_t prefabRootId = m_scene.FindPrefabInstanceRoot(entity->id)) {
+        bool removePrefab = false; // プレハブ欄は外せないため使わない
+        if (DrawInspectorSection(InspectorSection::Prefab, "Prefab", false, removePrefab)) {
+            const Engine::Entity* prefabRoot = m_scene.FindEntity(prefabRootId);
+            ImGui::TextDisabled("%s", prefabRoot ? prefabRoot->prefabPath.c_str() : "");
+            if (prefabRootId != entity->id) {
+                ImGui::TextDisabled("Part of a prefab instance.");
+                if (ImGui::Button("Select Instance Root")) {
+                    SetSingleSelection(prefabRootId);
+                    m_selectionAnchorId = prefabRootId;
+                }
+            } else {
+                // 個別の上書きは保持しない方式のため、Applyで全インスタンスが揃う。
+                ImGui::TextDisabled("Apply overwrites the prefab and updates all instances.");
+                if (ImGui::Button("Apply")) {
+                    m_pendingPrefabAction = PrefabAction::Apply;
+                    m_pendingPrefabRootId = prefabRootId;
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("Revert")) {
+                    m_pendingPrefabAction = PrefabAction::Revert;
+                    m_pendingPrefabRootId = prefabRootId;
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("Unpack")) {
+                    m_pendingPrefabAction = PrefabAction::Unpack;
+                    m_pendingPrefabRootId = prefabRootId;
+                }
+            }
+        }
     }
 
     // コンポーネント欄の全開閉。
@@ -4105,6 +4435,8 @@ void EditorScene::DrawInspectorPanel() {
     }
 
     ImGui::End();
+    // プレハブ操作は描画後に実行する（描画中のエンティティ差し替えを避けるため）。
+    ExecutePendingPrefabAction();
 }
 
 void EditorScene::DrawConsolePanel() {
@@ -4330,6 +4662,50 @@ void EditorScene::DrawViewportPanel() {
     if (m_viewportTarget.shaderResourceView && avail.x > 0.0f && avail.y > 0.0f) {
         ImGui::Image(reinterpret_cast<ImTextureID>(m_viewportTarget.shaderResourceView.Get()),
                      avail);
+        // プレハブをViewportへドロップすると、ドロップ位置へ配置する。
+        if (!m_playing && ImGui::BeginDragDropTarget()) {
+            if (const ImGuiPayload* payload = ImGui::AcceptDragDropPayload("MUDX_ASSET")) {
+                const std::string dropped(static_cast<const char*>(payload->Data),
+                                          static_cast<std::size_t>(payload->DataSize - 1));
+                if (IsPrefabPath(dropped)) {
+                    // ピッキングと同じレイでドロップ位置を求める
+                    // （コライダへのヒット優先、無ければ y=0 平面）。
+                    const ImVec2 mousePos = ImGui::GetMousePos();
+                    const float ndcX = ((mousePos.x - imagePos.x) / avail.x) * 2.0f - 1.0f;
+                    const float ndcY = 1.0f - ((mousePos.y - imagePos.y) / avail.y) * 2.0f;
+                    const float aspect = avail.x / avail.y;
+                    Core::Vec3 origin;
+                    Core::Vec3 rayDir;
+                    if (m_viewport2D) {
+                        const float halfWidth = m_orthoHalfHeight * aspect;
+                        origin = {m_camera2DCenter.x + ndcX * halfWidth,
+                                  m_camera2DCenter.y + ndcY * m_orthoHalfHeight, 0.0f};
+                        rayDir = {0.0f, 0.0f, 1.0f};
+                    } else {
+                        const float tanHalf = std::tan(kEditorFovY * 0.5f);
+                        origin = m_editorCamera.GetPosition();
+                        const Core::Vec3 forward = m_editorCamera.GetForward();
+                        const Core::Vec3 right = m_editorCamera.GetRight();
+                        const Core::Vec3 up = Core::Vec3Cross(forward, right);
+                        rayDir = (forward + right * (ndcX * tanHalf * aspect) +
+                                  up * (ndcY * tanHalf))
+                                     .Normalized();
+                    }
+                    Core::Vec3 dropPosition = origin;
+                    Engine::RaycastHit hit;
+                    if (m_scene.Raycast(origin, rayDir, 1e9f, 0, hit)) {
+                        dropPosition = hit.point;
+                    } else if (std::abs(rayDir.y) > 1e-6f) {
+                        const float t = -origin.y / rayDir.y;
+                        if (t > 0.0f) {
+                            dropPosition = origin + rayDir * t;
+                        }
+                    }
+                    InstantiatePrefabAsset(dropped, 0, &dropPosition);
+                }
+            }
+            ImGui::EndDragDropTarget();
+        }
     } else {
         ImGui::TextDisabled("Viewport is not available.");
     }

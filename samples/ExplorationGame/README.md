@@ -39,10 +39,12 @@ MuDXEngineの機能で作った3D探索ゲームのサンプルプロジェク�
 - テキスト描画（スコア・メッセージ表示）
 - パーティクル（クリスタル取得エフェクト、ゴールの光）
 - オーディオ（BGM、効果音）
+- プレハブ（クリスタル5個は `assets/Crystal.prefab.json` のインスタンス）
 
 ## 構成
 
 - `project.json`: プロジェクト設定（開始シーンはタイトル）
 - `scenes/title.json` / `scenes/field.json` / `scenes/clear.json`
 - `assets/*.cs`: ゲームのスクリプト
+- `assets/Crystal.prefab.json`: クリスタルのプレハブ（フィールドの5個はこのインスタンス）
 - `make_sounds.py`: 効果音・BGMの生成スクリプト
