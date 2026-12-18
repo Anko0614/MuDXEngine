@@ -83,6 +83,9 @@ public:
     // resolved=false の参照を返す）。空パスは false。
     bool GetTextureStatsInfo(const std::string& relativePath, bool modelTexture,
                              MeshTextureStatsRef& out);
+    // スカイボックス用パノラマ画像の統計情報を取得する（縮小読み込みした
+    // 実テクスチャの寸法を返す）。参照を返せた場合は true。空パスは false。
+    bool GetSkyTextureStatsInfo(const std::string& relativePath, MeshTextureStatsRef& out);
     // フォントのグリフアトラスの統計情報を取得する（空パスはOS標準フォント）。
     // 参照を返せた場合は true（読み込み失敗でも resolved=false の参照を返す）。
     bool GetFontStatsInfo(const std::string& fontPath, MeshTextureStatsRef& out);
@@ -255,6 +258,10 @@ private:
     Graphics::Texture& GetTexture(const std::string& relativePath);
     // モデル用テクスチャを取得する（sRGBとして読む。キャッシュ付き）。
     Graphics::Texture& GetModelTexture(const std::string& relativePath);
+    // スカイボックス用パノラマ画像を取得する。巨大画像の同期デコードで
+    // 固まらないよう長辺を制限して縮小読み込みし、パスごとに1枚だけ保持する。
+    // 読み込めない場合は nullptr（同じパスでは再試行しない）。
+    Graphics::Texture* GetSkyTexture(const std::string& relativePath);
     // 相対パスのOBJモデルを取得する（キャッシュ付き）。失敗時は立方体。
     Mesh& GetModelMesh(const std::string& relativePath);
     std::wstring ResolveAssetPath(const std::string& relativePath) const;
@@ -354,6 +361,11 @@ private:
     std::map<std::string, Graphics::Texture> m_modelTextureCache; // sRGBで読んだモデル用
     std::map<std::string, Mesh> m_modelCache;
     std::set<std::string> m_failedAssets; // 読み込み失敗済み（再試行とログ連発を防ぐ）
+    // スカイボックス用パノラマ画像（縮小読み込み済み。パスが変わったら読み直す）。
+    Graphics::Texture m_skyTexture;
+    std::string m_skyTexturePath;
+    bool m_skyTextureReady = false;
+    bool m_skyTextureFailed = false;
 };
 
 } // namespace MuDX::Engine

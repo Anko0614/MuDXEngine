@@ -65,10 +65,16 @@ struct SceneStats {
 // エンティティのメッシュ情報を解決する（MeshRendererが無い場合は false）。
 using SceneStatsMeshResolver =
     std::function<bool(const Engine::Entity&, Engine::MeshStatsInfo&)>;
-// テクスチャパスの情報を解決する（modelTexture はモデル用sRGBキャッシュ側か）。
+// テクスチャの読み込み経路の種別（キャッシュと読み込み方法が異なる）。
+enum class SceneStatsTextureKind {
+    Linear, // スプライト等の2Dテクスチャ
+    Model,  // モデル用sRGBテクスチャ
+    Sky,    // スカイボックス用パノラマ画像（縮小読み込み）
+};
+// テクスチャパスの情報を解決する。
 // 参照を返せた場合は true（読み込み失敗でも resolved=false の参照を返す）。
 using SceneStatsTextureResolver = std::function<bool(
-    const std::string& path, bool modelTexture, Engine::MeshTextureStatsRef&)>;
+    const std::string& path, SceneStatsTextureKind kind, Engine::MeshTextureStatsRef&)>;
 // フォントのグリフアトラスの情報を解決する（空パスはOS標準フォント）。
 // 参照を返せた場合は true（読み込み失敗でも resolved=false の参照を返す）。
 using SceneStatsFontResolver =
@@ -146,20 +152,20 @@ inline SceneStats ComputeSceneStats(const Engine::Scene& scene,
             it->second = ref; // 解決できた情報で上書きする
         }
     };
-    const auto addTexturePath = [&](const std::string& path, bool modelTexture) {
+    const auto addTexturePath = [&](const std::string& path, SceneStatsTextureKind kind) {
         if (path.empty() || !textureResolver) {
             return;
         }
         Engine::MeshTextureStatsRef ref;
-        if (textureResolver(path, modelTexture, ref)) {
+        if (textureResolver(path, kind, ref)) {
             addTextureRef(ref);
         }
     };
 
     std::vector<SceneStatsHeavyEntity> heavy;
-    // スカイボックスのパノラマ画像（sRGBキャッシュ側で読まれる）。
+    // スカイボックスのパノラマ画像（縮小読み込みした実テクスチャで数える）。
     if (scene.sky.enabled && scene.sky.useTexture) {
-        addTexturePath(scene.sky.texturePath, true);
+        addTexturePath(scene.sky.texturePath, SceneStatsTextureKind::Sky);
     }
     for (const Engine::Entity& entity : scene.GetEntities()) {
         ++stats.entityCount;
@@ -171,7 +177,7 @@ inline SceneStats ComputeSceneStats(const Engine::Scene& scene,
         }
         if (entity.spriteRenderer) {
             ++spriteRendererCount;
-            addTexturePath(entity.spriteRenderer->texturePath, false);
+            addTexturePath(entity.spriteRenderer->texturePath, SceneStatsTextureKind::Linear);
         }
         if (entity.textRenderer) {
             ++textRendererCount;
@@ -207,14 +213,14 @@ inline SceneStats ComputeSceneStats(const Engine::Scene& scene,
         }
         if (entity.particleEmitter) {
             ++stats.particleEmitterCount;
-            addTexturePath(entity.particleEmitter->texturePath, false);
+            addTexturePath(entity.particleEmitter->texturePath, SceneStatsTextureKind::Linear);
         }
         if (entity.animator) {
             ++animatorCount;
         }
         if (entity.uiElement) {
             ++uiElementCount;
-            addTexturePath(entity.uiElement->texturePath, false);
+            addTexturePath(entity.uiElement->texturePath, SceneStatsTextureKind::Linear);
             // フォントアトラスは文字がある場合にだけ確保されるため、
             // 空テキストの要素では数えない（TextRendererと同じ扱い）。
             if (fontResolver && !entity.uiElement->text.empty()) {

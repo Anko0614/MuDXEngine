@@ -107,6 +107,14 @@ bool DecodeWithWic(ID3D11Device* device, Texture& texture, bool srgb,
                         UINT frameWidth = 0;
                         UINT frameHeight = 0;
                         hr = frame->GetSize(&frameWidth, &frameHeight);
+                        // 元画像が異常に巨大な場合は、縮小デコードでも
+                        // コーデック側の確保が膨らむため読み込まない。
+                        if (SUCCEEDED(hr) &&
+                            static_cast<std::uint64_t>(frameWidth) * frameHeight >
+                                (1ull << 30)) {
+                            Core::LogError("WIC image size is not supported");
+                            hr = E_FAIL;
+                        }
                         if (SUCCEEDED(hr)) {
                             const Core::ThumbnailSize target = Core::ComputeThumbnailDimensions(
                                 frameWidth, frameHeight, maxDimension);
