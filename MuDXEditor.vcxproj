@@ -132,7 +132,10 @@
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="src\Editor\EditorMain.cpp" />
-    <ClCompile Include="src\Editor\EditorScene.cpp" />
+    <ClCompile Include="src\Editor\EditorScene.cpp">
+      <!-- ファイルが大きくオブジェクト形式のセクション数上限（C1128）を超えるため /bigobj を付ける -->
+      <AdditionalOptions>/bigobj %(AdditionalOptions)</AdditionalOptions>
+    </ClCompile>
     <ClCompile Include="third_party\imguizmo\ImGuizmo.cpp">
       <WarningLevel>TurnOffAllWarnings</WarningLevel>
     </ClCompile>
