@@ -70,6 +70,7 @@ cbuffer Scene : register(b0)
     float4 ambientParams;  // x: 半球環境光の強さ、y: リムライトの強さ
     float4 morphWeights[128];
     float4 postParams; // x: HDR出力（1でリニア色のまま出す）
+    float4 iblParams;  // x: IBL有効、y: IBLの強さ、z: 鏡面用マップの最大ミップ
 };
 
 Texture2D meshTexture : register(t0);
@@ -79,6 +80,10 @@ SamplerComparisonState shadowSampler : register(s1);
 Texture2D normalTexture : register(t6);
 Texture2D roughnessTexture : register(t7);
 Texture2D metallicTexture : register(t8);
+// スカイから生成した環境マップ（IBL用）。
+TextureCube irradianceMap : register(t9);
+TextureCube prefilteredMap : register(t10);
+SamplerState iblSampler : register(s2);
 
 // sRGB（表示用）からリニアへ変換する。拡散テクスチャはsRGBビューで読むため
 // ハードウェア変換済みであり、ここでは色定数（頂点色・ティント・ライト色）へ使う。
@@ -299,14 +304,30 @@ float4 PSMain(VSOutput input, bool isFrontFace : SV_IsFrontFace) : SV_TARGET
     float3 lightLinear = SrgbToLinear(lightColor.rgb) * lightDirection.w;
     float3 specular = GgxSpecular(normal, lightDir, viewDir, roughness, metallic, albedo, ndl);
     float3 direct = lightLinear * (albedo * ndl * (1.0f - metallic) + specular) * shadowFactor;
-    // 半球環境光（空と地面の色を法線の上下で混ぜる）。
-    float3 skyColor = float3(0.50f, 0.58f, 0.72f);
-    float3 groundColor = float3(0.28f, 0.22f, 0.18f);
-    float3 ambientLight = lerp(groundColor, skyColor, normal.y * 0.5f + 0.5f) *
-                          ambientParams.x * 0.6f;
     float3 f0 = 0.04f * (1.0f - metallic) + albedo * metallic;
-    float3 ambient = albedo * ambientLight * (1.0f - metallic * 0.7f) +
-                     f0 * ambientLight * (1.0f - roughness) * 0.5f;
+    float3 ambient;
+    if (iblParams.x > 0.5f) {
+        // IBL: 空から生成した環境マップで照らす（IblMath.h の
+        // ComputeAmbientIbl と同じ式）。拡散は法線方向の放射照度、
+        // 鏡面は反射方向を粗さに応じたミップで読む。
+        float3 irradiance = irradianceMap.Sample(iblSampler, normal).rgb;
+        float ndv = saturate(dot(normal, viewDir));
+        float3 reflectDir = reflect(-viewDir, normal);
+        float3 envSpecular = prefilteredMap.SampleLevel(iblSampler, reflectDir,
+                                                        roughness * iblParams.z).rgb;
+        float3 fresnel = f0 + (1.0f - f0) * pow(1.0f - ndv, 5.0f);
+        float3 diffuseIbl = albedo * irradiance * (1.0f - metallic);
+        float3 specularIbl = envSpecular * fresnel * (1.0f - roughness * 0.35f);
+        ambient = (diffuseIbl + specularIbl) * ambientParams.x * iblParams.y;
+    } else {
+        // 従来の半球環境光（固定の空と地面の色を法線の上下で混ぜる）。
+        float3 skyColor = float3(0.50f, 0.58f, 0.72f);
+        float3 groundColor = float3(0.28f, 0.22f, 0.18f);
+        float3 ambientLight = lerp(groundColor, skyColor, normal.y * 0.5f + 0.5f) *
+                              ambientParams.x * 0.6f;
+        ambient = albedo * ambientLight * (1.0f - metallic * 0.7f) +
+                  f0 * ambientLight * (1.0f - roughness) * 0.5f;
+    }
     // リムライト: 輪郭を光の側で際立たせる。
     float rim = pow(1.0f - saturate(dot(normal, viewDir)), 3.0f) * ndl * ambientParams.y;
     float3 color = direct + ambient + lightLinear * rim;
@@ -965,9 +986,9 @@ struct SavedRenderState {
     Microsoft::WRL::ComPtr<ID3D11PixelShader> pixelShader;
     Microsoft::WRL::ComPtr<ID3D11Buffer> vertexConstantBuffer;
     Microsoft::WRL::ComPtr<ID3D11Buffer> pixelConstantBuffer;
-    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> pixelViews[9];
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> pixelViews[11];
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> vertexViews[5];
-    Microsoft::WRL::ComPtr<ID3D11SamplerState> pixelSamplers[2];
+    Microsoft::WRL::ComPtr<ID3D11SamplerState> pixelSamplers[3];
 
     void Save(ID3D11DeviceContext* context) {
         context->OMGetRenderTargets(1, renderTarget.GetAddressOf(), depthStencil.GetAddressOf());
@@ -987,9 +1008,9 @@ struct SavedRenderState {
         context->PSGetShader(pixelShader.GetAddressOf(), nullptr, nullptr);
         context->VSGetConstantBuffers(0, 1, vertexConstantBuffer.GetAddressOf());
         context->PSGetConstantBuffers(0, 1, pixelConstantBuffer.GetAddressOf());
-        ID3D11ShaderResourceView* rawPixelViews[9] = {};
-        context->PSGetShaderResources(0, 9, rawPixelViews);
-        for (int i = 0; i < 9; ++i) {
+        ID3D11ShaderResourceView* rawPixelViews[11] = {};
+        context->PSGetShaderResources(0, 11, rawPixelViews);
+        for (int i = 0; i < 11; ++i) {
             pixelViews[i].Attach(rawPixelViews[i]);
         }
         ID3D11ShaderResourceView* rawVertexViews[5] = {};
@@ -997,9 +1018,9 @@ struct SavedRenderState {
         for (int i = 0; i < 5; ++i) {
             vertexViews[i].Attach(rawVertexViews[i]);
         }
-        ID3D11SamplerState* rawSamplers[2] = {};
-        context->PSGetSamplers(0, 2, rawSamplers);
-        for (int i = 0; i < 2; ++i) {
+        ID3D11SamplerState* rawSamplers[3] = {};
+        context->PSGetSamplers(0, 3, rawSamplers);
+        for (int i = 0; i < 3; ++i) {
             pixelSamplers[i].Attach(rawSamplers[i]);
         }
     }
@@ -1028,18 +1049,19 @@ struct SavedRenderState {
         context->PSSetShader(pixelShader.Get(), nullptr, 0);
         context->VSSetConstantBuffers(0, 1, vertexConstantBuffer.GetAddressOf());
         context->PSSetConstantBuffers(0, 1, pixelConstantBuffer.GetAddressOf());
-        ID3D11ShaderResourceView* rawPixelViews[9] = {};
-        for (int i = 0; i < 9; ++i) {
+        ID3D11ShaderResourceView* rawPixelViews[11] = {};
+        for (int i = 0; i < 11; ++i) {
             rawPixelViews[i] = pixelViews[i].Get();
         }
-        context->PSSetShaderResources(0, 9, rawPixelViews);
+        context->PSSetShaderResources(0, 11, rawPixelViews);
         ID3D11ShaderResourceView* rawVertexViews[5] = {};
         for (int i = 0; i < 5; ++i) {
             rawVertexViews[i] = vertexViews[i].Get();
         }
         context->VSSetShaderResources(0, 5, rawVertexViews);
-        ID3D11SamplerState* rawSamplers[2] = {pixelSamplers[0].Get(), pixelSamplers[1].Get()};
-        context->PSSetSamplers(0, 2, rawSamplers);
+        ID3D11SamplerState* rawSamplers[3] = {pixelSamplers[0].Get(), pixelSamplers[1].Get(),
+                                              pixelSamplers[2].Get()};
+        context->PSSetSamplers(0, 3, rawSamplers);
     }
 };
 
@@ -1352,6 +1374,21 @@ bool SceneRenderer::Initialize(Graphics::GraphicsDevice& graphics) {
     if (FAILED(hr)) {
         Core::LogError("CreateSamplerState (scene) failed");
         return false;
+    }
+
+    {
+        // IBL用サンプラー（キューブマップをミップ補間付きで読む）。
+        // 作成に失敗してもIBLだけ無効化して描画は続ける。
+        D3D11_SAMPLER_DESC iblSamplerDesc{};
+        iblSamplerDesc.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+        iblSamplerDesc.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP;
+        iblSamplerDesc.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;
+        iblSamplerDesc.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+        iblSamplerDesc.ComparisonFunc = D3D11_COMPARISON_NEVER;
+        iblSamplerDesc.MaxLOD = D3D11_FLOAT32_MAX;
+        if (FAILED(device->CreateSamplerState(&iblSamplerDesc, &m_iblSamplerState))) {
+            Core::LogError("CreateSamplerState (ibl) failed");
+        }
     }
 
     {
@@ -1814,6 +1851,10 @@ void SceneRenderer::DrawMesh(Mesh& mesh, const Core::Mat4& world, const Core::Ma
     constants.cameraPosition = {m_cameraPosition.x, m_cameraPosition.y, m_cameraPosition.z, 0.0f};
     constants.ambientParams = {m_ambientStrength, 0.35f, 0.0f, 0.0f};
     constants.postParams = {m_hdrOutput ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f};
+    // IBLは影を受ける通常メッシュだけに効かせる（グリッドや枠などの
+    // エディタ表示は従来の環境光のままにして色を安定させる）。
+    constants.iblParams = {(m_iblActive && receiveShadow) ? 1.0f : 0.0f, m_iblIntensity,
+                           static_cast<float>(kPrefilteredMipLevels - 1), 0.0f};
     BindSkinning(mesh, skinning, constants);
 
     // マテリアル用テクスチャ（法線・粗さ・金属感）をバインドする。
@@ -2232,9 +2273,133 @@ void SceneRenderer::DrawSky(const Scene& scene, const Core::Mat4& viewProjection
         context->PSSetShaderResources(5, 1, &shadowView);
         context->PSSetSamplers(1, 1, m_shadowSampler.GetAddressOf());
     }
+    {
+        // 環境マップ（IBL用）をバインドする。無効時はSRVを外し、
+        // シェーダ側の分岐で従来の半球環境光になる。
+        ID3D11ShaderResourceView* iblViews[2] = {
+            m_iblActive ? m_irradianceView.Get() : nullptr,
+            m_iblActive ? m_prefilteredView.Get() : nullptr};
+        context->PSSetShaderResources(9, 2, iblViews);
+        context->PSSetSamplers(2, 1, m_iblSamplerState.GetAddressOf());
+    }
     context->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
     context->OMSetDepthStencilState(nullptr, 0);
     context->RSSetState(m_defaultRasterizerState.Get());
+}
+
+bool SceneRenderer::UploadCubeMap(const CubeMapData& cube,
+                                  Microsoft::WRL::ComPtr<ID3D11Texture2D>& texture,
+                                  Microsoft::WRL::ComPtr<ID3D11ShaderResourceView>& view) {
+    if (!m_graphics || !cube.IsValid()) {
+        return false;
+    }
+    ID3D11Device* device = m_graphics->GetDevice();
+    ID3D11DeviceContext* context = m_graphics->GetContext();
+    const std::uint32_t baseSize = cube.levels[0].size;
+    const std::uint32_t mipLevels = static_cast<std::uint32_t>(cube.levels.size());
+
+    if (!texture) {
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width = baseSize;
+        desc.Height = baseSize;
+        desc.MipLevels = mipLevels;
+        desc.ArraySize = 6;
+        desc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        desc.SampleDesc.Count = 1;
+        desc.Usage = D3D11_USAGE_DEFAULT;
+        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        desc.MiscFlags = D3D11_RESOURCE_MISC_TEXTURECUBE;
+        if (FAILED(device->CreateTexture2D(&desc, nullptr, &texture))) {
+            Core::LogError("CreateTexture2D (environment cube map) failed");
+            return false;
+        }
+        D3D11_SHADER_RESOURCE_VIEW_DESC viewDesc{};
+        viewDesc.Format = desc.Format;
+        viewDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURECUBE;
+        viewDesc.TextureCube.MostDetailedMip = 0;
+        viewDesc.TextureCube.MipLevels = mipLevels;
+        if (FAILED(device->CreateShaderResourceView(texture.Get(), &viewDesc, &view))) {
+            Core::LogError("CreateShaderResourceView (environment cube map) failed");
+            texture.Reset();
+            return false;
+        }
+    }
+
+    // 各面・各ミップを half へ変換して送る（サブリソース番号は
+    // 面 * ミップ数 + ミップ）。
+    std::vector<std::uint16_t> halfPixels;
+    for (std::uint32_t levelIndex = 0; levelIndex < mipLevels; ++levelIndex) {
+        const CubeMapLevel& level = cube.levels[levelIndex];
+        halfPixels.resize(static_cast<std::size_t>(level.size) * level.size * 4);
+        for (int face = 0; face < 6; ++face) {
+            for (std::uint32_t y = 0; y < level.size; ++y) {
+                for (std::uint32_t x = 0; x < level.size; ++x) {
+                    const Core::Vec3 color = level.Texel(face, x, y);
+                    std::uint16_t* dst =
+                        &halfPixels[(static_cast<std::size_t>(y) * level.size + x) * 4];
+                    dst[0] = FloatToHalf(color.x);
+                    dst[1] = FloatToHalf(color.y);
+                    dst[2] = FloatToHalf(color.z);
+                    dst[3] = FloatToHalf(1.0f);
+                }
+            }
+            const UINT subresource = D3D11CalcSubresource(levelIndex, static_cast<UINT>(face),
+                                                          mipLevels);
+            context->UpdateSubresource(texture.Get(), subresource, nullptr, halfPixels.data(),
+                                       level.size * 8, 0);
+        }
+    }
+    return true;
+}
+
+bool SceneRenderer::EnsureEnvironmentMaps(const Scene& scene) {
+    if (!m_graphics || !m_iblSamplerState) {
+        return false;
+    }
+    // パノラマ指定時は読み込みを進める（完了まではグラデーションの環境で描く）。
+    bool panoramaReady = false;
+    if (scene.sky.useTexture && !scene.sky.texturePath.empty()) {
+        GetSkyTexture(scene.sky.texturePath);
+        panoramaReady = m_skyTextureReady && m_skyTexturePath == scene.sky.texturePath &&
+                        m_skyPanoramaPixels.IsValid();
+    }
+    const IblFingerprint fingerprint = MakeIblFingerprint(scene.sky, panoramaReady);
+    if (m_envMapsReady && fingerprint == m_envFingerprint) {
+        return true;
+    }
+    if (m_envFailed && fingerprint == m_envFailedFingerprint) {
+        return false; // 同じ条件で失敗済み（再試行とログ連発を防ぐ）
+    }
+
+    // 環境マップ生成の失敗（確保失敗等）で描画全体を落とさない。
+    try {
+        const EnvironmentMaps maps = GenerateEnvironmentMaps(
+            scene.sky, panoramaReady ? &m_skyPanoramaPixels : nullptr);
+        if (!maps.IsValid() ||
+            !UploadCubeMap(maps.irradiance, m_irradianceTexture, m_irradianceView) ||
+            !UploadCubeMap(maps.prefiltered, m_prefilteredTexture, m_prefilteredView)) {
+            m_envFailedFingerprint = fingerprint;
+            m_envFailed = true;
+            m_envMapsReady = false;
+            return false;
+        }
+    } catch (const std::exception& error) {
+        Core::LogError(std::string("Environment map generation failed: ") + error.what());
+        m_envFailedFingerprint = fingerprint;
+        m_envFailed = true;
+        m_envMapsReady = false;
+        return false;
+    } catch (...) {
+        Core::LogError("Environment map generation failed: unknown error");
+        m_envFailedFingerprint = fingerprint;
+        m_envFailed = true;
+        m_envMapsReady = false;
+        return false;
+    }
+    m_envFingerprint = fingerprint;
+    m_envMapsReady = true;
+    m_envFailed = false;
+    return true;
 }
 
 bool SceneRenderer::EnsurePostProcessTargets(std::uint32_t width, std::uint32_t height,
@@ -2769,6 +2934,17 @@ void SceneRenderer::Render(const Scene& scene, const Core::Mat4& view,
         m_cameraPosition = {inverseView.m[3][0], inverseView.m[3][1], inverseView.m[3][2]};
     }
 
+    // IBL: 空から環境マップを用意する（スカイ設定変更時とパノラマ
+    // 読み込み完了時だけ作り直す）。無効・強さ0・生成失敗の場合は
+    // 従来の半球環境光で描く。
+    {
+        IblSettings iblSettings = scene.ibl;
+        ClampIblSettings(iblSettings);
+        m_iblIntensity = iblSettings.intensity;
+        m_iblActive = iblSettings.enabled && iblSettings.intensity > 0.0f &&
+                      EnsureEnvironmentMaps(scene);
+    }
+
     // メッシュエンティティの描画情報を先に作る。スキニング入力はここで1回だけ
     // 計算し、影・本体・半透明・選択輪郭の全パスで同じポーズを使う。
     std::vector<RenderItem> renderItems;
@@ -2845,6 +3021,15 @@ void SceneRenderer::Render(const Scene& scene, const Core::Mat4& view,
         ID3D11ShaderResourceView* shadowView = m_shadowEnabled ? m_shadowView.Get() : nullptr;
         context->PSSetShaderResources(5, 1, &shadowView);
         context->PSSetSamplers(1, 1, m_shadowSampler.GetAddressOf());
+    }
+    {
+        // 環境マップ（IBL用）をバインドする。無効時はSRVを外し、
+        // シェーダ側の分岐で従来の半球環境光になる。
+        ID3D11ShaderResourceView* iblViews[2] = {
+            m_iblActive ? m_irradianceView.Get() : nullptr,
+            m_iblActive ? m_prefilteredView.Get() : nullptr};
+        context->PSSetShaderResources(9, 2, iblViews);
+        context->PSSetSamplers(2, 1, m_iblSamplerState.GetAddressOf());
     }
 
     // ポストプロセス有効時は、シーンをHDRターゲットへ描いてから合成する。
@@ -3418,6 +3603,9 @@ void SceneRenderer::ProcessCompletedTextureLoads() {
             if (m_textureDecoder.Take(key, image) &&
                 m_skyTexture.CreateFromPixels(m_graphics->GetDevice(), image.rgbaPixels.data(),
                                               image.width, image.height, true)) {
+                // 環境マップ生成用にCPU側ピクセルも縮小して保持する。
+                m_skyPanoramaPixels =
+                    DownscalePanoramaPixels(image.rgbaPixels.data(), image.width, image.height);
                 Core::LogInfo("Sky texture loaded: " + m_skyTexturePath);
                 m_skyTextureReady = true;
             } else {
@@ -3555,6 +3743,7 @@ void SceneRenderer::ForgetAsset(const std::string& relativePath) {
         m_skyTextureReady = false;
         m_skyTextureFailed = false;
         m_skyTexture = Graphics::Texture{};
+        m_skyPanoramaPixels.Clear();
     }
 }
 
@@ -3568,6 +3757,7 @@ Graphics::Texture* SceneRenderer::GetSkyTexture(const std::string& relativePath)
         m_skyTextureReady = false;
         m_skyTextureFailed = false;
         m_skyTexture = Graphics::Texture{};
+        m_skyPanoramaPixels.Clear();
     }
     if (m_skyTextureFailed) {
         return nullptr;
@@ -3611,6 +3801,7 @@ bool SceneRenderer::RenderModelThumbnail(const std::string& relativePath,
     // サムネイルは従来の見た目を保つためポストプロセスを使わない。
     Scene thumbnailScene;
     thumbnailScene.postProcess.enabled = false;
+    thumbnailScene.ibl.enabled = false; // サムネイルは従来の環境光で描く
     {
         Entity& light = thumbnailScene.CreateEntity("Thumbnail Light");
         // カメラ側の右上から照らす向きにする。
