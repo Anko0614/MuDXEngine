@@ -623,6 +623,8 @@ inline SceneStatsPanelResult DrawSceneStatsPanelContent(
                              FormatCount(static_cast<std::uint64_t>(runtime.aliveParticles)));
             ImGui::EndTable();
         }
+        // ドローコールはGameビュー分を数える（Game非表示時はSceneビュー分）。
+        ImGui::TextDisabled("Draw calls: Game view (Scene view while Game is hidden).");
         if (!runtime.playing) {
             ImGui::TextDisabled("Measured on the editor frame (includes edit preview).");
         } else if (runtime.paused) {

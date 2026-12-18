@@ -288,7 +288,10 @@ bool QueryKey(int code, bool pressed) {
     }
     using Platform::Key;
     const auto check = [pressed](Key key) {
-        return pressed ? g_context.input->IsKeyPressedStep(key) : g_context.input->IsKeyDown(key);
+        // スクリプト向けはゲーム入力ゲートを通す（エディタではGameパネルへ
+        // ホバー/フォーカスがある間だけ届く。Playerでは常に有効）。
+        return pressed ? g_context.input->IsKeyPressedStep(key)
+                       : g_context.input->IsKeyDownForGame(key);
     };
     switch (code) {
     case 0: return check(Key::Left);
@@ -673,9 +676,9 @@ int MUDX_CDECL NativeIsMouseDown(int code) {
         return 0;
     }
     switch (code) {
-    case 0: return g_context.input->IsMouseButtonDown(Platform::MouseButton::Left) ? 1 : 0;
-    case 1: return g_context.input->IsMouseButtonDown(Platform::MouseButton::Right) ? 1 : 0;
-    case 2: return g_context.input->IsMouseButtonDown(Platform::MouseButton::Middle) ? 1 : 0;
+    case 0: return g_context.input->IsMouseButtonDownForGame(Platform::MouseButton::Left) ? 1 : 0;
+    case 1: return g_context.input->IsMouseButtonDownForGame(Platform::MouseButton::Right) ? 1 : 0;
+    case 2: return g_context.input->IsMouseButtonDownForGame(Platform::MouseButton::Middle) ? 1 : 0;
     default: return 0;
     }
 }

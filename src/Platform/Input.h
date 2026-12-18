@@ -99,6 +99,18 @@ public:
     void SetUiMouseConsumed(bool consumed);
     bool IsUiMouseConsumed() const { return m_uiMouseConsumed; }
 
+    // ゲーム入力の受け付け可否を設定する（エディタのGameビュー分離用）。
+    // 無効の間、ステップ用エッジ・マウス移動量は蓄積されず、ゲーム向け
+    // 判定（IsKeyDownForGame 等）はすべて無入力として返る。エディタ自身の
+    // フレーム単位判定（IsKeyDown 等）は影響を受けない。
+    // 無効化した時点で蓄積済みのステップ用状態は捨てる（有効化した瞬間に
+    // 無効中の押下がまとめて届くのを防ぐ）。Playerでは常に有効のまま使う。
+    void SetGameInputEnabled(bool enabled);
+    bool IsGameInputEnabled() const { return m_gameInputEnabled; }
+    // ゲーム（スクリプト）向けの押下判定。ゲーム入力が無効な間は false。
+    bool IsKeyDownForGame(Key key) const;
+    bool IsMouseButtonDownForGame(MouseButton button) const;
+
     bool IsKeyDown(Key key) const;
     bool IsKeyPressed(Key key) const;
     bool IsKeyReleased(Key key) const;
@@ -187,6 +199,9 @@ private:
     bool m_mouseSuppressed = false;
     // 画面固定UIがマウス入力を消費中か（SetUiMouseConsumed で毎フレーム設定）。
     bool m_uiMouseConsumed = false;
+    // ゲーム入力を受け付けているか（SetGameInputEnabled で設定）。
+    // エディタではGameパネルへホバー/フォーカスがある間だけ有効にする。
+    bool m_gameInputEnabled = true;
 };
 
 } // namespace MuDX::Platform

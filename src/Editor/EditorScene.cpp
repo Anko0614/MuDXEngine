@@ -589,8 +589,9 @@ bool EditorScene::Initialize(Engine::Engine& engine) {
     if (!m_sceneRenderer.Initialize(engine.GetGraphics())) {
         return false;
     }
-    // Viewport表示用レンダーターゲット（パネルサイズに合わせて後で作り直す）。
+    // Scene/Game表示用レンダーターゲット（パネルサイズに合わせて後で作り直す）。
     engine.GetGraphics().CreateRenderTarget(m_viewportTarget, 1280, 720);
+    engine.GetGraphics().CreateRenderTarget(m_gameTarget, 1280, 720);
     m_scene.CreateDefaultScene();
     m_savedJson = m_scene.Serialize();
     ResetUndoHistory();
@@ -734,16 +735,20 @@ bool EditorScene::IsEditorMousePhysicallyDown(Platform::MouseButton button) cons
 
 void EditorScene::UpdateScreenUiPlay() {
     Platform::Input& input = m_engine->GetInput();
-    if (m_viewportWidth <= 0.0f || m_viewportHeight <= 0.0f) {
+    // 画面固定UIの判定はGameパネルの画像矩形で行う（Sceneビュー上の
+    // クリックでUIボタンが反応しないようにする）。メインカメラが無く
+    // 映像が出ていない間は、見えないボタンを押せないよう判定しない。
+    if (!m_gameViewVisible || m_gameWidth <= 0.0f || m_gameHeight <= 0.0f ||
+        m_scene.FindMainCamera() == nullptr) {
         m_screenUi.Reset();
         input.SetUiMouseConsumed(false);
         return;
     }
     const Core::Vec2 mouse = GetEditorMousePosition();
-    const float mouseX = mouse.x - m_viewportPosX;
-    const float mouseY = mouse.y - m_viewportPosY;
-    const bool mouseInside = m_viewportHovered && IsMouseInViewport();
-    m_screenUi.Update(m_scene, m_viewportWidth, m_viewportHeight, mouseX, mouseY, mouseInside,
+    const float mouseX = mouse.x - m_gamePosX;
+    const float mouseY = mouse.y - m_gamePosY;
+    const bool mouseInside = m_gameHovered && IsMouseInGameView();
+    m_screenUi.Update(m_scene, m_gameWidth, m_gameHeight, mouseX, mouseY, mouseInside,
                       IsEditorMousePhysicallyDown(Platform::MouseButton::Left),
                       IsEditorMousePressed(Platform::MouseButton::Left),
                       IsEditorMouseReleased(Platform::MouseButton::Left));
@@ -822,13 +827,51 @@ bool EditorScene::IsEditorKeyDown(Platform::Key key) const {
     return imguiKey != ImGuiKey_None && ImGui::IsKeyDown(imguiKey);
 }
 
-void EditorScene::ForwardPlatformViewportInput() {
-    // Play中、Viewportがプラットフォームウィンドウ内にあり、そちらへ
+void EditorScene::UpdateGameInputRouting() {
+    Platform::Input& input = m_engine->GetInput();
+    const bool anyButtonHeld =
+        IsEditorMousePhysicallyDown(Platform::MouseButton::Left) ||
+        IsEditorMousePhysicallyDown(Platform::MouseButton::Right) ||
+        IsEditorMousePhysicallyDown(Platform::MouseButton::Middle);
+    const bool pressedThisFrame =
+        IsEditorMousePressed(Platform::MouseButton::Left) ||
+        IsEditorMousePressed(Platform::MouseButton::Right) ||
+        IsEditorMousePressed(Platform::MouseButton::Middle);
+    // Scene側で始まったドラッグ（ギズモ・カメラ操作・選択ドラッグ）は、
+    // マウスがGameパネルへ越境しても全ボタン離上までScene側の操作として
+    // 扱う（押したままのボタンや移動量がゲームへ漏れるのを防ぐ）。
+    const bool sceneHoveredNow = m_viewportHovered && IsMouseInViewport();
+    if (sceneHoveredNow && pressedThisFrame) {
+        m_sceneDragActive = true;
+    }
+    if (!anyButtonHeld) {
+        m_sceneDragActive = false;
+    }
+    GameInputRoutingInput routing;
+    routing.playing = m_playing;
+    routing.gameViewVisible = m_gameViewVisible;
+    routing.gameHovered = m_gameHovered && IsMouseInGameView();
+    routing.gameFocused = m_gameFocused;
+    // ギズモ使用中もScene側操作として扱う（ボタン押下中のみ。パネル非表示で
+    // 状態が残っても入力が止まり続けないようにする）。
+    routing.sceneHovered =
+        sceneHoveredNow || m_sceneDragActive || (ImGuizmo::IsUsing() && anyButtonHeld);
+    routing.wantTextInput = ImGui::GetIO().WantTextInput;
+    routing.dragCaptured = m_gameDragCaptured;
+    routing.anyMouseButtonHeld = anyButtonHeld;
+    const bool active = ComputeGameInputActive(routing);
+    m_gameDragCaptured =
+        UpdateGameDragCapture(m_gameDragCaptured, active, pressedThisFrame, anyButtonHeld);
+    input.SetGameInputEnabled(active);
+}
+
+void EditorScene::ForwardPlatformGameInput() {
+    // Play中、Gameパネルがプラットフォームウィンドウ内にあり、そちらへ
     // フォーカスがあるときだけ転送する。外部パネル（Inspector等）の操作は
-    // Viewportフォーカスが無いためゲームへ漏れない。
+    // Gameフォーカスが無いためゲームへ漏れない。
     const bool mainForeground = IsMainWindowForeground();
     const ImGuiIO& io = ImGui::GetIO();
-    const bool active = m_playing && m_multiViewportEnabled && m_viewportFocused &&
+    const bool active = m_playing && m_multiViewportEnabled && m_gameFocused &&
                         !mainForeground && !io.WantTextInput;
     if (!active) {
         // 転送が止まったら注入した押下状態を解放する（Inspectorへ移った後も
@@ -861,13 +904,13 @@ void EditorScene::ForwardPlatformViewportInput() {
             input.InjectKeyState(key, ImGui::IsKeyDown(imguiKey));
         }
     }
-    // マウスはViewport上にあるときだけ転送する（別モニタへ動かした
+    // マウスはGame画像上にあるときだけ転送する（別モニタへ動かした
     // 移動量でカメラが回らないように）。ただしボタンを押したまま
-    // Viewport外へドラッグした場合は、離上まで転送を続ける
+    // Game画像外へドラッグした場合は、離上まで転送を続ける
     // （メインウィンドウのマウスキャプチャと同じ扱い）。
     const bool anyForwardedMouseDown =
         m_forwardedMouseDown[0] || m_forwardedMouseDown[1] || m_forwardedMouseDown[2];
-    if ((m_viewportHovered && IsMouseInViewport()) || anyForwardedMouseDown) {
+    if ((m_gameHovered && IsMouseInGameView()) || anyForwardedMouseDown) {
         const bool leftDown = ImGui::IsMouseDown(ImGuiMouseButton_Left);
         const bool rightDown = ImGui::IsMouseDown(ImGuiMouseButton_Right);
         const bool middleDown = ImGui::IsMouseDown(ImGuiMouseButton_Middle);
@@ -939,15 +982,26 @@ bool EditorScene::ShortcutPressed(const char* commandId) {
 }
 
 void EditorScene::EnsureViewportRenderTarget() {
-    if (m_viewportWidth < 16.0f || m_viewportHeight < 16.0f) {
+    const RenderTargetSize size = ComputeRenderTargetSize(m_viewportWidth, m_viewportHeight);
+    if (!size.valid) {
         return;
     }
-    const auto width = static_cast<std::uint32_t>(m_viewportWidth);
-    const auto height = static_cast<std::uint32_t>(m_viewportHeight);
     // MSAA倍率が変わった場合も作り直す（設定変更を即座に反映する）。
-    if (m_viewportTarget.width != width || m_viewportTarget.height != height ||
+    if (m_viewportTarget.width != size.width || m_viewportTarget.height != size.height ||
         m_viewportTarget.sampleCount != m_engine->GetGraphics().GetMsaaSamples()) {
-        m_engine->GetGraphics().CreateRenderTarget(m_viewportTarget, width, height);
+        m_engine->GetGraphics().CreateRenderTarget(m_viewportTarget, size.width, size.height);
+    }
+}
+
+void EditorScene::EnsureGameRenderTarget() {
+    const RenderTargetSize size = ComputeRenderTargetSize(m_gameWidth, m_gameHeight);
+    if (!size.valid) {
+        return;
+    }
+    // MSAA倍率が変わった場合も作り直す（設定変更を即座に反映する）。
+    if (m_gameTarget.width != size.width || m_gameTarget.height != size.height ||
+        m_gameTarget.sampleCount != m_engine->GetGraphics().GetMsaaSamples()) {
+        m_engine->GetGraphics().CreateRenderTarget(m_gameTarget, size.width, size.height);
     }
 }
 
@@ -983,15 +1037,15 @@ Core::Mat4 EditorScene::GetEditorProjection(float aspect) const {
 void EditorScene::GetViewportViewProjection(float aspect, Core::Mat4& outView,
                                             Core::Mat4& outProjection,
                                             bool& outOrthographic) const {
-    if (m_playing && m_scene.GetMainCameraProjection(aspect, outView, outProjection)) {
-        const Engine::Entity* mainCamera = m_scene.FindMainCamera();
-        outOrthographic =
-            mainCamera && mainCamera->camera && mainCamera->camera->orthographic;
-        return;
-    }
+    // SceneビューはPlay中もエディタカメラで描く（ゲーム映像はGameパネル）。
     outView = GetEditorView();
     outProjection = GetEditorProjection(aspect);
     outOrthographic = m_viewport2D || m_editorOrtho;
+}
+
+bool EditorScene::GetGameViewProjection(float aspect, Core::Mat4& outView,
+                                        Core::Mat4& outProjection) const {
+    return m_scene.GetMainCameraProjection(aspect, outView, outProjection);
 }
 
 bool EditorScene::IsMouseInViewport() const {
@@ -1000,8 +1054,14 @@ bool EditorScene::IsMouseInViewport() const {
     return IsPointInViewportRect(mouse.x, mouse.y, rect);
 }
 
+bool EditorScene::IsMouseInGameView() const {
+    const Core::Vec2 mouse = GetEditorMousePosition();
+    const ViewportRect rect{m_gamePosX, m_gamePosY, m_gameWidth, m_gameHeight};
+    return IsPointInViewportRect(mouse.x, mouse.y, rect);
+}
+
 void EditorScene::UpdateEditorCamera(float deltaTime) {
-    // Viewportパネルのホバー状態と矩形は前フレームの描画結果を使う
+    // Sceneパネルのホバー状態と矩形は前フレームの描画結果を使う
     // （パネル配置は急には変わらないため実用上問題ない）。
     // キー・マウスの状態そのものは Platform::Input の今フレーム分を使う。
     ImGuiIO& io = ImGui::GetIO();
@@ -1116,7 +1176,7 @@ void EditorScene::UpdateEditorCamera(float deltaTime) {
         }
         m_editorCamera.Move(right * (-mouseDelta.x * panScale) + up * (mouseDelta.y * panScale));
     }
-    // ホイールはViewport上ならいつでも効く（ギズモ操作中を除く）。
+    // ホイールはSceneビュー上ならいつでも効く（ギズモ操作中を除く）。
     // 透視では前後移動、平行投影では表示範囲のズームになる。
     const float wheel = GetEditorMouseWheel();
     if (viewportHovered && !ImGuizmo::IsUsing() && wheel != 0.0f) {
@@ -1143,7 +1203,7 @@ void EditorScene::PickEntityAtMouse() {
                          ndcX, ndcY);
     const float aspect = m_viewportWidth / m_viewportHeight;
 
-    // 表示中カメラ（Play中はメインカメラ）のビュー投影を逆変換してレイを作る。
+    // Sceneビューのエディタカメラのビュー投影を逆変換してレイを作る。
     // 透視・平行のどちらでも近平面点→遠平面点の方向で求まる。
     Core::Mat4 view;
     Core::Mat4 projection;
@@ -1705,20 +1765,30 @@ void EditorScene::FrameUpdate(float deltaTime) {
     ImGuizmo::BeginFrame();
 
     if (m_playing) {
-        // プラットフォームウィンドウ内のViewportへフォーカスがあるときは、
+        // ゲーム入力の振り分けを先に決める（転送の注入先とステップ側の
+        // 可否に効くため）。Gameパネルへのホバー/フォーカスで判定し、
+        // Sceneビューや他パネルの操作がゲームへ漏れないようにする。
+        UpdateGameInputRouting();
+        // プラットフォームウィンドウ内のGameパネルへフォーカスがあるときは、
         // ImGui側の入力をゲーム入力へ転送する（固定ステップより前に行う）。
-        ForwardPlatformViewportInput();
-        // 画面固定UIのボタン判定（ピッキングより前に行い、UIが消費した
-        // クリックで背後のエンティティを選択しないようにする）。
+        ForwardPlatformGameInput();
+        // 画面固定UIのボタン判定（Gameパネル上で行う）。
         UpdateScreenUiPlay();
-        // Play中も選択（ピッキング）だけは受け付け、Inspectorとギズモで
-        // 値を試せるようにする。構造変更・Undo・保存ショートカットは無効のまま。
-        // 編集モードと同じくImGui側のクリックも見る（プラットフォーム
-        // ウィンドウへフォーカスが移った最初のクリックを取りこぼさないため）。
+        // Play中もSceneビューでの選択（ピッキング）を受け付け、Inspectorと
+        // ギズモで値を試せるようにする。構造変更・Undo・保存ショートカットは
+        // 無効のまま。画面固定UIはGame側で判定するため、Scene側のクリックは
+        // UI消費で止めない。編集モードと同じくImGui側のクリックも見る
+        // （プラットフォームウィンドウへフォーカスが移った最初のクリックを
+        // 取りこぼさないため）。
         if (m_viewportHovered && IsMouseInViewport() && !ImGuizmo::IsOver() &&
-            !ImGuizmo::IsUsing() && !m_screenUi.ConsumedMouse() &&
-            IsEditorMousePressed(Platform::MouseButton::Left)) {
+            !ImGuizmo::IsUsing() && IsEditorMousePressed(Platform::MouseButton::Left)) {
             PickEntityAtMouse();
+        }
+        // Sceneビューのエディタカメラ操作（右ホールド飛行・ギズモ切替キー等）。
+        // ゲーム入力が有効な間（Game側を操作中）は行わない
+        // （WASDやマウス移動量が両方へ届くのを防ぐ）。
+        if (!m_engine->GetInput().IsGameInputEnabled()) {
+            UpdateEditorCamera(deltaTime);
         }
         // Play制御ショートカット（割り当て表経由、文字入力中はImGui側を優先）。
         if (ShortcutPressed("play_toggle")) {
@@ -1954,6 +2024,8 @@ void EditorScene::LoadSceneForPlay(const std::string& relativePath) {
     ClearSelection();
     m_screenUi.Reset();
     m_engine->GetInput().SetUiMouseConsumed(false);
+    m_gameDragCaptured = false; // 遷移前のドラッグ状態を新シーンへ持ち越さない
+    m_sceneDragActive = false;
     // スクリプトのStart()より先にシステム側を開始する（Play開始時と同じ順序）。
     m_particleSystem.StartScene(m_scene);
     m_animationSystem.StartScene(m_scene);
@@ -2788,7 +2860,15 @@ void EditorScene::StartPlay() {
     }
     m_playInitialScenePath = m_playScenePath;
     m_gizmoDragging = false;
-    CancelViewTransition(); // Play中はメインカメラ視点のため補間を止める
+    CancelViewTransition(); // Play中は視点補間を止める（Sceneビューは手動操作のみ）
+    // Play開始時はGameパネルを表示して前面化する（閉じていても遊べるように）。
+    m_showGameView = true;
+    m_gameFocusRequested = true;
+    m_gameDragCaptured = false;
+    m_sceneDragActive = false;
+    // ゲーム入力はGameパネルへのホバー/フォーカスで有効化される。
+    // 開始直後は無効から始め、Playボタンを押すまでの入力を混入させない。
+    m_engine->GetInput().SetGameInputEnabled(false);
     // 一時停止は解除して開始し、時間倍率は前回の設定を引き継ぐ。
     // 前回のPlayの蓄積が残らないよう時計を初期化する。
     m_paused = false;
@@ -2823,6 +2903,10 @@ void EditorScene::StopPlay() {
     m_scriptSystem.Stop();
     m_screenUi.Reset();
     m_engine->GetInput().SetUiMouseConsumed(false);
+    // ゲーム入力ゲートはPlay中だけ使うため、編集モードへ戻すときに有効へ戻す。
+    m_engine->GetInput().SetGameInputEnabled(true);
+    m_gameDragCaptured = false;
+    m_sceneDragActive = false;
     m_uiDragActive = false;
     m_engine->GetAudio().StopAll();
     // StopAll は一時停止状態を保持するため、Play終了時は明示的に解除する
@@ -3637,7 +3721,8 @@ void EditorScene::BuildDefaultDockLayout(unsigned int dockspaceId) {
 
     ImGui::DockBuilderDockWindow("Hierarchy", leftId);
     ImGui::DockBuilderDockWindow("Inspector", rightId);
-    ImGui::DockBuilderDockWindow("Viewport", centerId);
+    ImGui::DockBuilderDockWindow("Scene", centerId);
+    ImGui::DockBuilderDockWindow("Game", centerId);
     ImGui::DockBuilderDockWindow("Project", projectId);
     ImGui::DockBuilderDockWindow("Console", consoleId);
     ImGui::DockBuilderDockWindow("Scene Stats", consoleId);
@@ -3662,14 +3747,14 @@ void EditorScene::DrawGizmo() {
         return;
     }
     // UI要素はTransformで配置しないためギズモを出さない
-    // （Viewport上でドラッグして offset を変える）。
+    // （Sceneビュー上でドラッグして offset を変える）。
     if (primary->uiElement) {
         m_gizmoDragging = false;
         return;
     }
 
     const float aspect = m_viewportWidth / m_viewportHeight;
-    // Play中はメインカメラのビューでギズモを出す（表示と一致させる）。
+    // ギズモはSceneビューのエディタカメラで出す（表示と一致させる）。
     Core::Mat4 view;
     Core::Mat4 projection;
     bool orthographic = false;
@@ -3966,6 +4051,15 @@ void EditorScene::DrawMenuBar() {
             }
             ImGui::EndDisabled();
             ImGui::Separator();
+            if (ImGui::MenuItem("Scene", nullptr, m_showSceneView)) {
+                m_showSceneView = !m_showSceneView;
+            }
+            if (ImGui::MenuItem("Game", nullptr, m_showGameView)) {
+                m_showGameView = !m_showGameView;
+                if (m_showGameView) {
+                    m_gameFocusRequested = true;
+                }
+            }
             if (ImGui::MenuItem("Scene Stats", nullptr, m_showSceneStats)) {
                 m_showSceneStats = !m_showSceneStats;
             }
@@ -4032,11 +4126,11 @@ void EditorScene::DrawMenuBar() {
             if (m_paused) {
                 ImGui::TextColored({1.0f, 0.75f, 0.3f, 1.0f}, "Paused");
             } else {
-                ImGui::TextColored({0.4f, 1.0f, 0.5f, 1.0f}, "Playing (main camera view)");
+                ImGui::TextColored({0.4f, 1.0f, 0.5f, 1.0f}, "Playing");
             }
             ImGui::Separator();
-            // Play中もギズモで値を試せるよう、ツール切替とスナップを出す
-            // （W/E/Rキーはゲーム入力と競合するためPlay中は使わない）。
+            // Play中もSceneビューでギズモの値を試せるよう、ツール切替と
+            // スナップを出す（W/E/RキーはSceneビュー上でのみ効く）。
             const auto playToolButton = [this](const char* label, int operation) {
                 const bool active = m_gizmoOperation == operation;
                 if (active) {
@@ -7747,12 +7841,26 @@ void EditorScene::UpdateWindowTitle() {
     }
 }
 
-void EditorScene::DrawViewportPanel() {
-    // 旧レイアウト（Viewportパネルなし）から移行した場合も中央にドッキングする。
+void EditorScene::DrawScenePanel() {
+    if (!m_showSceneView) {
+        m_sceneViewVisible = false;
+        m_viewportHovered = false;
+        m_viewportFocused = false;
+        return;
+    }
+    // 旧レイアウト（Sceneパネルなし）から移行した場合も中央にドッキングする。
     if (ImGuiDockNode* central = ImGui::DockBuilderGetCentralNode(m_dockspaceId)) {
         ImGui::SetNextWindowDockID(central->ID, ImGuiCond_FirstUseEver);
     }
-    ImGui::Begin("Viewport");
+    const bool visible = ImGui::Begin("Scene", &m_showSceneView);
+    m_sceneViewVisible = visible;
+    if (!visible) {
+        // タブの裏や折りたたみ時は描画を省略する（入力判定用の矩形も無効化する）。
+        m_viewportHovered = false;
+        m_viewportFocused = false;
+        ImGui::End();
+        return;
+    }
 
     ImGui::BeginDisabled(m_playing);
     if (ImGui::Checkbox("2D", &m_viewport2D)) {
@@ -7787,7 +7895,7 @@ void EditorScene::DrawViewportPanel() {
     ImGui::EndDisabled();
     ImGui::SameLine();
     if (m_playing) {
-        ImGui::TextDisabled("Playing: main camera view (click to select, gizmo to move)");
+        ImGui::TextDisabled("Playing: Scene view (editor camera; game input is in the Game panel)");
     } else if (m_viewport2D) {
         ImGui::TextDisabled("2D view");
     } else {
@@ -7824,7 +7932,7 @@ void EditorScene::DrawViewportPanel() {
     if (m_viewportTarget.shaderResourceView && avail.x > 0.0f && avail.y > 0.0f) {
         ImGui::Image(reinterpret_cast<ImTextureID>(m_viewportTarget.shaderResourceView.Get()),
                      avail);
-        // プレハブをViewportへドロップすると、ドロップ位置へ配置する。
+        // プレハブをSceneビューへドロップすると、ドロップ位置へ配置する。
         if (!m_playing && ImGui::BeginDragDropTarget()) {
             if (const ImGuiPayload* payload = ImGui::AcceptDragDropPayload("MUDX_ASSET")) {
                 const std::string dropped(static_cast<const char*>(payload->Data),
@@ -7885,10 +7993,10 @@ void EditorScene::DrawViewportPanel() {
             ImGui::EndDragDropTarget();
         }
     } else {
-        ImGui::TextDisabled("Viewport is not available.");
+        ImGui::TextDisabled("Scene view is not available.");
     }
 
-    // ギズモはViewport画像の上に描く（このウィンドウのドローリストを使う）。
+    // ギズモはScene画像の上に描く（このウィンドウのドローリストを使う）。
     DrawGizmo();
 
     // 軸ギズモ（右上のX/Y/Z向き表示）。クリックで軸方向ビューへ切り替え、
@@ -7932,14 +8040,15 @@ void EditorScene::DrawViewportPanel() {
     // 操作案内を画像下部に重ねる（キー表記は現在の割り当てに追随させる）。
     std::string help;
     if (m_playing) {
-        help = "Playing: main camera view. Press Stop to return to editing.";
+        help = "Playing: Left-click = Select, Gizmo = Move, Right-hold + WASD = Fly. "
+               "Game input goes to the Game panel.";
     } else {
         const std::string frameShortcut = m_shortcuts.ShortcutLabel("frame_selected");
         const std::string gizmoShortcuts = m_shortcuts.ShortcutLabel("gizmo_move") + "/" +
                                            m_shortcuts.ShortcutLabel("gizmo_rotate") + "/" +
                                            m_shortcuts.ShortcutLabel("gizmo_scale");
-        help = m_viewport2D ? "Viewport 2D: Left-click = Select, Ctrl+click = Multi-select"
-                            : "Viewport: Left-click = Select, Ctrl+click = Multi-select";
+        help = m_viewport2D ? "Scene 2D: Left-click = Select, Ctrl+click = Multi-select"
+                            : "Scene: Left-click = Select, Ctrl+click = Multi-select";
         if (!frameShortcut.empty()) {
             help += ", " + frameShortcut + " = Frame Selected";
         }
@@ -7961,33 +8070,153 @@ void EditorScene::DrawViewportPanel() {
     ImGui::End();
 }
 
+void EditorScene::DrawGamePanel() {
+    if (!m_showGameView) {
+        m_gameViewVisible = false;
+        m_gameHovered = false;
+        m_gameFocused = false;
+        return;
+    }
+    // 旧レイアウトから移行した場合も中央にドッキングする（Sceneとタブで並ぶ）。
+    if (ImGuiDockNode* central = ImGui::DockBuilderGetCentralNode(m_dockspaceId)) {
+        ImGui::SetNextWindowDockID(central->ID, ImGuiCond_FirstUseEver);
+    }
+    if (m_gameFocusRequested) {
+        // Play開始時に前面化する（タブの裏にあっても表示されるように）。
+        ImGui::SetNextWindowFocus();
+        m_gameFocusRequested = false;
+    }
+    const bool visible = ImGui::Begin("Game", &m_showGameView);
+    m_gameViewVisible = visible;
+    if (!visible) {
+        // タブの裏や折りたたみ時は描画を省略する（入力判定用の矩形も無効化する）。
+        m_gameHovered = false;
+        m_gameFocused = false;
+        ImGui::End();
+        return;
+    }
+
+    // アスペクト比の選択（固定比率ではレターボックス表示になる）。
+    ImGui::SetNextItemWidth(120.0f);
+    if (ImGui::BeginCombo("##GameAspect", GameAspectModeName(m_gameAspectMode))) {
+        const GameAspectMode modes[] = {GameAspectMode::Free, GameAspectMode::Ratio16x9,
+                                        GameAspectMode::Ratio16x10, GameAspectMode::Ratio4x3,
+                                        GameAspectMode::Ratio1x1};
+        for (const GameAspectMode mode : modes) {
+            const bool selected = mode == m_gameAspectMode;
+            if (ImGui::Selectable(GameAspectModeName(mode), selected)) {
+                m_gameAspectMode = mode;
+            }
+            if (selected) {
+                ImGui::SetItemDefaultFocus();
+            }
+        }
+        ImGui::EndCombo();
+    }
+    ImGui::SameLine();
+    const Engine::Entity* mainCamera = m_scene.FindMainCamera();
+    if (m_playing) {
+        ImGui::TextColored({0.4f, 1.0f, 0.5f, 1.0f}, "Playing");
+    } else {
+        ImGui::TextDisabled("Preview");
+    }
+    ImGui::SameLine();
+    if (mainCamera) {
+        ImGui::TextDisabled("Main Camera: %s", mainCamera->name.c_str());
+    } else {
+        ImGui::TextColored({1.0f, 0.75f, 0.3f, 1.0f}, "No main camera");
+    }
+
+    const ImVec2 avail = ImGui::GetContentRegionAvail();
+    const ImVec2 availPos = ImGui::GetCursorScreenPos();
+    const ViewportRect imageRect = ComputeGameImageRect(availPos.x, availPos.y, avail.x,
+                                                        avail.y, m_gameAspectMode);
+    m_gamePosX = imageRect.x;
+    m_gamePosY = imageRect.y;
+    m_gameWidth = imageRect.width;
+    m_gameHeight = imageRect.height;
+    m_gameHovered = ImGui::IsWindowHovered();
+    m_gameFocused = ImGui::IsWindowFocused();
+
+    if (!mainCamera) {
+        // メインカメラが無い場合は映像の代わりに案内を出す。
+        const char* message = "No main camera in this scene.\n"
+                              "Add a Camera component and enable \"Main Camera\".";
+        const ImVec2 textSize = ImGui::CalcTextSize(message);
+        ImGui::SetCursorScreenPos(
+            {availPos.x + (avail.x - textSize.x) * 0.5f,
+             availPos.y + (avail.y - textSize.y) * 0.5f});
+        ImGui::TextDisabled("%s", message);
+    } else if (m_gameTarget.shaderResourceView && imageRect.width > 0.0f &&
+               imageRect.height > 0.0f) {
+        // レターボックスの余白は黒で塗る。
+        ImGui::GetWindowDrawList()->AddRectFilled(
+            availPos, {availPos.x + avail.x, availPos.y + avail.y}, IM_COL32(0, 0, 0, 255));
+        ImGui::SetCursorScreenPos({imageRect.x, imageRect.y});
+        ImGui::Image(reinterpret_cast<ImTextureID>(m_gameTarget.shaderResourceView.Get()),
+                     {imageRect.width, imageRect.height});
+    } else {
+        ImGui::TextDisabled("Game view is not available.");
+    }
+
+    // 操作案内を画像下部に重ねる。
+    const char* help = m_playing ? "Game input is active while this panel is hovered/focused."
+                                 : "Preview from the main camera. Press Play to run the game.";
+    if (imageRect.width > 0.0f && imageRect.height > 0.0f) {
+        ImGui::GetWindowDrawList()->AddText(
+            {imageRect.x + 10.0f, imageRect.y + imageRect.height - 22.0f},
+            IM_COL32(200, 210, 225, 200), help);
+    }
+
+    ImGui::End();
+}
+
 void EditorScene::Render() {
     if (!m_initialized) {
         return;
     }
 
-    // シーンはViewport用レンダーターゲットへ描き、パネルに画像として表示する。
+    // シーンはScene/Game両パネルのレンダーターゲットへ描き、画像として表示する。
+    // 非表示のパネル（タブの裏・閉じている）は描画を省略する。
+    // ドローコール計測はGameビュー分だけ数える（ゲーム描画の実コストを示すため。
+    // Gameが描かれないフレームではSceneビュー分を数えて表示を止めない）。
     EnsureViewportRenderTarget();
+    EnsureGameRenderTarget();
     Graphics::GraphicsDevice& graphics = m_engine->GetGraphics();
-    if (m_viewportTarget.renderTargetView) {
+    const bool hasMainCamera = m_scene.FindMainCamera() != nullptr;
+    const bool renderGame = m_gameViewVisible && hasMainCamera &&
+                            m_gameTarget.renderTargetView != nullptr;
+    const bool renderScene = m_sceneViewVisible && m_viewportTarget.renderTargetView != nullptr;
+    if (renderScene) {
         const float aspect = static_cast<float>(m_viewportTarget.width) /
                              static_cast<float>(m_viewportTarget.height);
         graphics.BindRenderTarget(m_viewportTarget);
         graphics.ClearRenderTarget(m_viewportTarget, {0.05f, 0.06f, 0.10f, 1.0f});
-        Core::Mat4 view;
-        Core::Mat4 projection;
-        if (m_playing && m_scene.GetMainCameraProjection(aspect, view, projection)) {
-            // Play中も選択輪郭を出す（Inspector・ギズモで値を試すため）。グリッドは出さない。
-            m_sceneRenderer.Render(m_scene, view, projection, m_selectedIds, false, false,
-                                   &m_particleSystem, &m_animationSystem, &m_screenUi);
-        } else {
-            m_sceneRenderer.Render(m_scene, GetEditorView(), GetEditorProjection(aspect),
-                                   m_selectedIds, !m_playing, m_viewport2D, &m_particleSystem,
-                                   &m_animationSystem, m_playing ? &m_screenUi : nullptr);
-        }
-        // MSAA描画結果を表示用テクスチャへ解決してからViewportに表示する。
+        // SceneビューはPlay中もエディタカメラで描き、選択輪郭とグリッドを出す。
+        // 画面固定UIは編集プレビューとして通常色で描く（ボタン判定はGame側）。
+        m_sceneRenderer.Render(m_scene, GetEditorView(), GetEditorProjection(aspect),
+                               m_selectedIds, true, m_viewport2D, &m_particleSystem,
+                               &m_animationSystem, nullptr, !renderGame);
+        // MSAA描画結果を表示用テクスチャへ解決してからパネルに表示する。
         graphics.ResolveRenderTarget(m_viewportTarget);
         graphics.BindBackBuffer();
+    }
+    if (renderGame) {
+        const float aspect = static_cast<float>(m_gameTarget.width) /
+                             static_cast<float>(m_gameTarget.height);
+        Core::Mat4 view;
+        Core::Mat4 projection;
+        if (GetGameViewProjection(aspect, view, projection)) {
+            graphics.BindRenderTarget(m_gameTarget);
+            graphics.ClearRenderTarget(m_gameTarget, {0.05f, 0.06f, 0.10f, 1.0f});
+            // Gameビューはゲーム映像のみ（選択輪郭・グリッドなし）。
+            // Play中は画面固定UIのボタン状態も反映する。
+            m_sceneRenderer.Render(m_scene, view, projection, {}, false, false,
+                                   &m_particleSystem, &m_animationSystem,
+                                   m_playing ? &m_screenUi : nullptr, true);
+            graphics.ResolveRenderTarget(m_gameTarget);
+            graphics.BindBackBuffer();
+        }
     }
 
     // ImGuiフレームは FrameUpdate で開始済み。ここでは描画だけを行う。
@@ -8007,7 +8236,8 @@ void EditorScene::Render() {
     DrawHierarchyPanel();
     DrawInspectorPanel();
     DrawProjectPanel();
-    DrawViewportPanel();
+    DrawScenePanel();
+    DrawGamePanel();
     DrawConsolePanel();
     DrawSceneStatsPanel();
     DrawAssetReferencesPanel();
