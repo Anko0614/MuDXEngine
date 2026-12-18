@@ -17,6 +17,7 @@
 #include "HierarchyDrag.h"
 #include "HierarchySearch.h"
 #include "PlayEditCopy.h"
+#include "RecentItems.h"
 #include "SceneStats.h"
 #include "SelectionMath.h"
 #include "Shortcuts.h"
@@ -190,6 +191,7 @@ private:
         NewScene,
         NewProject,
         OpenProject,
+        OpenProjectFile,
         OpenSceneDialog,
         OpenSceneFile,
     };
@@ -348,6 +350,16 @@ private:
 
     void NewProject();
     void OpenProject();
+    // 指定した project.json のプロジェクトを開く（ダイアログ経由と
+    // 最近使った一覧からの共通経路。現在のプロジェクトなら何もしない）。
+    void OpenProjectFile(const std::wstring& path);
+    // 最近使った一覧への記録（開く・保存の成功時に呼ぶ。記録の失敗は
+    // ログのみで、開く操作自体の成否には影響させない）。
+    void RecordRecentScene(const std::wstring& path);
+    void RecordRecentProject(const std::wstring& path, const std::string& name);
+    // Fileメニューの「Recent Scenes」「Recent Projects」サブメニュー。
+    void DrawRecentScenesMenu();
+    void DrawRecentProjectsMenu();
     void NewScene();
     void OpenScene();
     void OpenSceneFile(const std::wstring& path);
@@ -388,6 +400,8 @@ private:
     // 今回の起動で実際に有効か（切替は次回起動から反映される）。
     bool m_multiViewportSetting = true;
     bool m_multiViewportEnabled = false;
+    // 最近使ったシーンとプロジェクト（editor_settings.json に保存する）。
+    RecentItems m_recentItems;
     bool m_platformWindowsPending = false; // Present後に描画すべきプラットフォームウィンドウがあるか
     // プラットフォームウィンドウからの入力転送の状態。
     bool m_platformInputForwarded = false;   // 前フレームに転送していたか（解放判定用）
@@ -539,6 +553,7 @@ private:
 
     PendingAction m_pendingAction = PendingAction::None;
     std::wstring m_pendingScenePath;
+    std::wstring m_pendingProjectPath; // OpenProjectFile 用の保留パス
     bool m_unsavedPopupRequested = false;
 
     // Projectパネル（アセットツリーと検索）。
