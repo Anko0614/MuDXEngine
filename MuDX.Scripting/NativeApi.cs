@@ -80,6 +80,13 @@ internal unsafe struct NativeApiTable
     public delegate* unmanaged[Cdecl]<float, float, float, float, float, float, float, uint, float> RaycastDistance;
     // 発生源付きログ（level: 0=Info, 1=Warning, 2=Error）。診断・例外のエラージャンプ用。
     public delegate* unmanaged[Cdecl]<byte*, byte*, int, int, int, void> LogWithSource;
+    // 画面固定UI（末尾追加。C++側 ScriptSystem.cpp と順序一致させること）。
+    public delegate* unmanaged[Cdecl]<uint, byte*, void> SetUiText;
+    public delegate* unmanaged[Cdecl]<uint, byte*> GetUiText;
+    public delegate* unmanaged[Cdecl]<uint, int, void> SetUiVisible;
+    public delegate* unmanaged[Cdecl]<uint, int> GetUiVisible;
+    // ボタンの見た目状態（0=通常、1=ホバー、2=押下）。
+    public delegate* unmanaged[Cdecl]<uint, int> GetUiButtonState;
 }
 
 /// <summary>ネイティブAPIへのアクセス口。Host.Initialize でテーブルを受け取る。</summary>
@@ -456,6 +463,32 @@ internal static unsafe class Native
             return _api->GetBlendShape(id, p);
         }
     }
+
+    public static void SetUiText(uint id, string text)
+    {
+        if (_api == null) return;
+        byte[] buffer = Encoding.UTF8.GetBytes(text + "\0");
+        fixed (byte* p = buffer)
+        {
+            _api->SetUiText(id, p);
+        }
+    }
+
+    public static string GetUiText(uint id)
+    {
+        if (_api == null) return string.Empty;
+        byte* p = _api->GetUiText(id);
+        return p == null ? string.Empty : Marshal.PtrToStringUTF8((IntPtr)p) ?? string.Empty;
+    }
+
+    public static void SetUiVisible(uint id, bool visible)
+    {
+        if (_api != null) _api->SetUiVisible(id, visible ? 1 : 0);
+    }
+
+    public static bool GetUiVisible(uint id) => _api != null && _api->GetUiVisible(id) != 0;
+
+    public static int GetUiButtonState(uint id) => _api != null ? _api->GetUiButtonState(id) : 0;
 
     public static string FromUtf8(byte* text)
     {

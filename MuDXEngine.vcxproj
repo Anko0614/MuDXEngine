@@ -154,6 +154,7 @@
     <ClInclude Include="src\Engine\ModelLoader.h" />
     <ClInclude Include="src\Engine\Scene.h" />
     <ClInclude Include="src\Engine\SceneRenderer.h" />
+    <ClInclude Include="src\Engine\ScreenUi.h" />
     <ClInclude Include="src\Engine\MeshStatsInfo.h" />
     <ClInclude Include="src\Engine\ShadowMapMath.h" />
     <ClInclude Include="src\Engine\ShadingMath.h" />

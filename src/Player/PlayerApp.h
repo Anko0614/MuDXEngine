@@ -5,6 +5,7 @@
 #include "../Engine/Engine.h"
 #include "../Engine/Scene.h"
 #include "../Engine/SceneRenderer.h"
+#include "../Engine/ScreenUi.h"
 #include "../Engine/ScriptSystem.h"
 
 namespace MuDX::Player {
@@ -19,6 +20,8 @@ public:
     bool Initialize(Engine::Engine& engine, const std::wstring& baseDirectory,
                     const std::string& startScene, const std::string& titleOverride);
     void Update(float deltaTime);
+    // フレーム単位の処理（画面固定UIのボタン判定とクリック通知）。
+    void FrameUpdate(float deltaTime);
     void Render();
 
 private:
@@ -31,6 +34,7 @@ private:
     Engine::ScriptSystem m_scriptSystem;
     Engine::ParticleSystem m_particleSystem;
     Engine::AnimationSystem m_animationSystem;
+    Engine::ScreenUiSystem m_screenUi;
     std::wstring m_baseDirectory;
     std::string m_currentScenePath;
 };

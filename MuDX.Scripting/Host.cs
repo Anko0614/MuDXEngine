@@ -170,6 +170,10 @@ public static unsafe class Host
     }
 
     [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
+    public static int CallUiClick(int handle, uint buttonId) =>
+        Call(handle, b => b.OnUiButtonClick(Entity.FromId(buttonId)));
+
+    [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
     public static void DestroyBehaviour(int handle)
     {
         _behaviours.Remove(handle);

@@ -47,6 +47,8 @@ enum class AssetReferenceKind {
     Font,            // TextRenderer のフォント
     AudioClip,       // AudioSource の音声
     ParticleTexture, // ParticleEmitter のテクスチャ
+    UiTexture,       // UiElement のテクスチャ
+    UiFont,          // UiElement のフォント
     Motion,          // Animator 本体のモーション
     StateMotion,     // Animator ステートのモーション
     Script,          // Script の .cs
@@ -212,6 +214,14 @@ inline std::vector<AssetReferenceRecord> CollectSceneReferences(const Engine::Sc
             assetref_detail::AddRecord(records, entity.particleEmitter->texturePath,
                                        AssetReferenceKind::ParticleTexture, "ParticleEmitter",
                                        "Texture", entity, chain);
+        }
+        if (entity.uiElement) {
+            assetref_detail::AddRecord(records, entity.uiElement->texturePath,
+                                       AssetReferenceKind::UiTexture, "UiElement", "Texture",
+                                       entity, chain);
+            assetref_detail::AddRecord(records, entity.uiElement->fontPath,
+                                       AssetReferenceKind::UiFont, "UiElement", "Font",
+                                       entity, chain);
         }
         if (entity.animator) {
             assetref_detail::AddRecord(records, entity.animator->motionPath,

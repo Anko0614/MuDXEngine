@@ -29,6 +29,7 @@ enum class HierarchyComponent : std::uint32_t {
     AudioSource = 1u << 9,
     ParticleEmitter = 1u << 10,
     Animator = 1u << 11,
+    UiElement = 1u << 12,
 };
 
 inline std::uint32_t HierarchyComponentBit(HierarchyComponent component) {
@@ -55,6 +56,7 @@ inline const std::vector<HierarchyComponentOption>& HierarchyComponentOptions() 
         {HierarchyComponent::Collider, "Collider"},
         {HierarchyComponent::Rigidbody, "Rigidbody"},
         {HierarchyComponent::Script, "Script"},
+        {HierarchyComponent::UiElement, "UI Element"},
     };
     return options;
 }

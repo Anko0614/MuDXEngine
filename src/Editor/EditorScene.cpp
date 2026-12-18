@@ -3,6 +3,7 @@
 #include "BuildAssetScan.h"
 #include "EditorSettings.h"
 #include "InspectorFields.h"
+#include "UiInspector.h"
 #include "ViewportMath.h"
 
 #include <algorithm>
@@ -713,6 +714,99 @@ bool EditorScene::IsEditorMousePressed(Platform::MouseButton button) const {
         return true;
     }
     return m_multiViewportEnabled && ImGui::IsMouseClicked(ToImGuiMouseButton(button));
+}
+
+bool EditorScene::IsEditorMouseReleased(Platform::MouseButton button) const {
+    if (m_engine->GetInput().IsMouseButtonReleased(button)) {
+        return true;
+    }
+    return m_multiViewportEnabled && ImGui::IsMouseReleased(ToImGuiMouseButton(button));
+}
+
+bool EditorScene::IsEditorMousePhysicallyDown(Platform::MouseButton button) const {
+    if (m_engine->GetInput().IsMouseButtonPhysicallyDown(button)) {
+        return true;
+    }
+    return m_multiViewportEnabled && ImGui::IsMouseDown(ToImGuiMouseButton(button));
+}
+
+void EditorScene::UpdateScreenUiPlay() {
+    Platform::Input& input = m_engine->GetInput();
+    if (m_viewportWidth <= 0.0f || m_viewportHeight <= 0.0f) {
+        m_screenUi.Reset();
+        input.SetUiMouseConsumed(false);
+        return;
+    }
+    const Core::Vec2 mouse = GetEditorMousePosition();
+    const float mouseX = mouse.x - m_viewportPosX;
+    const float mouseY = mouse.y - m_viewportPosY;
+    const bool mouseInside = m_viewportHovered && IsMouseInViewport();
+    m_screenUi.Update(m_scene, m_viewportWidth, m_viewportHeight, mouseX, mouseY, mouseInside,
+                      IsEditorMousePhysicallyDown(Platform::MouseButton::Left),
+                      IsEditorMousePressed(Platform::MouseButton::Left),
+                      IsEditorMouseReleased(Platform::MouseButton::Left));
+    // ボタン押下が始まったフレームは、蓄積済みのステップ入力も捨てる
+    // （押下前の移動量やボタン状態がゲーム側へ漏れないように）。
+    if (m_screenUi.PressStartedThisFrame()) {
+        input.SuppressMouseUntilRelease();
+    }
+    input.SetUiMouseConsumed(m_screenUi.ConsumedMouse());
+    // クリックはフレーム単位で通知する（シーン遷移はステップ側で処理される）。
+    m_scriptSystem.DispatchUiClicks(m_scene, m_screenUi.ConsumeClicks());
+}
+
+bool EditorScene::HandleUiElementPickingAndDrag() {
+    if (m_viewportWidth <= 0.0f || m_viewportHeight <= 0.0f) {
+        m_uiDragActive = false;
+        return false;
+    }
+    const Core::Vec2 mouse = GetEditorMousePosition();
+    const float mouseX = mouse.x - m_viewportPosX;
+    const float mouseY = mouse.y - m_viewportPosY;
+    const bool leftDown = IsEditorMousePhysicallyDown(Platform::MouseButton::Left);
+
+    if (m_uiDragActive) {
+        Engine::Entity* dragged = m_scene.FindEntity(m_uiDragEntityId);
+        if (!dragged || !dragged->uiElement || !leftDown) {
+            m_uiDragActive = false;
+            m_uiDragEntityId = 0;
+            return dragged != nullptr;
+        }
+        const float scale = Engine::ComputeUiScale(m_viewportWidth, m_viewportHeight,
+                                                   m_scene.uiReferenceWidth,
+                                                   m_scene.uiReferenceHeight);
+        if (scale > 0.0f) {
+            dragged->uiElement->offset = {
+                m_uiDragStartOffset.x + (mouseX - m_uiDragStartMouseX) / scale,
+                m_uiDragStartOffset.y + (mouseY - m_uiDragStartMouseY) / scale};
+        }
+        return true;
+    }
+
+    if (!m_viewportHovered || !IsMouseInViewport() || ImGuizmo::IsOver() ||
+        ImGuizmo::IsUsing() || IsMouseOverAxisGizmo() ||
+        !IsEditorMousePressed(Platform::MouseButton::Left)) {
+        return false;
+    }
+    const std::uint32_t hitId = Engine::HitTestUiElement(m_scene, m_viewportWidth,
+                                                         m_viewportHeight, mouseX, mouseY);
+    if (hitId == 0) {
+        return false;
+    }
+    // UI要素を掴んだら選択してドラッグを開始する（3Dピッキングは行わない）。
+    // 既に選択済みの場合は選択を維持し、そのままドラッグできるようにする。
+    if (!IsSelected(hitId)) {
+        SetSingleSelection(hitId);
+        m_selectionAnchorId = hitId;
+    }
+    if (Engine::Entity* hit = m_scene.FindEntity(hitId); hit && hit->uiElement) {
+        m_uiDragActive = true;
+        m_uiDragEntityId = hitId;
+        m_uiDragStartMouseX = mouseX;
+        m_uiDragStartMouseY = mouseY;
+        m_uiDragStartOffset = hit->uiElement->offset;
+    }
+    return true;
 }
 
 bool EditorScene::IsEditorKeyDown(Platform::Key key) const {
@@ -1602,13 +1696,16 @@ void EditorScene::FrameUpdate(float deltaTime) {
         // プラットフォームウィンドウ内のViewportへフォーカスがあるときは、
         // ImGui側の入力をゲーム入力へ転送する（固定ステップより前に行う）。
         ForwardPlatformViewportInput();
+        // 画面固定UIのボタン判定（ピッキングより前に行い、UIが消費した
+        // クリックで背後のエンティティを選択しないようにする）。
+        UpdateScreenUiPlay();
         // Play中も選択（ピッキング）だけは受け付け、Inspectorとギズモで
         // 値を試せるようにする。構造変更・Undo・保存ショートカットは無効のまま。
-        // 入力は消費しないため、スクリプト側のマウス入力には影響しない。
         // 編集モードと同じくImGui側のクリックも見る（プラットフォーム
         // ウィンドウへフォーカスが移った最初のクリックを取りこぼさないため）。
         if (m_viewportHovered && IsMouseInViewport() && !ImGuizmo::IsOver() &&
-            !ImGuizmo::IsUsing() && IsEditorMousePressed(Platform::MouseButton::Left)) {
+            !ImGuizmo::IsUsing() && !m_screenUi.ConsumedMouse() &&
+            IsEditorMousePressed(Platform::MouseButton::Left)) {
             PickEntityAtMouse();
         }
         // Play制御ショートカット（割り当て表経由、文字入力中はImGui側を優先）。
@@ -1632,9 +1729,11 @@ void EditorScene::FrameUpdate(float deltaTime) {
     UpdateAutosave(deltaTime);
 
     ImGuiIO& io = ImGui::GetIO();
+    // 画面固定UI要素を掴んだ場合はそちらの選択・ドラッグを優先する。
+    const bool uiHandled = HandleUiElementPickingAndDrag();
     // ImGuizmo の IsOver/IsUsing は前フレームの描画結果を指すが、
     // ギズモのホバー状態は急には変わらないため実用上問題ない。
-    if (m_viewportHovered && IsMouseInViewport() && !ImGuizmo::IsOver() &&
+    if (!uiHandled && m_viewportHovered && IsMouseInViewport() && !ImGuizmo::IsOver() &&
         !ImGuizmo::IsUsing() && !IsMouseOverAxisGizmo() &&
         IsEditorMousePressed(Platform::MouseButton::Left)) {
         PickEntityAtMouse();
@@ -1746,7 +1845,7 @@ void EditorScene::Redo() {
 }
 
 bool EditorScene::IsDragInteractionActive() const {
-    return ImGui::IsAnyItemActive() || ImGuizmo::IsUsingAny();
+    return ImGui::IsAnyItemActive() || ImGuizmo::IsUsingAny() || m_uiDragActive;
 }
 
 void EditorScene::CommitUndoIfChanged() {
@@ -1841,6 +1940,8 @@ void EditorScene::LoadSceneForPlay(const std::string& relativePath) {
     }
     m_playScenePath = target;
     ClearSelection();
+    m_screenUi.Reset();
+    m_engine->GetInput().SetUiMouseConsumed(false);
     // スクリプトのStart()より先にシステム側を開始する（Play開始時と同じ順序）。
     m_particleSystem.StartScene(m_scene);
     m_animationSystem.StartScene(m_scene);
@@ -2525,6 +2626,14 @@ void EditorScene::BuildGame() {
             if (entity.particleEmitter && !entity.particleEmitter->texturePath.empty()) {
                 assetPaths.insert(entity.particleEmitter->texturePath);
             }
+            if (entity.uiElement) {
+                if (!entity.uiElement->texturePath.empty()) {
+                    assetPaths.insert(entity.uiElement->texturePath);
+                }
+                if (!entity.uiElement->fontPath.empty()) {
+                    assetPaths.insert(entity.uiElement->fontPath);
+                }
+            }
             if (entity.script && !entity.script->scriptPath.empty()) {
                 scriptPaths.push_back(entity.script->scriptPath);
             }
@@ -2728,6 +2837,8 @@ void EditorScene::StartPlay() {
     m_platformWasMainForeground = true;
     m_forwardedMouseDown[0] = m_forwardedMouseDown[1] = m_forwardedMouseDown[2] = false;
     m_engine->GetInput().ClearStepState();
+    m_screenUi.Reset();
+    m_engine->GetInput().SetUiMouseConsumed(false);
     m_scriptSystem.Start(m_scene, &m_engine->GetInput());
     Core::LogInfo("Editor: play started");
 }
@@ -2740,6 +2851,9 @@ void EditorScene::StopPlay() {
     m_platformWasMainForeground = true;
     m_forwardedMouseDown[0] = m_forwardedMouseDown[1] = m_forwardedMouseDown[2] = false;
     m_scriptSystem.Stop();
+    m_screenUi.Reset();
+    m_engine->GetInput().SetUiMouseConsumed(false);
+    m_uiDragActive = false;
     m_engine->GetAudio().StopAll();
     // StopAll は一時停止状態を保持するため、Play終了時は明示的に解除する
     // （編集プレビューや次回Playの音が無音で始まらないように）。
@@ -2870,6 +2984,7 @@ void EditorScene::RefreshAssetBaseDirectory() {
     m_scriptSystem.SetAudioSystem(&m_engine->GetAudio());
     m_scriptSystem.SetParticleSystem(&m_particleSystem);
     m_scriptSystem.SetAnimationSystem(&m_animationSystem);
+    m_scriptSystem.SetScreenUiSystem(&m_screenUi);
 }
 
 std::string EditorScene::ImportAssetFile(const std::wstring& sourcePath) {
@@ -3331,10 +3446,16 @@ void EditorScene::ApplyAssetDrop(const std::string& relativePath, bool createEnt
         if (IsAudioPath(relativePath) && entity->audioSource) {
             entity->audioSource->clipPath = relativePath;
             m_engine->GetAudio().RestartSceneSource(m_scene, entity->id);
+        } else if (IsFontPath(relativePath) && entity->uiElement &&
+                   entity->uiElement->kind != Engine::UiElementKind::Image) {
+            entity->uiElement->fontPath = relativePath;
         } else if (IsFontPath(relativePath) && entity->textRenderer) {
             entity->textRenderer->fontPath = relativePath;
         } else if (IsTexturePath(relativePath)) {
-            if (entity->spriteRenderer) {
+            if (entity->uiElement &&
+                entity->uiElement->kind != Engine::UiElementKind::Text) {
+                entity->uiElement->texturePath = relativePath;
+            } else if (entity->spriteRenderer) {
                 entity->spriteRenderer->texturePath = relativePath;
             } else if (entity->meshRenderer) {
                 entity->meshRenderer->texturePath = relativePath;
@@ -3381,6 +3502,11 @@ void EditorScene::ApplyAssetDrop(const std::string& relativePath, bool createEnt
         return;
     }
     if (IsFontPath(relativePath)) {
+        if (entity && entity->uiElement &&
+            entity->uiElement->kind != Engine::UiElementKind::Image) {
+            entity->uiElement->fontPath = relativePath;
+            return;
+        }
         if (entity && entity->textRenderer) {
             entity->textRenderer->fontPath = relativePath;
             return;
@@ -3392,6 +3518,11 @@ void EditorScene::ApplyAssetDrop(const std::string& relativePath, bool createEnt
         return;
     }
     if (IsTexturePath(relativePath)) {
+        if (entity && entity->uiElement &&
+            entity->uiElement->kind != Engine::UiElementKind::Text) {
+            entity->uiElement->texturePath = relativePath;
+            return;
+        }
         if (entity && entity->spriteRenderer) {
             entity->spriteRenderer->texturePath = relativePath;
             return;
@@ -3557,6 +3688,12 @@ void EditorScene::DrawGizmo() {
     }
     Engine::Entity* primary = m_scene.FindEntity(PrimarySelectedId());
     if (!primary) {
+        m_gizmoDragging = false;
+        return;
+    }
+    // UI要素はTransformで配置しないためギズモを出さない
+    // （Viewport上でドラッグして offset を変える）。
+    if (primary->uiElement) {
         m_gizmoDragging = false;
         return;
     }
@@ -4252,6 +4389,7 @@ static std::uint32_t HierarchyComponentMaskOf(const Engine::Entity& entity) {
     if (entity.audioSource) mask |= HierarchyComponentBit(HierarchyComponent::AudioSource);
     if (entity.particleEmitter) mask |= HierarchyComponentBit(HierarchyComponent::ParticleEmitter);
     if (entity.animator) mask |= HierarchyComponentBit(HierarchyComponent::Animator);
+    if (entity.uiElement) mask |= HierarchyComponentBit(HierarchyComponent::UiElement);
     return mask;
 }
 
@@ -4437,6 +4575,9 @@ void EditorScene::DrawCreateEntityMenuItems(std::uint32_t parentId) {
     if (ImGui::MenuItem("Create Text")) request(8);
     if (ImGui::MenuItem("Create Camera")) request(9);
     if (ImGui::MenuItem("Create Light")) request(10);
+    if (ImGui::MenuItem("Create UI Image")) request(11);
+    if (ImGui::MenuItem("Create UI Text")) request(12);
+    if (ImGui::MenuItem("Create UI Button")) request(13);
 }
 
 void EditorScene::ExecutePendingHierarchyAction() {
@@ -4550,6 +4691,18 @@ void EditorScene::ExecutePendingHierarchyAction() {
     case 10:
         entity = &m_scene.CreateEntity("Light");
         entity->light = Engine::LightComponent{};
+        break;
+    case 11:
+        entity = &m_scene.CreateEntity("UI Image");
+        entity->uiElement = Engine::MakeDefaultUiImage();
+        break;
+    case 12:
+        entity = &m_scene.CreateEntity("UI Text");
+        entity->uiElement = Engine::MakeDefaultUiText();
+        break;
+    case 13:
+        entity = &m_scene.CreateEntity("UI Button");
+        entity->uiElement = Engine::MakeDefaultUiButton();
         break;
     default: return;
     }
@@ -6768,6 +6921,36 @@ void EditorScene::DrawInspectorPanel() {
     }
     ImGui::PopID();
 
+    // UiElement（画面固定UI）。
+    ImGui::PushID("UiElement");
+    if (entity->uiElement) {
+        bool removeUiElement = false;
+        if (DrawInspectorSection(InspectorSection::UiElement, "UI Element", true,
+                                 removeUiElement)) {
+            UiInspectorCallbacks callbacks;
+            callbacks.pickTexture = [this]() {
+                const std::wstring path = ShowFileDialog(
+                    m_engine->GetWindow().GetHandle(), false, DialogKind::Texture, L"");
+                return path.empty() ? std::string{} : ImportAssetFile(path);
+            };
+            callbacks.pickFont = [this]() {
+                const std::wstring path = ShowFileDialog(
+                    m_engine->GetWindow().GetHandle(), false, DialogKind::Font, L"");
+                return path.empty() ? std::string{} : ImportAssetFile(path);
+            };
+            callbacks.isTexturePath = [](const std::string& path) {
+                return IsTexturePath(path);
+            };
+            callbacks.isFontPath = [](const std::string& path) { return IsFontPath(path); };
+            DrawUiElementInspectorFields(*entity->uiElement, m_scene, callbacks);
+            ImGui::TextDisabled("Drag the element in the viewport to move it.");
+        }
+        if (removeUiElement) {
+            entity->uiElement.reset();
+        }
+    }
+    ImGui::PopID();
+
     // コンポーネント追加は1つのボタン＋ポップアップにまとめる。
     ImGui::Separator();
     ImGui::BeginDisabled(m_playing);
@@ -6815,11 +6998,20 @@ void EditorScene::DrawInspectorPanel() {
         if (!entity->animator && ImGui::MenuItem("Animator")) {
             entity->animator = Engine::AnimatorComponent{};
         }
+        if (!entity->uiElement && ImGui::MenuItem("UI Image")) {
+            entity->uiElement = Engine::MakeDefaultUiImage();
+        }
+        if (!entity->uiElement && ImGui::MenuItem("UI Text")) {
+            entity->uiElement = Engine::MakeDefaultUiText();
+        }
+        if (!entity->uiElement && ImGui::MenuItem("UI Button")) {
+            entity->uiElement = Engine::MakeDefaultUiButton();
+        }
         const bool allAdded = entity->meshRenderer && entity->spriteRenderer &&
                               entity->textRenderer && entity->audioSource &&
                               entity->particleEmitter && entity->light && entity->camera &&
                               entity->rotator && entity->collider && entity->rigidbody &&
-                              entity->script && entity->animator;
+                              entity->script && entity->animator && entity->uiElement;
         if (allAdded) {
             ImGui::MenuItem("(All components added)", nullptr, false, false);
         }
@@ -7769,11 +7961,11 @@ void EditorScene::Render() {
         if (m_playing && m_scene.GetMainCameraProjection(aspect, view, projection)) {
             // Play中も選択輪郭を出す（Inspector・ギズモで値を試すため）。グリッドは出さない。
             m_sceneRenderer.Render(m_scene, view, projection, m_selectedIds, false, false,
-                                   &m_particleSystem, &m_animationSystem);
+                                   &m_particleSystem, &m_animationSystem, &m_screenUi);
         } else {
             m_sceneRenderer.Render(m_scene, GetEditorView(), GetEditorProjection(aspect),
                                    m_selectedIds, !m_playing, m_viewport2D, &m_particleSystem,
-                                   &m_animationSystem);
+                                   &m_animationSystem, m_playing ? &m_screenUi : nullptr);
         }
         // MSAA描画結果を表示用テクスチャへ解決してからViewportに表示する。
         graphics.ResolveRenderTarget(m_viewportTarget);

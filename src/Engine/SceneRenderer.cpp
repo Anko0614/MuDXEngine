@@ -906,6 +906,14 @@ bool SceneRenderer::Initialize(Graphics::GraphicsDevice& graphics) {
             Core::LogError("CreateDepthStencilState (sprite) failed");
             return false;
         }
+        // 画面固定UIは深度テストなし（3D形状に隠されず常に最前面）。
+        D3D11_DEPTH_STENCIL_DESC uiDepthDesc{};
+        uiDepthDesc.DepthEnable = FALSE;
+        uiDepthDesc.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ZERO;
+        if (FAILED(device->CreateDepthStencilState(&uiDepthDesc, &m_uiDepthState))) {
+            Core::LogError("CreateDepthStencilState (screen ui) failed");
+            return false;
+        }
         // 裏面からも見えるようカリングしない。
         D3D11_RASTERIZER_DESC rasterizerDesc{};
         rasterizerDesc.FillMode = D3D11_FILL_SOLID;
@@ -1829,11 +1837,190 @@ void SceneRenderer::DrawParticles(const Scene& scene, const ParticleSystem& part
     m_constantBuffer.BindPixelShader(context, 0);
 }
 
+void SceneRenderer::DrawScreenUi(const Scene& scene, const ScreenUiSystem* screenUi,
+                                 const std::vector<std::uint32_t>& selectedIds) {
+    ID3D11DeviceContext* context = m_graphics->GetContext();
+    D3D11_VIEWPORT viewport{};
+    UINT viewportCount = 1;
+    context->RSGetViewports(&viewportCount, &viewport);
+    if (viewport.Width <= 0.0f || viewport.Height <= 0.0f) {
+        return;
+    }
+    const float screenWidth = viewport.Width;
+    const float screenHeight = viewport.Height;
+    const std::vector<UiDrawItem> items = CollectUiDrawItems(scene, screenWidth, screenHeight);
+    if (items.empty()) {
+        return;
+    }
+    const float uiScale = ComputeUiScale(screenWidth, screenHeight, scene.uiReferenceWidth,
+                                         scene.uiReferenceHeight);
+
+    m_spriteVertexShader.Bind(context);
+    m_spritePixelShader.Bind(context);
+    m_spriteConstantBuffer.BindVertexShader(context, 0);
+    m_spriteConstantBuffer.BindPixelShader(context, 0);
+    context->PSSetSamplers(0, 1, m_samplerState.GetAddressOf());
+    context->OMSetBlendState(m_spriteBlendState.Get(), nullptr, 0xFFFFFFFF);
+    context->OMSetDepthStencilState(m_uiDepthState.Get(), 0);
+    context->RSSetState(m_spriteRasterizerState.Get());
+    m_spriteQuadMesh.vertexBuffer.Bind(context);
+    m_spriteQuadMesh.indexBuffer.Bind(context);
+    context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+
+    // 画面ピクセル座標（左上原点、+y下）からNDCへの変換。
+    const Core::Mat4 pixelToNdc = Core::Mat4Multiply(
+        Core::Mat4Scaling(2.0f / screenWidth, -2.0f / screenHeight, 1.0f),
+        Core::Mat4Translation(-1.0f, 1.0f, 0.0f));
+    const auto drawQuadPx = [this, context, &pixelToNdc](
+                                float centerX, float centerY, float quadWidth, float quadHeight,
+                                const Core::Color& tint, float uvScaleX, float uvScaleY,
+                                float uvOffsetX, float uvOffsetY,
+                                ID3D11ShaderResourceView* view) {
+        if (quadWidth <= 0.0f || quadHeight <= 0.0f) {
+            return;
+        }
+        SpriteConstants constants;
+        constants.mvp = Core::Mat4Multiply(
+            Core::Mat4Multiply(Core::Mat4Scaling(quadWidth, quadHeight, 1.0f),
+                               Core::Mat4Translation(centerX, centerY, 0.0f)),
+            pixelToNdc);
+        constants.tint = tint;
+        constants.uvScaleX = uvScaleX;
+        constants.uvScaleY = uvScaleY;
+        constants.uvOffsetX = uvOffsetX;
+        constants.uvOffsetY = uvOffsetY;
+        m_spriteConstantBuffer.Update(context, &constants, sizeof(constants));
+        context->PSSetShaderResources(0, 1, &view);
+        context->DrawIndexed(m_spriteQuadMesh.indexBuffer.GetCount(), 0, 0);
+        CountDrawCall(DrawCallKind::Main);
+    };
+    const auto drawRect = [&drawQuadPx](const UiRectF& rect, const Core::Color& tint,
+                                        ID3D11ShaderResourceView* view) {
+        drawQuadPx(rect.CenterX(), rect.CenterY(), rect.width, rect.height, tint, 1.0f, 1.0f,
+                   0.0f, 0.0f, view);
+    };
+
+    // テキスト（Text要素とボタンラベル）を要素矩形内へ描く。
+    // 横方向は alignment で寄せ、縦方向は Text が上寄せ、ボタンが中央寄せ。
+    const auto drawUiText = [this, &drawQuadPx, uiScale](const UiElementComponent& element,
+                                                         const UiRectF& rect, bool isButton) {
+        if (element.text.empty()) {
+            return;
+        }
+        FontEntry& fontEntry = GetFont(element.fontPath);
+        if (fontEntry.loadFailed) {
+            return;
+        }
+        const auto alignment = element.alignment == TextAlignment::Center
+                                   ? Font::Alignment::Center
+                                   : element.alignment == TextAlignment::Right
+                                         ? Font::Alignment::Right
+                                         : Font::Alignment::Left;
+        const float fontPx = element.fontSize * uiScale;
+        const std::vector<Font::Quad> quads =
+            fontEntry.font.LayoutText(element.text, fontPx, alignment);
+        if (quads.empty()) {
+            return;
+        }
+        if (fontEntry.font.ConsumeAtlasDirty()) {
+            fontEntry.atlasTexture.CreateFromPixels(
+                m_graphics->GetDevice(), fontEntry.font.GetAtlasPixels().data(),
+                Font::kAtlasSize, Font::kAtlasSize);
+        }
+        const float originX = alignment == Font::Alignment::Center
+                                  ? rect.CenterX()
+                                  : alignment == Font::Alignment::Right
+                                        ? rect.x + rect.width
+                                        : rect.x;
+        float originY = rect.y; // 1行目の上端（LayoutText の y=0 に対応）
+        if (isButton) {
+            std::size_t lineCount = 1;
+            for (const char ch : element.text) {
+                if (ch == '\n') {
+                    ++lineCount;
+                }
+            }
+            const float blockHeight =
+                static_cast<float>(lineCount) * fontEntry.font.GetLineHeight() * fontPx;
+            originY = rect.y + (rect.height - blockHeight) * 0.5f;
+        }
+        for (const Font::Quad& quad : quads) {
+            const float quadWidth = quad.x1 - quad.x0;
+            const float quadHeight = quad.y1 - quad.y0;
+            // Font::Quad の y は上が正のため、ピクセル座標では符号を反転する。
+            drawQuadPx(originX + (quad.x0 + quad.x1) * 0.5f,
+                       originY - (quad.y0 + quad.y1) * 0.5f, quadWidth, quadHeight,
+                       element.textColor, quad.u1 - quad.u0, quad.v1 - quad.v0, quad.u0,
+                       quad.v0, fontEntry.atlasTexture.GetView());
+        }
+    };
+
+    for (const UiDrawItem& item : items) {
+        const UiElementComponent& element = *item.entity->uiElement;
+        if (element.kind == UiElementKind::Text) {
+            drawUiText(element, item.rect, false);
+            continue;
+        }
+        Graphics::Texture& texture = element.texturePath.empty()
+                                         ? m_whiteTexture
+                                         : GetTexture(element.texturePath);
+        Core::Color tint = element.color;
+        if (element.kind == UiElementKind::Button) {
+            if (!element.interactable) {
+                // 無効なボタンは暗く薄く見せる。
+                tint = {tint.r * 0.5f, tint.g * 0.5f, tint.b * 0.5f, tint.a * 0.6f};
+            } else if (screenUi) {
+                switch (screenUi->GetButtonVisualState(item.entity->id)) {
+                case UiButtonVisualState::Hover: tint = element.hoverColor; break;
+                case UiButtonVisualState::Pressed: tint = element.pressedColor; break;
+                case UiButtonVisualState::Normal: break;
+                }
+            }
+        }
+        drawRect(item.rect, tint, texture.GetView());
+        if (element.kind == UiElementKind::Button) {
+            drawUiText(element, item.rect, true);
+        }
+    }
+
+    // 選択中UI要素の枠（画面空間の矩形で示す）。
+    const Core::Color selectionColor{1.0f, 0.55f, 0.1f, 1.0f};
+    constexpr float kFrameThickness = 2.0f;
+    for (const std::uint32_t selectedId : selectedIds) {
+        const Entity* selected = scene.FindEntity(selectedId);
+        if (!selected || !selected->uiElement || !selected->uiElement->visible) {
+            continue;
+        }
+        const UiRectF rect = ComputeUiRect(*selected->uiElement, screenWidth, screenHeight,
+                                           scene.uiReferenceWidth, scene.uiReferenceHeight);
+        ID3D11ShaderResourceView* view = m_whiteTexture.GetView();
+        drawQuadPx(rect.CenterX(), rect.y, rect.width + kFrameThickness, kFrameThickness,
+                   selectionColor, 1.0f, 1.0f, 0.0f, 0.0f, view);
+        drawQuadPx(rect.CenterX(), rect.y + rect.height, rect.width + kFrameThickness,
+                   kFrameThickness, selectionColor, 1.0f, 1.0f, 0.0f, 0.0f, view);
+        drawQuadPx(rect.x, rect.CenterY(), kFrameThickness, rect.height + kFrameThickness,
+                   selectionColor, 1.0f, 1.0f, 0.0f, 0.0f, view);
+        drawQuadPx(rect.x + rect.width, rect.CenterY(), kFrameThickness,
+                   rect.height + kFrameThickness, selectionColor, 1.0f, 1.0f, 0.0f, 0.0f,
+                   view);
+    }
+
+    // 後続の描画（選択枠など）のために既定状態へ戻す。
+    context->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
+    context->OMSetDepthStencilState(nullptr, 0);
+    context->RSSetState(m_defaultRasterizerState.Get());
+    m_vertexShader.Bind(context);
+    m_pixelShader.Bind(context);
+    m_constantBuffer.BindVertexShader(context, 0);
+    m_constantBuffer.BindPixelShader(context, 0);
+}
+
 void SceneRenderer::Render(const Scene& scene, const Core::Mat4& view,
                            const Core::Mat4& projection,
                            const std::vector<std::uint32_t>& selectedIds, bool drawGrid,
                            bool gridOnXY, const ParticleSystem* particles,
-                           const AnimationSystem* animation) {
+                           const AnimationSystem* animation,
+                           const ScreenUiSystem* screenUi) {
     ID3D11DeviceContext* context = m_graphics->GetContext();
 
     // ドローコール計測を始める（サムネイル描画など Render 外の描画は数えない）。
@@ -1996,6 +2183,8 @@ void SceneRenderer::Render(const Scene& scene, const Core::Mat4& view,
     if (particles) {
         DrawParticles(scene, *particles, view, viewProjection);
     }
+    // 画面固定UIはシーン描画の後に画面空間で描く（UIが無いシーンでは何もしない）。
+    DrawScreenUi(scene, screenUi, selectedIds);
 
     // 選択中エンティティの枠（複数選択では全てに描く）。
     if (!selectedIds.empty()) {
@@ -2041,7 +2230,8 @@ void SceneRenderer::Render(const Scene& scene, const Core::Mat4& view,
                     }
                 }
             }
-            if (!hasOutline) {
+            // UI要素の選択枠は DrawScreenUi 側で画面空間に描くため、ここでは出さない。
+            if (!hasOutline && !selected->uiElement) {
                 Core::Mat4 world = scene.GetWorldMatrix(*selected);
                 if (selected->spriteRenderer) {
                     // スプライトは四角形の大きさに合わせた薄い枠にする。

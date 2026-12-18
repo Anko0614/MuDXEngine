@@ -13,6 +13,7 @@ namespace MuDX::Engine {
 class AnimationSystem;
 class AudioSystem;
 class ParticleSystem;
+class ScreenUiSystem;
 
 // C#スクリプトの実行管理（Play / Player中のみ動く）。
 //
@@ -47,6 +48,8 @@ public:
     void SetParticleSystem(ParticleSystem* particles);
     // スクリプトからのブレンドシェイプ操作に使う。
     void SetAnimationSystem(AnimationSystem* animation);
+    // スクリプトからの画面固定UI状態参照（ボタン状態）に使う。
+    void SetScreenUiSystem(ScreenUiSystem* screenUi);
     // コンパイル済みスクリプトDLLのパス（Build Game のコピー元）。
     std::wstring GetCompiledAssemblyPath() const;
 
@@ -64,6 +67,9 @@ public:
     void Update(Scene& scene, float deltaTime, const Platform::Input& input);
     // 物理で発生した衝突イベントを OnCollision / OnTrigger へ通知する（物理の後に呼ぶ）。
     void DispatchCollisions(Scene& scene);
+    // 画面固定UIボタンのクリックを全スクリプトの OnUiButtonClick へ通知する。
+    // clickedButtonIds はクリックされたボタンのエンティティID列。
+    void DispatchUiClicks(Scene& scene, const std::vector<std::uint32_t>& clickedButtonIds);
     // スクリプト実行を終了する（Stop / 終了時）。
     void Stop();
 

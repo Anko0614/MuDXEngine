@@ -1,157 +1,228 @@
 {
-  "name": "Clear",
-  "version": 14,
   "entities": [
     {
+      "camera": {
+        "fovY": 1.0471974611282349,
+        "isMain": true,
+        "orthoHalfHeight": 3.0,
+        "orthographic": true
+      },
       "id": 1,
       "name": "Main Camera",
       "parent": 0,
       "position": [
-        0,
-        0,
-        -8
+        0.0,
+        0.0,
+        -8.0
       ],
       "rotation": [
-        0,
-        0,
-        0
+        0.0,
+        0.0,
+        0.0
       ],
       "scale": [
-        1,
-        1,
-        1
-      ],
-      "camera": {
-        "fovY": 1.0471975,
-        "isMain": true,
-        "orthographic": true,
-        "orthoHalfHeight": 3.0
-      }
+        1.0,
+        1.0,
+        1.0
+      ]
     },
     {
+      "audio": {
+        "clip": "assets/clear.wav",
+        "loop": false,
+        "pitch": 1.0,
+        "playOnStart": true,
+        "volume": 0.800000011920929
+      },
       "id": 2,
       "name": "Clear Panel",
       "parent": 0,
       "position": [
-        0,
-        0,
-        0
+        0.0,
+        0.0,
+        0.0
       ],
       "rotation": [
-        0,
-        0,
-        0
+        0.0,
+        0.0,
+        0.0
       ],
       "scale": [
-        1,
-        1,
-        1
+        1.0,
+        1.0,
+        1.0
       ],
-      "audio": {
-        "clip": "assets/clear.wav",
-        "volume": 0.8,
-        "pitch": 1.0,
-        "loop": false,
-        "playOnStart": true
-      },
       "script": {
         "path": "assets/Clear.cs"
       }
+    },
+    {
+      "id": 5,
+      "light": {
+        "ambientStrength": 1.0,
+        "castShadow": true,
+        "color": [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "intensity": 1.0,
+        "shadowDistance": 40.0,
+        "shadowMapSize": 2048,
+        "shadowStrength": 1.0
+      },
+      "name": "Directional Light",
+      "parent": 0,
+      "position": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "rotation": [
+        0.8999999761581421,
+        -0.5,
+        0.0
+      ],
+      "scale": [
+        1.0,
+        1.0,
+        1.0
+      ]
     },
     {
       "id": 3,
       "name": "Clear Text",
       "parent": 0,
       "position": [
-        0,
-        0.8,
-        0
+        0.0,
+        0.0,
+        0.0
       ],
       "rotation": [
-        0,
-        0,
-        0
+        0.0,
+        0.0,
+        0.0
       ],
       "scale": [
-        1,
-        1,
-        1
+        1.0,
+        1.0,
+        1.0
       ],
-      "text": {
-        "text": "クリア！",
-        "font": "",
-        "size": 0.9,
+      "ui": {
+        "alignment": 1,
+        "anchor": 4,
         "color": [
           1.0,
-          0.9,
-          0.4,
+          1.0,
+          1.0,
           1.0
         ],
-        "alignment": 1,
-        "sortingOrder": 10
+        "font": "",
+        "fontSize": 72.0,
+        "hoverColor": [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "interactable": true,
+        "kind": 1,
+        "offset": [
+          0.0,
+          -60.0
+        ],
+        "pressedColor": [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "size": [
+          560.0,
+          90.0
+        ],
+        "sortingOrder": 10,
+        "text": "クリア！",
+        "textColor": [
+          1.0,
+          0.8999999761581421,
+          0.4000000059604645,
+          1.0
+        ],
+        "texture": "",
+        "visible": true
       }
     },
     {
       "id": 4,
-      "name": "Start Text",
+      "name": "Title Button",
       "parent": 0,
       "position": [
-        0,
-        -0.6,
-        0
+        0.0,
+        0.0,
+        0.0
       ],
       "rotation": [
-        0,
-        0,
-        0
+        0.0,
+        0.0,
+        0.0
       ],
       "scale": [
-        1,
-        1,
-        1
+        1.0,
+        1.0,
+        1.0
       ],
-      "text": {
-        "text": "Press Space",
-        "font": "",
-        "size": 0.4,
+      "ui": {
+        "alignment": 1,
+        "anchor": 4,
         "color": [
-          1.0,
-          1.0,
-          0.6,
+          0.1599999964237213,
+          0.3499999940395355,
+          0.6200000047683716,
+          0.949999988079071
+        ],
+        "font": "",
+        "fontSize": 30.0,
+        "hoverColor": [
+          0.25,
+          0.5,
+          0.8500000238418579,
           1.0
         ],
-        "alignment": 1,
-        "sortingOrder": 10
-      }
-    },
-    {
-      "id": 5,
-      "name": "Directional Light",
-      "parent": 0,
-      "position": [
-        0,
-        0,
-        0
-      ],
-      "rotation": [
-        0.9,
-        -0.5,
-        0
-      ],
-      "scale": [
-        1,
-        1,
-        1
-      ],
-      "light": {
-        "color": [
-          1,
-          1,
-          1,
-          1
+        "interactable": true,
+        "kind": 2,
+        "offset": [
+          0.0,
+          40.0
         ],
-        "intensity": 1.0
+        "pressedColor": [
+          0.10000000149011612,
+          0.2199999988079071,
+          0.41999998688697815,
+          1.0
+        ],
+        "size": [
+          280.0,
+          56.0
+        ],
+        "sortingOrder": 10,
+        "text": "タイトルへ",
+        "textColor": [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "texture": "",
+        "visible": true
       }
     }
-  ]
+  ],
+  "name": "Clear",
+  "uiReference": [
+    1280.0,
+    720.0
+  ],
+  "version": 18
 }

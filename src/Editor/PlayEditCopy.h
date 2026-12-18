@@ -111,6 +111,7 @@ inline PlayEditCopyResult CopyPlayValuesToEditScene(Engine::Scene& editScene,
         detail::CopyComponentIfBoth(destination->audioSource, source->audioSource);
         detail::CopyComponentIfBoth(destination->particleEmitter, source->particleEmitter);
         detail::CopyComponentIfBoth(destination->animator, source->animator);
+        detail::CopyComponentIfBoth(destination->uiElement, source->uiElement);
         detail::DropDanglingIkTargetNames(editScene, *destination);
         // メインカメラは1件だけという不変条件を保つ
         // （Play中に切り替えたメインカメラを持ち帰っても二重にならないように）。

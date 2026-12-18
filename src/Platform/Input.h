@@ -89,6 +89,14 @@ public:
     // 抑止しない。マウスが既に離れている場合は蓄積分の破棄だけを行う。
     void SuppressMouseUntilRelease();
 
+    // 画面固定UIがマウス入力を消費しているかを設定する（Play / Player中）。
+    // 消費中はステップ用マウス移動量とマウスボタン押下がゲーム側へ
+    // 渡らない（UIボタン上のクリックでカメラ等が反応しないように）。
+    // フレーム単位の判定（IsMouseButtonPressed 等、エディタ自身の操作用）は
+    // 消費しない。毎フレーム、ステップ実行前に設定すること。
+    void SetUiMouseConsumed(bool consumed);
+    bool IsUiMouseConsumed() const { return m_uiMouseConsumed; }
+
     bool IsKeyDown(Key key) const;
     bool IsKeyPressed(Key key) const;
     bool IsKeyReleased(Key key) const;
@@ -109,6 +117,8 @@ public:
     bool IsMouseButtonDown(MouseButton button) const;
     bool IsMouseButtonPressed(MouseButton button) const;
     bool IsMouseButtonReleased(MouseButton button) const;
+    // 抑止・UI消費の影響を受けない物理的な押下状態（画面固定UIの判定用）。
+    bool IsMouseButtonPhysicallyDown(MouseButton button) const;
 
     // 互換用。button: 0=左、1=右、2=中。
     bool IsMouseButtonDown(int button) const;
@@ -173,6 +183,8 @@ private:
     // UI操作のクリックをスクリプトへ漏らさないためのマウス抑止中か。
     // 全マウスボタンが物理的に離された時点で解除される。
     bool m_mouseSuppressed = false;
+    // 画面固定UIがマウス入力を消費中か（SetUiMouseConsumed で毎フレーム設定）。
+    bool m_uiMouseConsumed = false;
 };
 
 } // namespace MuDX::Platform

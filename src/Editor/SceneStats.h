@@ -130,6 +130,7 @@ inline SceneStats ComputeSceneStats(const Engine::Scene& scene,
     std::uint32_t colliderCount = 0;
     std::uint32_t rigidbodyCount = 0;
     std::uint32_t animatorCount = 0;
+    std::uint32_t uiElementCount = 0;
 
     // ユニークメッシュ（キー→情報）とユニークテクスチャ（キー→参照）。
     std::map<std::string, Engine::MeshStatsInfo> uniqueMeshes;
@@ -206,6 +207,18 @@ inline SceneStats ComputeSceneStats(const Engine::Scene& scene,
         }
         if (entity.animator) {
             ++animatorCount;
+        }
+        if (entity.uiElement) {
+            ++uiElementCount;
+            addTexturePath(entity.uiElement->texturePath, false);
+            // フォントアトラスは文字がある場合にだけ確保されるため、
+            // 空テキストの要素では数えない（TextRendererと同じ扱い）。
+            if (fontResolver && !entity.uiElement->text.empty()) {
+                Engine::MeshTextureStatsRef ref;
+                if (fontResolver(entity.uiElement->fontPath, ref)) {
+                    addTextureRef(ref);
+                }
+            }
         }
         if (!entity.meshRenderer) {
             continue;
@@ -291,6 +304,7 @@ inline SceneStats ComputeSceneStats(const Engine::Scene& scene,
         {"Audio Source", stats.audioSourceCount},
         {"Particle Emitter", stats.particleEmitterCount},
         {"Animator", animatorCount},
+        {"UI Element", uiElementCount},
     };
     return stats;
 }
@@ -330,6 +344,7 @@ inline std::uint64_t SceneStatsFingerprint(const Engine::Scene& scene) {
         if (entity.audioSource) flags |= 1ull << 9;
         if (entity.particleEmitter) flags |= 1ull << 10;
         if (entity.animator) flags |= 1ull << 11;
+        if (entity.uiElement) flags |= 1ull << 12;
         mix(flags);
         if (entity.meshRenderer) {
             mix(static_cast<std::uint64_t>(entity.meshRenderer->mesh));
@@ -347,6 +362,11 @@ inline std::uint64_t SceneStatsFingerprint(const Engine::Scene& scene) {
         }
         if (entity.particleEmitter) {
             mixString(entity.particleEmitter->texturePath);
+        }
+        if (entity.uiElement) {
+            mixString(entity.uiElement->texturePath);
+            mixString(entity.uiElement->fontPath);
+            mix(entity.uiElement->text.empty() ? 0u : 1u);
         }
         if (entity.light) {
             mix(entity.light->castShadow ? 1u : 0u);
