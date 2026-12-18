@@ -150,6 +150,14 @@ std::filesystem::path GetEditorSettingsFilePath() {
     return std::filesystem::path(GetExeDirectory()) / L"editor_settings.json";
 }
 
+// 最近使った一覧の項目が指すファイルが存在するか（UTF-8パス）。
+// 存在しない項目はメニューで無効化し、「Remove Missing Items」で除去できる。
+bool RecentFileExistsUtf8(const std::string& pathUtf8) {
+    std::error_code error;
+    return std::filesystem::is_regular_file(
+        std::filesystem::path(std::u8string(pathUtf8.begin(), pathUtf8.end())), error);
+}
+
 // Platform::Key を ImGuiKey へ変換する（マルチビューポート時の入力転送用）。
 // 対応しないキーは ImGuiKey_None を返す。
 ImGuiKey ToImGuiKey(Platform::Key key) {
@@ -645,6 +653,7 @@ void EditorScene::LoadEditorSettings() {
         return;
     }
     m_multiViewportSetting = settings.multiViewport;
+    m_recentItems = settings.recentItems;
 }
 
 void EditorScene::SaveEditorSettings() {
@@ -653,6 +662,7 @@ void EditorScene::SaveEditorSettings() {
     std::filesystem::create_directories(path.parent_path(), error);
     EditorSettings settings;
     settings.multiViewport = m_multiViewportSetting;
+    settings.recentItems = m_recentItems;
     // 書き込み途中で落ちても既存設定が壊れないよう原子的に書き出す。
     if (!WriteFileAtomically(path, SerializeEditorSettings(settings))) {
         Core::LogWarning("Editor: could not save editor settings file");
@@ -1903,6 +1913,9 @@ void EditorScene::OpenSceneFile(const std::wstring& path) {
     RefreshAssetBaseDirectory();
     RefreshCameraBookmarkScene();
     Core::LogInfo("Editor: scene loaded");
+    // 開くことに成功したシーンを最近使った一覧へ記録する
+    // （ダイアログ・Projectパネル・参照ジャンプ・最近使った一覧の共通経路）。
+    RecordRecentScene(path);
     // このシーンの復旧が未決定なら、復旧ダイアログを出し直す。
     // 相対パスが空の場合（プロジェクト外のシーン）は未保存シーン分の
     // 候補と誤って一致させない。
@@ -1952,17 +1965,27 @@ void EditorScene::NewProject() {
     RefreshAssetBaseDirectory();
     RefreshCameraBookmarkScene();
     Core::LogInfo("Editor: project created");
+    // 作成したプロジェクトと開始シーンを最近使った一覧へ記録する。
+    RecordRecentProject(m_projectPath, settings.name);
+    RecordRecentScene(mainScene.wstring());
     ShowResult("Project Created",
                "The project was created with scenes/main.json as the start scene.\n"
                "Add scenes under scenes/ and assets under assets/.");
 }
 
 void EditorScene::OpenProject() {
-    namespace fs = std::filesystem;
     const std::wstring path =
         ShowFileDialog(m_engine->GetWindow().GetHandle(), false, DialogKind::Project, L"");
     if (path.empty()) {
         return;
+    }
+    OpenProjectFile(path);
+}
+
+void EditorScene::OpenProjectFile(const std::wstring& path) {
+    namespace fs = std::filesystem;
+    if (!m_projectPath.empty() && IsSameRecentPath(WideToUtf8(path), WideToUtf8(m_projectPath))) {
+        return; // 現在のプロジェクトを開き直しても何もしない
     }
     Engine::ProjectSettings settings;
     if (!Engine::LoadProjectSettings(fs::path(path), settings)) {
@@ -1978,6 +2001,9 @@ void EditorScene::OpenProject() {
     m_recoveryPopupRequested = false;
     RefreshAssetBaseDirectory();
     Core::LogInfo("Editor: project opened");
+    // 開くことに成功したプロジェクトを最近使った一覧へ記録する
+    // （開始シーンが開けなくてもプロジェクト自体は開けている）。
+    RecordRecentProject(path, settings.name);
 
     const fs::path startScene =
         fs::path(GetProjectDirectory()) /
@@ -1990,6 +2016,80 @@ void EditorScene::OpenProject() {
     }
     // 前回の異常終了で残った復旧ファイルがあれば復旧を提案する。
     ScanForRecovery();
+}
+
+void EditorScene::RecordRecentScene(const std::wstring& path) {
+    if (path.empty()) {
+        return;
+    }
+    const std::string pathUtf8 = WideToUtf8(path);
+    // 記録は保存まで含めて失敗してもログのみに留める（開く操作を妨げない）。
+    if (AddRecentItem(m_recentItems.scenes, pathUtf8, RecentPathFileName(pathUtf8),
+                      RecentNowUnixSeconds(), kMaxRecentScenes)) {
+        SaveEditorSettings();
+    }
+}
+
+void EditorScene::RecordRecentProject(const std::wstring& path, const std::string& name) {
+    if (path.empty()) {
+        return;
+    }
+    if (AddRecentItem(m_recentItems.projects, WideToUtf8(path), name, RecentNowUnixSeconds(),
+                      kMaxRecentProjects)) {
+        SaveEditorSettings();
+    }
+}
+
+void EditorScene::DrawRecentScenesMenu() {
+    const RecentMenuRequest request = DrawRecentItemsMenu(
+        "Recent Scenes", m_recentItems.scenes, /*projectMode=*/false, WideToUtf8(m_scenePath),
+        RecentFileExistsUtf8);
+    switch (request.kind) {
+    case RecentMenuRequest::Kind::Open:
+        if (request.index < m_recentItems.scenes.size()) {
+            // 未保存変更の確認を経て開く（既存の開く経路と同じ扱い）。
+            RequestAction(PendingAction::OpenSceneFile,
+                          Utf8ToWide(m_recentItems.scenes[request.index].path));
+        }
+        break;
+    case RecentMenuRequest::Kind::RemoveMissing:
+        if (RemoveMissingRecentItems(m_recentItems.scenes, RecentFileExistsUtf8) > 0) {
+            SaveEditorSettings();
+        }
+        break;
+    case RecentMenuRequest::Kind::Clear:
+        m_recentItems.scenes.clear();
+        SaveEditorSettings();
+        break;
+    case RecentMenuRequest::Kind::None:
+        break;
+    }
+}
+
+void EditorScene::DrawRecentProjectsMenu() {
+    const RecentMenuRequest request = DrawRecentItemsMenu(
+        "Recent Projects", m_recentItems.projects, /*projectMode=*/true,
+        WideToUtf8(m_projectPath), RecentFileExistsUtf8);
+    switch (request.kind) {
+    case RecentMenuRequest::Kind::Open:
+        if (request.index < m_recentItems.projects.size()) {
+            // 未保存変更の確認を経てプロジェクトを切り替える。
+            RequestAction(PendingAction::OpenProjectFile,
+                          Utf8ToWide(m_recentItems.projects[request.index].path));
+        }
+        break;
+    case RecentMenuRequest::Kind::RemoveMissing:
+        if (RemoveMissingRecentItems(m_recentItems.projects, RecentFileExistsUtf8) > 0) {
+            SaveEditorSettings();
+        }
+        break;
+    case RecentMenuRequest::Kind::Clear:
+        m_recentItems.projects.clear();
+        SaveEditorSettings();
+        break;
+    case RecentMenuRequest::Kind::None:
+        break;
+    }
 }
 
 void EditorScene::SaveScene(bool saveAs) {
@@ -2043,6 +2143,9 @@ void EditorScene::SaveScene(bool saveAs) {
     // 保存したシーンの内容が変わったため、参照先表示の走査キャッシュを作り直す。
     m_assetRefCacheValid = false;
     Core::LogInfo("Editor: scene saved");
+    // 保存先が決まったシーンを最近使った一覧へ記録する
+    // （新規シーンの初回保存や別名保存でも一覧から開けるようにする）。
+    RecordRecentScene(path);
 }
 
 std::string EditorScene::CurrentSceneRelativePath() const {
@@ -3575,6 +3678,7 @@ void EditorScene::DrawMenuBar() {
             if (ImGui::MenuItem("Open Project...")) {
                 RequestAction(PendingAction::OpenProject);
             }
+            DrawRecentProjectsMenu();
             if (!m_projectPath.empty() && ImGui::MenuItem("Project Settings...")) {
                 m_settingsName = m_projectSettings.name;
                 m_settingsWidth = m_projectSettings.windowWidth;
@@ -3593,6 +3697,7 @@ void EditorScene::DrawMenuBar() {
             if (ImGui::MenuItem("Open Scene...")) {
                 RequestAction(PendingAction::OpenSceneDialog);
             }
+            DrawRecentScenesMenu();
             const std::string saveShortcut = m_shortcuts.ShortcutLabel("save_scene");
             if (ImGui::MenuItem("Save Scene",
                                 saveShortcut.empty() ? nullptr : saveShortcut.c_str())) {
@@ -7179,7 +7284,14 @@ bool EditorScene::IsSceneDirty() const {
 
 void EditorScene::RequestAction(PendingAction action, const std::wstring& scenePath) {
     m_pendingAction = action;
-    m_pendingScenePath = scenePath;
+    // OpenProjectFile では scenePath 引数にプロジェクトのパスが入る。
+    if (action == PendingAction::OpenProjectFile) {
+        m_pendingProjectPath = scenePath;
+        m_pendingScenePath.clear();
+    } else {
+        m_pendingScenePath = scenePath;
+        m_pendingProjectPath.clear();
+    }
     if (IsSceneDirty()) {
         m_unsavedPopupRequested = true;
     } else {
@@ -7190,8 +7302,10 @@ void EditorScene::RequestAction(PendingAction action, const std::wstring& sceneP
 void EditorScene::ExecutePendingAction() {
     const PendingAction action = m_pendingAction;
     const std::wstring scenePath = m_pendingScenePath;
+    const std::wstring projectPath = m_pendingProjectPath;
     m_pendingAction = PendingAction::None;
     m_pendingScenePath.clear();
+    m_pendingProjectPath.clear();
     if (action != PendingAction::OpenSceneFile) {
         // シーンを開く以外の操作では参照ジャンプの保留を持ち越さない。
         m_pendingRefSelect = false;
@@ -7205,6 +7319,9 @@ void EditorScene::ExecutePendingAction() {
         break;
     case PendingAction::OpenProject:
         OpenProject();
+        break;
+    case PendingAction::OpenProjectFile:
+        OpenProjectFile(projectPath);
         break;
     case PendingAction::OpenSceneDialog:
         OpenScene();
@@ -7244,6 +7361,7 @@ void EditorScene::DrawUnsavedChangesPopup() {
         if (ImGui::Button("Cancel", {100.0f, 0.0f})) {
             m_pendingAction = PendingAction::None;
             m_pendingScenePath.clear();
+            m_pendingProjectPath.clear();
             // 取り消された場合は参照ジャンプの保留も捨てる。
             m_pendingRefSelect = false;
             ImGui::CloseCurrentPopup();
@@ -7329,6 +7447,16 @@ void EditorScene::DrawProjectSettingsPopup() {
                 m_projectSettings = candidate;
                 // 開始シーン参照が変わるため、参照先表示の走査キャッシュを作り直す。
                 m_assetRefCacheValid = false;
+                // プロジェクト名が変わった場合に備え、最近使った一覧の表示名も合わせる。
+                const int recentIndex =
+                    FindRecentItemIndex(m_recentItems.projects, WideToUtf8(m_projectPath));
+                if (recentIndex >= 0 &&
+                    m_recentItems.projects[static_cast<std::size_t>(recentIndex)].name !=
+                        candidate.name) {
+                    m_recentItems.projects[static_cast<std::size_t>(recentIndex)].name =
+                        candidate.name;
+                    SaveEditorSettings();
+                }
                 Core::LogInfo("Editor: project settings saved");
                 // MSAA倍率を即座に反映する（Viewportは次の描画で作り直される）。
                 m_engine->GetGraphics().SetMsaaSamples(m_projectSettings.msaaSamples);
