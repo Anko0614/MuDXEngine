@@ -8,6 +8,19 @@
 
 namespace MuDX::Graphics {
 
+// テクスチャ寸法が扱える範囲か（D3D11の上限16384と、ピクセル配列の
+// 確保で溢れないこと）。壊れた画像ヘッダの巨大寸法で巨大なメモリ確保を
+// 試みて落ちるのを防ぐ。
+inline bool IsSupportedTextureSize(std::uint32_t width, std::uint32_t height) {
+    constexpr std::uint32_t kMaxDimension = 16384;
+    if (width == 0 || height == 0 || width > kMaxDimension || height > kMaxDimension) {
+        return false;
+    }
+    // RGBA配列のバイト数が size_t で溢れない範囲に収める。
+    const std::size_t bytes = static_cast<std::size_t>(width) * height * 4;
+    return bytes / 4 == static_cast<std::size_t>(width) * height;
+}
+
 // 2Dテクスチャ。ファイル読み込み（PNG/JPEGなど）とピクセル配列からの生成に対応する。
 class Texture {
 public:

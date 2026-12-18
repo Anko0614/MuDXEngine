@@ -135,9 +135,11 @@ void Input::ConsumeStepEdges() {
 
 void Input::SetUiMouseConsumed(bool consumed) {
     m_uiMouseConsumed = consumed;
-    if (consumed) {
-        // 消費が始まった時点で蓄積済みのステップ用移動量も捨てる
-        // （消費解除後に、消費中の移動がまとめて届くのを防ぐ）。
+    // 消費中は蓄積済みのステップ用移動量も捨てる
+    // （消費解除後に、消費中の移動がまとめて届くのを防ぐ）。
+    // ただし右・中ボタンのドラッグ中は移動量をゲーム側へ渡すため捨てない
+    // （UIは左クリックだけを扱い、右ドラッグのカメラ操作を奪わない）。
+    if (consumed && !m_down[VK_RBUTTON] && !m_down[VK_MBUTTON]) {
         m_stepMouseDelta = {};
     }
 }
@@ -404,6 +406,7 @@ void Input::ClearAllState() {
     m_rawSeen = false;
     m_pendingWheel = 0.0f;
     m_mouseSuppressed = false;
+    m_uiMouseConsumed = false;
     // フォーカス復帰時の位置ジャンプを防ぐため、位置の基準も捨てる。
     m_hasMousePosition = false;
     UpdateCapture();
@@ -467,7 +470,8 @@ Core::Vec2 Input::GetMouseDelta() const {
 Core::Vec2 Input::GetMouseDeltaStep() const {
     // 画面固定UIが消費中は移動量をゲーム側へ渡さない
     // （ボタン上でのマウス移動でカメラが回らないように）。
-    if (m_uiMouseConsumed) {
+    // 右・中ボタンを押している間はドラッグ操作を優先して渡す。
+    if (m_uiMouseConsumed && !m_down[VK_RBUTTON] && !m_down[VK_MBUTTON]) {
         return {};
     }
     return m_stepMouseDelta;
@@ -478,10 +482,14 @@ float Input::GetMouseWheelDelta() const {
 }
 
 bool Input::IsMouseButtonDown(MouseButton button) const {
-    // UI操作のクリック抑止中と画面固定UIの消費中は、物理的に押されて
-    // いても押下として見せない（コマ送りボタンやUIボタンの押し続けが
-    // スクリプトのマウス押下にならないように）。
-    if (m_mouseSuppressed || m_uiMouseConsumed) {
+    // UI操作のクリック抑止中は、物理的に押されていても押下として見せない
+    // （コマ送りボタンの押し続けがスクリプトのマウス押下にならないように）。
+    if (m_mouseSuppressed) {
+        return false;
+    }
+    // 画面固定UIの消費中は左ボタンだけを隠す。右・中ボタンはUIが扱わない
+    // ため、ボタン上でもゲーム側のドラッグ操作を妨げない。
+    if (m_uiMouseConsumed && button == MouseButton::Left) {
         return false;
     }
     return m_down[MouseButtonToVirtualKey(button)];

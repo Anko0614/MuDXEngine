@@ -298,9 +298,16 @@ Entity& Scene::CreateEntity(const std::string& name, std::uint32_t parentId) {
     // 既存の名前と重なる場合は " (1)" 形式の連番を付けて一意にする。
     entity.name = name;
     if (FindEntityByName(entity.name)) {
+        // 同名が連なる場合に候補ごとに全件走査しないよう、名前集合で探す
+        // （スクリプトが同名エンティティを大量生成すると三乗時間になる）。
+        std::unordered_set<std::string> takenNames;
+        takenNames.reserve(m_entities.size());
+        for (const Entity& existing : m_entities) {
+            takenNames.insert(existing.name);
+        }
         for (int suffix = 1;; ++suffix) {
             const std::string candidate = name + " (" + std::to_string(suffix) + ")";
-            if (!FindEntityByName(candidate)) {
+            if (takenNames.count(candidate) == 0) {
                 entity.name = candidate;
                 break;
             }
@@ -367,13 +374,21 @@ void Scene::RenameEntity(std::uint32_t id, const std::string& newName) {
 
 std::uint32_t Scene::AppendSubtreeCopy(const std::vector<Entity>& sourceEntities,
                                        std::uint32_t sourceRootId, std::uint32_t parentId) {
-    const auto findSource = [&sourceEntities](std::uint32_t id) -> const Entity* {
-        for (const Entity& entity : sourceEntities) {
-            if (entity.id == id) {
-                return &entity;
-            }
-        }
-        return nullptr;
+    // 対応表で引く（線形探索の連鎖は大きなサブツリーで二乗時間になる）。
+    std::unordered_map<std::uint32_t, const Entity*> sourceById;
+    sourceById.reserve(sourceEntities.size());
+    std::unordered_map<std::uint32_t, std::vector<std::uint32_t>> childrenByParent;
+    childrenByParent.reserve(sourceEntities.size());
+    std::unordered_map<std::string, std::uint32_t> firstSourceIdByName;
+    firstSourceIdByName.reserve(sourceEntities.size());
+    for (const Entity& entity : sourceEntities) {
+        sourceById.emplace(entity.id, &entity);
+        childrenByParent[entity.parentId].push_back(entity.id);
+        firstSourceIdByName.emplace(entity.name, entity.id);
+    }
+    const auto findSource = [&sourceById](std::uint32_t id) -> const Entity* {
+        const auto it = sourceById.find(id);
+        return it != sourceById.end() ? it->second : nullptr;
     };
     if (!findSource(sourceRootId)) {
         return 0;
@@ -386,28 +401,50 @@ std::uint32_t Scene::AppendSubtreeCopy(const std::vector<Entity>& sourceEntities
     }
     // 対象と子孫を集める（親が先に来る順序で。循環でも重複で増えないよう防ぐ）。
     std::vector<std::uint32_t> sources{sourceRootId};
-    for (std::size_t i = 0; i < sources.size(); ++i) {
-        for (const Entity& entity : sourceEntities) {
-            if (entity.parentId == sources[i] &&
-                std::find(sources.begin(), sources.end(), entity.id) == sources.end()) {
-                sources.push_back(entity.id);
+    {
+        std::unordered_set<std::uint32_t> seen{sourceRootId};
+        for (std::size_t i = 0; i < sources.size(); ++i) {
+            const auto it = childrenByParent.find(sources[i]);
+            if (it == childrenByParent.end()) {
+                continue;
+            }
+            for (std::uint32_t childId : it->second) {
+                if (seen.insert(childId).second) {
+                    sources.push_back(childId);
+                }
             }
         }
     }
     // 新しいIDを割り当て、親子関係を張り替える。ルートの親は指定された親にする。
-    // ID発行は AllocateId 経由にし、0 や使用中のIDを発行しない。
-    std::vector<std::pair<std::uint32_t, std::uint32_t>> idMap;
-    for (std::uint32_t sourceId : sources) {
-        idMap.emplace_back(sourceId, AllocateId());
+    // ID発行は AllocateId と同じ規則（m_nextId を進め、0 と使用中を避ける）で、
+    // 使用中集合を先に作って線形時間にする。
+    std::unordered_set<std::uint32_t> usedIds;
+    usedIds.reserve(m_entities.size() + sources.size());
+    for (const Entity& entity : m_entities) {
+        usedIds.insert(entity.id);
     }
-    const auto findMappedId = [&idMap](std::uint32_t oldId, std::uint32_t& outNewId) {
-        for (const auto& [oldId2, newId] : idMap) {
-            if (oldId2 == oldId) {
-                outNewId = newId;
-                return true;
+    const auto allocateId = [this, &usedIds]() {
+        constexpr std::uint32_t kIdMax = std::numeric_limits<std::uint32_t>::max();
+        while (true) {
+            const std::uint32_t candidate = m_nextId;
+            m_nextId = candidate == kIdMax ? 1 : candidate + 1;
+            if (candidate != 0 && usedIds.insert(candidate).second) {
+                return candidate;
             }
         }
-        return false;
+    };
+    std::unordered_map<std::uint32_t, std::uint32_t> idMap;
+    idMap.reserve(sources.size());
+    for (std::uint32_t sourceId : sources) {
+        idMap.emplace(sourceId, allocateId());
+    }
+    const auto findMappedId = [&idMap](std::uint32_t oldId, std::uint32_t& outNewId) {
+        const auto it = idMap.find(oldId);
+        if (it == idMap.end()) {
+            return false;
+        }
+        outNewId = it->second;
+        return true;
     };
     const auto mapId = [&findMappedId](std::uint32_t oldId) {
         std::uint32_t newId = oldId;
@@ -415,6 +452,7 @@ std::uint32_t Scene::AppendSubtreeCopy(const std::vector<Entity>& sourceEntities
         return newId;
     };
     std::vector<Entity> copies;
+    copies.reserve(sources.size());
     for (std::uint32_t sourceId : sources) {
         Entity copy = *findSource(sourceId);
         copy.id = mapId(sourceId);
@@ -423,23 +461,36 @@ std::uint32_t Scene::AppendSubtreeCopy(const std::vector<Entity>& sourceEntities
     }
     // 複製側の名前を一意にする。同名のままだと名前参照（IK対象等）が
     // 元のエンティティへ解決されてしまい、複製側を指せなくなるため。
+    // 判定は名前の集合と複製側の名前個数で行う（従来の走査判定と同結果）。
+    std::unordered_set<std::string> sceneNames;
+    sceneNames.reserve(m_entities.size());
+    for (const Entity& entity : m_entities) {
+        sceneNames.insert(entity.name);
+    }
+    std::unordered_map<std::string, int> copyNameCounts;
+    copyNameCounts.reserve(copies.size());
+    for (const Entity& copy : copies) {
+        ++copyNameCounts[copy.name];
+    }
     for (Entity& copy : copies) {
         const auto nameTaken = [&](const std::string& candidate) {
-            if (FindEntityByName(candidate)) {
+            if (sceneNames.count(candidate) != 0) {
                 return true;
             }
-            for (const Entity& other : copies) {
-                if (&other != &copy && other.name == candidate) {
-                    return true;
-                }
+            const auto it = copyNameCounts.find(candidate);
+            if (it == copyNameCounts.end()) {
+                return false;
             }
-            return false;
+            const int others = it->second - (candidate == copy.name ? 1 : 0);
+            return others > 0;
         };
         if (nameTaken(copy.name)) {
             const std::string baseName = copy.name;
             for (int suffix = 1;; ++suffix) {
                 const std::string candidate = baseName + " (" + std::to_string(suffix) + ")";
                 if (!nameTaken(candidate)) {
+                    --copyNameCounts[baseName];
+                    ++copyNameCounts[candidate];
                     copy.name = candidate;
                     break;
                 }
@@ -449,31 +500,28 @@ std::uint32_t Scene::AppendSubtreeCopy(const std::vector<Entity>& sourceEntities
     // サブツリー内のエンティティを指していたIK対象を、複製側へ張り替える。
     // 参照名は複製元の一覧で解決し、その解決先が複製対象に含まれる場合だけ張り替える
     // （対象外への参照は名前のまま残し、配置先シーンで解決される）。
+    std::unordered_map<std::uint32_t, const std::string*> copyNameById;
+    copyNameById.reserve(copies.size());
+    for (const Entity& copy : copies) {
+        copyNameById.emplace(copy.id, &copy.name);
+    }
     const auto remapTargetName = [&](std::string& targetName) {
         if (targetName.empty()) {
             return;
         }
-        const Entity* resolved = nullptr;
-        for (const Entity& entity : sourceEntities) {
-            if (entity.name == targetName) {
-                resolved = &entity;
-                break;
-            }
-        }
-        if (!resolved) {
+        const auto resolvedIt = firstSourceIdByName.find(targetName);
+        if (resolvedIt == firstSourceIdByName.end()) {
             return;
         }
         // 所属判定はIDの一致ではなく対応表の検索成否で行う（新しいIDが
         // たまたま元のIDと一致しても、複製対象なら張り替える）。
         std::uint32_t mappedId = 0;
-        if (!findMappedId(resolved->id, mappedId)) {
+        if (!findMappedId(resolvedIt->second, mappedId)) {
             return; // 複製対象外への参照はそのまま
         }
-        for (const Entity& copy : copies) {
-            if (copy.id == mappedId) {
-                targetName = copy.name;
-                return;
-            }
+        const auto copyIt = copyNameById.find(mappedId);
+        if (copyIt != copyNameById.end()) {
+            targetName = *copyIt->second;
         }
     };
     for (Entity& copy : copies) {
@@ -516,17 +564,29 @@ void Scene::DestroyEntity(std::uint32_t id) {
         return;
     }
     // 子孫を集めてから一括で消す。循環した親子関係でも無限に増えないよう重複を防ぐ。
-    std::vector<std::uint32_t> toRemove{id};
-    for (std::size_t i = 0; i < toRemove.size(); ++i) {
-        for (const Entity& entity : m_entities) {
-            if (entity.parentId == toRemove[i] &&
-                std::find(toRemove.begin(), toRemove.end(), entity.id) == toRemove.end()) {
-                toRemove.push_back(entity.id);
+    // 親→子の対応表で辿る（全件走査の連鎖は大きなサブツリーで二乗時間になる）。
+    std::unordered_map<std::uint32_t, std::vector<std::uint32_t>> childrenByParent;
+    childrenByParent.reserve(m_entities.size());
+    for (const Entity& entity : m_entities) {
+        childrenByParent[entity.parentId].push_back(entity.id);
+    }
+    std::unordered_set<std::uint32_t> toRemove{id};
+    std::vector<std::uint32_t> stack{id};
+    while (!stack.empty()) {
+        const std::uint32_t current = stack.back();
+        stack.pop_back();
+        const auto it = childrenByParent.find(current);
+        if (it == childrenByParent.end()) {
+            continue;
+        }
+        for (std::uint32_t childId : it->second) {
+            if (toRemove.insert(childId).second) {
+                stack.push_back(childId);
             }
         }
     }
     std::erase_if(m_entities, [&toRemove](const Entity& entity) {
-        return std::find(toRemove.begin(), toRemove.end(), entity.id) != toRemove.end();
+        return toRemove.count(entity.id) != 0;
     });
 }
 
@@ -986,6 +1046,10 @@ bool Scene::GetMainCameraProjection(float aspect, Core::Mat4& outView,
 }
 
 void Scene::Update(float deltaTime) {
+    // 非有限のdtで回転へNaNを伝播させない（物理側と同じ扱い）。
+    if (!std::isfinite(deltaTime) || deltaTime < 0.0f) {
+        return;
+    }
     constexpr float kDegToRad = 3.14159265f / 180.0f;
     for (Entity& entity : m_entities) {
         if (entity.rotator) {
@@ -1003,6 +1067,7 @@ namespace {
 struct WorldCollider {
     Entity* entity = nullptr;
     Entity* body = nullptr; // 自分または祖先のRigidbody所有者（押し戻し先）
+    std::size_t entityIndex = 0; // PhysicsWorldCache 上の位置
     Core::Vec3 center{};
     Core::Vec3 halfExtents{}; // Box用
     float radius = 0.0f;      // Sphere用
@@ -1016,18 +1081,148 @@ bool IsFiniteVec3(Core::Vec3 v) {
     return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
 }
 
-// 自分または祖先のうち、Rigidbodyを持つ最も近いエンティティを探す。
-Entity* FindBody(Scene& scene, Entity& entity) {
-    for (Entity* current = &entity; current; current = scene.FindEntity(current->parentId)) {
-        if (current->rigidbody) {
-            return current;
+// 物理ステップ内のワールド行列キャッシュ。
+// GetWorldMatrix は親を辿るたびに線形探索するため、深い階層では
+// コライダ数×深さ×エンティティ数の計算になる。対応表とメモ化で
+// 全エンティティ分を線形時間に収める。計算結果は GetWorldMatrix と
+// 同じ合成順序（ローカル×親ワールド）で求める。
+// エンティティの追加・削除がない物理ステップ内でのみ使う。
+struct PhysicsWorldCache {
+    Scene* scene = nullptr;
+    std::unordered_map<std::uint32_t, std::size_t> indexById;
+    std::vector<std::vector<std::size_t>> children; // エンティティ位置ごとの子位置列
+    std::vector<Core::Mat4> worlds;
+    std::vector<char> computed;
+
+    void Build(Scene& targetScene) {
+        scene = &targetScene;
+        std::vector<Entity>& entities = scene->GetEntities();
+        indexById.clear();
+        indexById.reserve(entities.size());
+        children.assign(entities.size(), {});
+        worlds.assign(entities.size(), Core::Mat4Identity());
+        computed.assign(entities.size(), 0);
+        for (std::size_t i = 0; i < entities.size(); ++i) {
+            indexById.emplace(entities[i].id, i);
         }
-        if (current->parentId == 0) {
-            break;
+        for (std::size_t i = 0; i < entities.size(); ++i) {
+            const auto it = indexById.find(entities[i].parentId);
+            if (entities[i].parentId != 0 && it != indexById.end()) {
+                children[it->second].push_back(i);
+            }
         }
     }
-    return nullptr;
-}
+
+    std::size_t IndexOf(const Entity& entity) const {
+        const auto it = indexById.find(entity.id);
+        return it != indexById.end() ? it->second : entitiesSize();
+    }
+    std::size_t entitiesSize() const { return worlds.size(); }
+
+    // ワールド行列（メモ化）。循環した親子関係では GetWorldMatrix の
+    // 「繰り返しで打ち切る」結果と一致させるため、その都度計算する。
+    Core::Mat4 World(std::size_t index) {
+        if (computed[index] != 0) {
+            return worlds[index];
+        }
+        std::vector<Entity>& entities = scene->GetEntities();
+        std::vector<std::size_t> path;
+        std::unordered_set<std::size_t> pathSet;
+        std::size_t cursor = index;
+        bool cyclic = false;
+        while (computed[cursor] == 0) {
+            if (!pathSet.insert(cursor).second) {
+                cyclic = true;
+                break;
+            }
+            path.push_back(cursor);
+            const std::uint32_t parentId = entities[cursor].parentId;
+            if (parentId == 0) {
+                break;
+            }
+            const auto it = indexById.find(parentId);
+            if (it == indexById.end()) {
+                break;
+            }
+            cursor = it->second;
+        }
+        if (cyclic) {
+            return scene->GetWorldMatrix(entities[index]);
+        }
+        // 経路の末尾（ルート側）から順に合成してメモ化する。
+        for (auto it = path.rbegin(); it != path.rend(); ++it) {
+            const Entity& entity = entities[*it];
+            Core::Mat4 world = Core::Mat4ComposeTRS(entity.transform.position,
+                                                    entity.transform.rotation,
+                                                    entity.transform.scale);
+            const auto parentIt = indexById.find(entity.parentId);
+            if (entity.parentId != 0 && parentIt != indexById.end()) {
+                world = Core::Mat4Multiply(world, worlds[parentIt->second]);
+            }
+            worlds[*it] = world;
+            computed[*it] = 1;
+        }
+        return worlds[index];
+    }
+
+    Core::Vec3 WorldPosition(std::size_t index) {
+        const Core::Mat4 world = World(index);
+        return {world.m[3][0], world.m[3][1], world.m[3][2]};
+    }
+
+    void InvalidateSubtree(std::size_t index) {
+        std::vector<std::size_t> stack{index};
+        while (!stack.empty()) {
+            const std::size_t current = stack.back();
+            stack.pop_back();
+            computed[current] = 0;
+            for (std::size_t child : children[current]) {
+                stack.push_back(child);
+            }
+        }
+    }
+
+    // Scene::SetWorldPosition と同じ変換をキャッシュ経由で行い、
+    // 動いたサブツリーのメモ化を捨てる。
+    void SetWorldPosition(std::size_t index, Core::Vec3 worldPosition) {
+        if (!std::isfinite(worldPosition.x) || !std::isfinite(worldPosition.y) ||
+            !std::isfinite(worldPosition.z)) {
+            return;
+        }
+        Entity& entity = scene->GetEntities()[index];
+        const auto parentIt = indexById.find(entity.parentId);
+        if (entity.parentId != 0 && parentIt != indexById.end()) {
+            entity.transform.position = Core::Mat4TransformPoint(
+                Core::Mat4Inverse(World(parentIt->second)), worldPosition);
+        } else {
+            entity.transform.position = worldPosition;
+        }
+        InvalidateSubtree(index);
+    }
+
+    // 自分または祖先のうち、Rigidbodyを持つ最も近いエンティティの位置。
+    // 見つからなければ entitiesSize() を返す。
+    std::size_t FindBodyIndex(std::size_t index) {
+        std::vector<Entity>& entities = scene->GetEntities();
+        std::unordered_set<std::size_t> visited;
+        std::size_t cursor = index;
+        while (visited.insert(cursor).second) {
+            if (entities[cursor].rigidbody) {
+                return cursor;
+            }
+            const std::uint32_t parentId = entities[cursor].parentId;
+            if (parentId == 0) {
+                break;
+            }
+            const auto it = indexById.find(parentId);
+            if (it == indexById.end()) {
+                break;
+            }
+            cursor = it->second;
+        }
+        return entitiesSize();
+    }
+};
 
 // コライダのワールド空間形状（物理とレイキャストで共通）。
 struct ColliderGeometry {
@@ -1048,8 +1243,11 @@ ColliderGeometry ComputeColliderGeometry(const Entity& entity, const Core::Mat4&
     };
     result.isSphere = entity.collider->shape == ColliderShape::Sphere;
     // 回転と非一様スケールを含めた真のAABB（|回転×スケール| × 半幅）。
-    const Core::Vec3 half{entity.collider->size.x * 0.5f, entity.collider->size.y * 0.5f,
-                          entity.collider->size.z * 0.5f};
+    // 負の大きさ（Inspector直接入力等）は0として扱う。負のままでは
+    // 半幅が負になり、判定ごとに食い違う挙動になるため。
+    const Core::Vec3 half{std::max(entity.collider->size.x, 0.0f) * 0.5f,
+                          std::max(entity.collider->size.y, 0.0f) * 0.5f,
+                          std::max(entity.collider->size.z, 0.0f) * 0.5f};
     result.halfExtents = {
         half.x * std::abs(world.m[0][0]) + half.y * std::abs(world.m[1][0]) +
             half.z * std::abs(world.m[2][0]),
@@ -1058,18 +1256,24 @@ ColliderGeometry ComputeColliderGeometry(const Entity& entity, const Core::Mat4&
         half.x * std::abs(world.m[0][2]) + half.y * std::abs(world.m[1][2]) +
             half.z * std::abs(world.m[2][2]),
     };
-    result.radius = entity.collider->radius * std::max({scale.x, scale.y, scale.z});
+    result.radius =
+        std::max(entity.collider->radius, 0.0f) * std::max({scale.x, scale.y, scale.z});
     result.isValid = IsFiniteVec3(result.center) && IsFiniteVec3(result.halfExtents) &&
                      std::isfinite(result.radius);
     return result;
 }
 
-WorldCollider MakeWorldCollider(Scene& scene, Entity& entity,
+WorldCollider MakeWorldCollider(PhysicsWorldCache& cache, std::size_t entityIndex,
                                 const std::set<std::uint32_t>& movedIds) {
+    Entity& entity = cache.scene->GetEntities()[entityIndex];
     WorldCollider result;
     result.entity = &entity;
-    result.body = FindBody(scene, entity);
-    const ColliderGeometry geometry = ComputeColliderGeometry(entity, scene.GetWorldMatrix(entity));
+    result.entityIndex = entityIndex;
+    const std::size_t bodyIndex = cache.FindBodyIndex(entityIndex);
+    result.body = bodyIndex < cache.entitiesSize()
+                      ? &cache.scene->GetEntities()[bodyIndex]
+                      : nullptr;
+    const ColliderGeometry geometry = ComputeColliderGeometry(entity, cache.World(entityIndex));
     result.center = geometry.center;
     result.halfExtents = geometry.halfExtents;
     result.radius = geometry.radius;
@@ -1186,6 +1390,47 @@ bool ComputeCollision(const WorldCollider& a, const WorldCollider& b, Core::Vec3
     const bool hit = CollideSphereBox(b, a, normal, penetration, slack);
     normal = normal * -1.0f;
     return hit;
+}
+
+// 衝突しうるペアの候補をX軸の区間重なりで絞る（ブロードフェーズ）。
+// ComputeCollision が真になりうるペアはX区間が重なるため、候補から
+// 漏れることはない。候補は (i, j) の辞書順に並べ直すので、解決の
+// 適用順序は全ペア走査と同一になる。slack は接触判定の余裕分。
+std::vector<std::pair<std::size_t, std::size_t>> CandidatePairs(
+    const std::vector<WorldCollider>& colliders, float slack) {
+    struct Interval {
+        float minX = 0.0f;
+        float maxX = 0.0f;
+        std::size_t index = 0;
+    };
+    std::vector<Interval> intervals;
+    intervals.reserve(colliders.size());
+    for (std::size_t i = 0; i < colliders.size(); ++i) {
+        const WorldCollider& collider = colliders[i];
+        if (!collider.isValid) {
+            continue; // ComputeCollision が常に偽になるため候補に入れない
+        }
+        const float extentX = collider.isSphere ? collider.radius : collider.halfExtents.x;
+        intervals.push_back(
+            Interval{collider.center.x - extentX, collider.center.x + extentX, i});
+    }
+    std::sort(intervals.begin(), intervals.end(),
+              [](const Interval& a, const Interval& b) { return a.minX < b.minX; });
+    std::vector<std::pair<std::size_t, std::size_t>> pairs;
+    std::vector<Interval> active;
+    for (const Interval& current : intervals) {
+        std::erase_if(active, [&current, slack](const Interval& other) {
+            return other.maxX + slack < current.minX;
+        });
+        for (const Interval& other : active) {
+            pairs.emplace_back(std::min(other.index, current.index),
+                               std::max(other.index, current.index));
+        }
+        active.push_back(current);
+    }
+    std::sort(pairs.begin(), pairs.end());
+    pairs.erase(std::unique(pairs.begin(), pairs.end()), pairs.end());
+    return pairs;
 }
 
 void ApplyVelocityResponse(Entity& entity, Core::Vec3 outwardNormal) {
@@ -1389,14 +1634,16 @@ void Scene::StepPhysics(float deltaTime) {
     // 物理外で移動したコライダ（スクリプトの move 等）をステップ開始時に検出する。
     // 初回ステップ（前回位置なし）は基準作りとして移動扱いにしない。
     m_stepMovedIds.clear();
+    PhysicsWorldCache cache;
+    cache.Build(*this);
     if (!m_prevColliderCenters.empty()) {
-        for (Entity& entity : m_entities) {
+        for (std::size_t i = 0; i < m_entities.size(); ++i) {
+            Entity& entity = m_entities[i];
             if (!entity.collider) {
                 continue;
             }
-            const Core::Mat4 world = GetWorldMatrix(entity);
             const Core::Vec3 center =
-                Core::Mat4TransformPoint(world, entity.collider->offset);
+                Core::Mat4TransformPoint(cache.World(i), entity.collider->offset);
             const auto it = m_prevColliderCenters.find(entity.id);
             if (it == m_prevColliderCenters.end() ||
                 (center - it->second).Length() > 1e-6f) {
@@ -1412,9 +1659,9 @@ void Scene::StepPhysics(float deltaTime) {
         }
     }
     float minExtent = 1.0f;
-    for (Entity& entity : m_entities) {
-        if (entity.collider) {
-            const WorldCollider collider = MakeWorldCollider(*this, entity, m_stepMovedIds);
+    for (std::size_t i = 0; i < m_entities.size(); ++i) {
+        if (m_entities[i].collider) {
+            const WorldCollider collider = MakeWorldCollider(cache, i, m_stepMovedIds);
             const float extent = collider.isSphere
                                      ? collider.radius
                                      : std::min({collider.halfExtents.x, collider.halfExtents.y,
@@ -1439,17 +1686,19 @@ void Scene::StepPhysics(float deltaTime) {
 
     // 解決後の最終状態で接触集合を作り直し、前ステップとの差分で接触開始を通知する。
     // （解決で生じた接触や、ちょうど触れた状態の接触を取りこぼさないため）
+    PhysicsWorldCache finalCache;
+    finalCache.Build(*this);
     std::vector<WorldCollider> colliders;
-    for (Entity& entity : m_entities) {
-        if (entity.collider) {
-            colliders.push_back(MakeWorldCollider(*this, entity, m_stepMovedIds));
+    for (std::size_t i = 0; i < m_entities.size(); ++i) {
+        if (m_entities[i].collider) {
+            colliders.push_back(MakeWorldCollider(finalCache, i, m_stepMovedIds));
         }
     }
     constexpr float kContactSlack = 0.001f;
     std::set<std::pair<std::uint32_t, std::uint32_t>> finalPairs;
     std::map<std::pair<std::uint32_t, std::uint32_t>, bool> finalPairTriggers;
-    for (std::size_t i = 0; i < colliders.size(); ++i) {
-        for (std::size_t j = i + 1; j < colliders.size(); ++j) {
+    for (const auto& [i, j] : CandidatePairs(colliders, kContactSlack)) {
+        {
             const WorldCollider& a = colliders[i];
             const WorldCollider& b = colliders[j];
             if (a.body && a.body == b.body) {
@@ -1495,12 +1744,16 @@ void Scene::StepPhysicsSubstep(
     float deltaTime, std::map<std::pair<std::uint32_t, std::uint32_t>, bool>& seenPairs) {
     constexpr float kGravity = -9.8f;
 
+    // ワールド行列はキャッシュ経由で求める（深い階層で線形探索が連鎖しない）。
+    PhysicsWorldCache cache;
+    cache.Build(*this);
+
     // 重力と速度で動かす。親子の剛体で重力が二重にならないよう、
     // 開始時点のワールド位置を控えてから「開始位置 + 自分の速度×dt」へ置く。
     std::vector<Core::Vec3> beforePositions;
     beforePositions.reserve(m_entities.size());
-    for (const Entity& entity : m_entities) {
-        beforePositions.push_back(GetWorldPosition(entity));
+    for (std::size_t i = 0; i < m_entities.size(); ++i) {
+        beforePositions.push_back(cache.WorldPosition(i));
     }
     for (std::size_t i = 0; i < m_entities.size(); ++i) {
         Entity& entity = m_entities[i];
@@ -1514,29 +1767,28 @@ void Scene::StepPhysicsSubstep(
         if (entity.rigidbody->useGravity) {
             entity.rigidbody->velocity.y += kGravity * deltaTime;
         }
-        SetWorldPosition(entity, beforePositions[i] + entity.rigidbody->velocity * deltaTime);
+        cache.SetWorldPosition(i, beforePositions[i] + entity.rigidbody->velocity * deltaTime);
     }
 
     // 解決を2回繰り返して、角に挟まった場合の押し戻し不足を減らす。
     for (int pass = 0; pass < 2; ++pass) {
         std::vector<WorldCollider> colliders;
-        for (Entity& entity : m_entities) {
-            if (entity.collider) {
-                colliders.push_back(MakeWorldCollider(*this, entity, m_stepMovedIds));
+        for (std::size_t i = 0; i < m_entities.size(); ++i) {
+            if (m_entities[i].collider) {
+                colliders.push_back(MakeWorldCollider(cache, i, m_stepMovedIds));
             }
         }
-        const auto refreshCenters = [this, &colliders](Entity* movedBody) {
+        const auto refreshCenters = [&cache, &colliders](Entity* movedBody) {
             // 押し戻しで動いた剛体とその子孫のコライダ中心を作り直す。
             for (WorldCollider& collider : colliders) {
                 if (collider.body == movedBody || collider.entity == movedBody) {
-                    const Core::Mat4 world = GetWorldMatrix(*collider.entity);
-                    collider.center =
-                        Core::Mat4TransformPoint(world, collider.entity->collider->offset);
+                    collider.center = Core::Mat4TransformPoint(
+                        cache.World(collider.entityIndex), collider.entity->collider->offset);
                 }
             }
         };
-        for (std::size_t i = 0; i < colliders.size(); ++i) {
-            for (std::size_t j = i + 1; j < colliders.size(); ++j) {
+        for (const auto& [i, j] : CandidatePairs(colliders, 0.0f)) {
+            {
                 WorldCollider& a = colliders[i];
                 WorldCollider& b = colliders[j];
                 if (a.body && a.body == b.body) {
@@ -1562,17 +1814,23 @@ void Scene::StepPhysicsSubstep(
                 // 押し戻し先は剛体の所有者（子コライダの場合は親）。キネマティックは自分。
                 Entity* targetA = a.body ? a.body : a.entity;
                 Entity* targetB = b.body ? b.body : b.entity;
+                const std::size_t targetAIndex = cache.IndexOf(*targetA);
+                const std::size_t targetBIndex = cache.IndexOf(*targetB);
                 if (a.isDynamic && b.isDynamic) {
-                    SetWorldPosition(*targetA,
-                                     GetWorldPosition(*targetA) + normal * (penetration * 0.5f));
-                    SetWorldPosition(*targetB,
-                                     GetWorldPosition(*targetB) - normal * (penetration * 0.5f));
+                    cache.SetWorldPosition(
+                        targetAIndex,
+                        cache.WorldPosition(targetAIndex) + normal * (penetration * 0.5f));
+                    cache.SetWorldPosition(
+                        targetBIndex,
+                        cache.WorldPosition(targetBIndex) - normal * (penetration * 0.5f));
                 } else if (a.isDynamic) {
-                    SetWorldPosition(*targetA,
-                                     GetWorldPosition(*targetA) + normal * penetration);
+                    cache.SetWorldPosition(targetAIndex,
+                                           cache.WorldPosition(targetAIndex) +
+                                               normal * penetration);
                 } else if (b.isDynamic) {
-                    SetWorldPosition(*targetB,
-                                     GetWorldPosition(*targetB) - normal * penetration);
+                    cache.SetWorldPosition(targetBIndex,
+                                           cache.WorldPosition(targetBIndex) -
+                                               normal * penetration);
                 }
                 if (a.body) {
                     ApplyVelocityResponse(*a.body, normal);
@@ -1893,7 +2151,8 @@ namespace {
 void EntityFromJson(const Json& item, Entity& entity) {
     // IDは厳密に読む（負数・非整数・真偽値などは無効なID 0 になる）。
     entity.id = IdFromJson(item, "id");
-    entity.name = item.value("name", std::string("Entity"));
+    // 名前も型確認付きで読む（数値等の型違いでシーン全体を失敗させない）。
+    entity.name = StringFromJson(item, "name", std::string("Entity"));
     entity.parentId = IdFromJson(item, "parent");
     // プレハブリンク（v17以降。旧形式には無いので空＝通常エンティティ）。
     entity.prefabPath = StringFromJson(item, "prefab", std::string{});
@@ -2297,55 +2556,128 @@ bool Scene::Deserialize(const std::string& jsonText) {
 
         // IDの重複・欠落（0）を振り直す。振り直し先は元のID集合とも
         // 衝突しない空きIDにする（UINT32_MAX でも溢れない）。
-        std::set<std::uint32_t> originalIds;
+        // 候補は単調に進める（毎回1から探すと重複の多いシーンで二乗時間になる）。
+        std::unordered_set<std::uint32_t> originalIds;
+        originalIds.reserve(loaded.size());
         for (const Entity& entity : loaded) {
             if (entity.id != 0) {
                 originalIds.insert(entity.id);
             }
         }
-        std::set<std::uint32_t> seenIds;
+        std::unordered_set<std::uint32_t> seenIds;
+        seenIds.reserve(loaded.size());
+        std::uint32_t nextCandidate = 1;
         for (Entity& entity : loaded) {
             if (entity.id == 0 || seenIds.count(entity.id) != 0) {
-                std::uint32_t candidate = 1;
-                while (originalIds.count(candidate) != 0 || seenIds.count(candidate) != 0) {
-                    ++candidate;
+                while (nextCandidate == 0 || originalIds.count(nextCandidate) != 0 ||
+                       seenIds.count(nextCandidate) != 0) {
+                    ++nextCandidate;
                 }
-                entity.id = candidate;
+                entity.id = nextCandidate;
+                ++nextCandidate;
             }
             seenIds.insert(entity.id);
         }
 
         // 親子関係を検証する。存在しない親・自己参照・循環はルート（親なし）に落とす。
-        const auto findLoaded = [&loaded](std::uint32_t id) -> const Entity* {
-            for (const Entity& entity : loaded) {
-                if (entity.id == id) {
-                    return &entity;
-                }
-            }
-            return nullptr;
-        };
-        for (Entity& entity : loaded) {
+        // ID→位置の対応表と「検証済み（祖先が循環なくルートへ届く）」の記録を使い、
+        // 深い階層でも全体で線形時間に収める（線形探索の連鎖は三乗時間になる）。
+        std::unordered_map<std::uint32_t, std::size_t> indexById;
+        indexById.reserve(loaded.size());
+        for (std::size_t i = 0; i < loaded.size(); ++i) {
+            indexById.emplace(loaded[i].id, i);
+        }
+        std::vector<char> chainVerified(loaded.size(), 0);
+        std::vector<std::uint32_t> path;
+        std::unordered_set<std::uint32_t> pathSet;
+        for (std::size_t i = 0; i < loaded.size(); ++i) {
+            Entity& entity = loaded[i];
             if (entity.parentId == 0) {
+                chainVerified[i] = 1;
                 continue;
             }
-            bool valid = entity.parentId != entity.id && findLoaded(entity.parentId) != nullptr;
-            std::vector<std::uint32_t> chain{entity.id};
-            const Entity* cursor = valid ? findLoaded(entity.parentId) : nullptr;
-            while (valid && cursor) {
-                if (std::find(chain.begin(), chain.end(), cursor->id) != chain.end()) {
-                    valid = false;
-                    break;
-                }
-                chain.push_back(cursor->id);
-                cursor = cursor->parentId != 0 ? findLoaded(cursor->parentId) : nullptr;
+            if (chainVerified[i] != 0) {
+                continue;
             }
-            if (!valid) {
+            // 直接の親が存在しない・自己参照の場合はここで落とす。
+            const auto parentIt = indexById.find(entity.parentId);
+            if (entity.parentId == entity.id || parentIt == indexById.end()) {
                 Core::LogError("Scene deserialize: invalid parent link fixed");
                 entity.parentId = 0;
+                chainVerified[i] = 1;
+                continue;
+            }
+            // 祖先を辿る。検証済みかルートへ届けば経路全体が検証済みになる。
+            // 経路内で繰り返しが起きれば循環なので、起点の親を落とす
+            // （循環の残りのメンバーは各自の番で落とされる）。
+            // 祖先の親が存在しない場合はそこで辿るのを止める
+            // （その祖先自身が後で落とされ、経路は循環なくルートへ届く）。
+            path.clear();
+            pathSet.clear();
+            path.push_back(entity.id);
+            pathSet.insert(entity.id);
+            std::size_t cursorIndex = parentIt->second;
+            bool cyclic = false;
+            std::uint32_t danglingAncestorId = 0; // 親が存在しない祖先（検証済みにしない）
+            while (true) {
+                const Entity& cursor = loaded[cursorIndex];
+                if (pathSet.count(cursor.id) != 0) {
+                    cyclic = true;
+                    break;
+                }
+                path.push_back(cursor.id);
+                pathSet.insert(cursor.id);
+                if (chainVerified[cursorIndex] != 0 || cursor.parentId == 0) {
+                    break;
+                }
+                const auto nextIt = indexById.find(cursor.parentId);
+                if (nextIt == indexById.end()) {
+                    danglingAncestorId = cursor.id;
+                    break;
+                }
+                cursorIndex = nextIt->second;
+            }
+            if (cyclic) {
+                Core::LogError("Scene deserialize: invalid parent link fixed");
+                entity.parentId = 0;
+                chainVerified[i] = 1;
+            } else {
+                for (std::uint32_t pathId : path) {
+                    if (pathId != danglingAncestorId) {
+                        chainVerified[indexById[pathId]] = 1;
+                    }
+                }
             }
         }
 
-        name = root.value("name", std::string("Untitled"));
+        // 名前を一意にする。名前参照（IK対象・スクリプトの名前検索）は
+        // 最初に一致したエンティティへ解決されるため、同名が複数あると
+        // 参照先が曖昧になる。CreateEntity と同じ連番で後続を改名する
+        // （先頭の解決先は変わらない）。
+        {
+            std::unordered_set<std::string> seenNames;
+            seenNames.reserve(loaded.size());
+            std::unordered_map<std::string, int> nextSuffixByBase;
+            for (Entity& entity : loaded) {
+                if (seenNames.insert(entity.name).second) {
+                    continue;
+                }
+                const std::string baseName = entity.name;
+                int& suffix = nextSuffixByBase[baseName];
+                if (suffix < 1) {
+                    suffix = 1;
+                }
+                std::string candidate;
+                do {
+                    candidate = baseName + " (" + std::to_string(suffix) + ")";
+                    ++suffix;
+                } while (seenNames.count(candidate) != 0);
+                entity.name = candidate;
+                seenNames.insert(candidate);
+            }
+        }
+
+        name = StringFromJson(root, "name", std::string("Untitled"));
         // 画面固定UIのデザイン解像度（v18以降。旧形式は既定の1280x720）。
         const Core::Vec2 uiReference =
             Vec2FromJson(root.value("uiReference", Json()), {1280.0f, 720.0f});
@@ -2447,14 +2779,25 @@ std::string UnifyPrefabPathSeparators(const std::string& path) {
 }
 
 // 一覧からサブツリーのIDを親が先に来る順序で集める（循環でも止まる）。
+// 親→子の対応表で辿る（全件走査の連鎖は大きなサブツリーで二乗時間になる）。
+// 子の並びは一覧順を保つ（対応表は一覧順に積むため、幅優先の順序が従来と一致する）。
 std::vector<std::uint32_t> CollectSubtreeIds(const std::vector<Entity>& entities,
                                              std::uint32_t rootId) {
+    std::unordered_map<std::uint32_t, std::vector<std::uint32_t>> childrenByParent;
+    childrenByParent.reserve(entities.size());
+    for (const Entity& entity : entities) {
+        childrenByParent[entity.parentId].push_back(entity.id);
+    }
     std::vector<std::uint32_t> ids{rootId};
+    std::unordered_set<std::uint32_t> seen{rootId};
     for (std::size_t i = 0; i < ids.size(); ++i) {
-        for (const Entity& entity : entities) {
-            if (entity.parentId == ids[i] &&
-                std::find(ids.begin(), ids.end(), entity.id) == ids.end()) {
-                ids.push_back(entity.id);
+        const auto it = childrenByParent.find(ids[i]);
+        if (it == childrenByParent.end()) {
+            continue;
+        }
+        for (std::uint32_t childId : it->second) {
+            if (seen.insert(childId).second) {
+                ids.push_back(childId);
             }
         }
     }
@@ -2512,18 +2855,14 @@ bool ParsePrefabEntities(const std::string& jsonText, std::vector<Entity>& outEn
         // IDの重複・欠落（0）は親子関係を壊すため失敗として扱う
         // （プレハブファイルはエディタが生成する前提）。
         std::uint32_t rootId = 0;
+        std::unordered_set<std::uint32_t> seenIds;
+        seenIds.reserve(loaded.size());
         for (const Entity& entity : loaded) {
             if (entity.id == 0) {
                 Core::LogError("Prefab parse failed: entity with id 0");
                 return false;
             }
-            int sameIdCount = 0;
-            for (const Entity& other : loaded) {
-                if (other.id == entity.id) {
-                    ++sameIdCount;
-                }
-            }
-            if (sameIdCount > 1) {
+            if (!seenIds.insert(entity.id).second) {
                 Core::LogError("Prefab parse failed: duplicated entity id");
                 return false;
             }
@@ -2540,29 +2879,66 @@ bool ParsePrefabEntities(const std::string& jsonText, std::vector<Entity>& outEn
             return false;
         }
         // 親子関係を検証する。循環は失敗、存在しない親はルートの子に落とす。
-        for (Entity& entity : loaded) {
+        // 対応表と検証済み記録で線形時間にする（深いプレハブで二乗時間にならない）。
+        std::unordered_map<std::uint32_t, std::size_t> indexById;
+        indexById.reserve(loaded.size());
+        for (std::size_t i = 0; i < loaded.size(); ++i) {
+            indexById.emplace(loaded[i].id, i);
+        }
+        std::vector<char> chainVerified(loaded.size(), 0);
+        chainVerified[indexById[rootId]] = 1;
+        std::vector<std::uint32_t> path;
+        std::unordered_set<std::uint32_t> pathSet;
+        for (std::size_t i = 0; i < loaded.size(); ++i) {
+            Entity& entity = loaded[i];
             if (entity.id == rootId) {
                 entity.prefabPath.clear();
                 continue;
             }
-            if (entity.parentId == 0 || !FindInList(loaded, entity.parentId)) {
+            if (entity.parentId == 0 || indexById.count(entity.parentId) == 0) {
                 entity.parentId = rootId;
+                chainVerified[i] = 1;
                 continue;
             }
-            std::vector<std::uint32_t> chain{entity.id};
-            const Entity* cursor = FindInList(loaded, entity.parentId);
+            if (chainVerified[i] != 0) {
+                continue;
+            }
+            path.clear();
+            pathSet.clear();
+            path.push_back(entity.id);
+            pathSet.insert(entity.id);
+            std::size_t cursorIndex = indexById[entity.parentId];
             bool cyclic = false;
-            while (cursor) {
-                if (std::find(chain.begin(), chain.end(), cursor->id) != chain.end()) {
+            std::uint32_t danglingAncestorId = 0;
+            while (true) {
+                const Entity& cursor = loaded[cursorIndex];
+                if (pathSet.count(cursor.id) != 0) {
                     cyclic = true;
                     break;
                 }
-                chain.push_back(cursor->id);
-                cursor = cursor->parentId != 0 ? FindInList(loaded, cursor->parentId) : nullptr;
+                path.push_back(cursor.id);
+                pathSet.insert(cursor.id);
+                if (chainVerified[cursorIndex] != 0) {
+                    break;
+                }
+                if (cursor.parentId == 0) {
+                    break; // ルートへ届いた（ルートは検証済みのはずだが念のため）
+                }
+                const auto nextIt = indexById.find(cursor.parentId);
+                if (nextIt == indexById.end()) {
+                    danglingAncestorId = cursor.id;
+                    break;
+                }
+                cursorIndex = nextIt->second;
             }
             if (cyclic) {
                 Core::LogError("Prefab parse failed: cyclic parent link");
                 return false;
+            }
+            for (std::uint32_t pathId : path) {
+                if (pathId != danglingAncestorId) {
+                    chainVerified[indexById[pathId]] = 1;
+                }
             }
         }
         outEntities = std::move(loaded);

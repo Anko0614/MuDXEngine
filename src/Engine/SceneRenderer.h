@@ -4,6 +4,7 @@
 #include <map>
 #include <set>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -299,6 +300,14 @@ private:
     Microsoft::WRL::ComPtr<ID3D11BlendState> m_alphaToCoverageNoColorBlendState;
     Core::Mat4 m_currentView;
     Core::Mat4 m_currentProjection;
+    // Render() 内のワールド行列キャッシュ。GetWorldMatrix は親を辿るたびに
+    // 線形探索するため、深い階層では描画が二乗〜三乗時間になる。
+    // Render() の開始で捨て、対応表とメモ化で全エンティティ分を線形時間にする。
+    const Scene* m_worldCacheScene = nullptr;
+    std::unordered_map<std::uint32_t, const Entity*> m_worldCacheById;
+    std::unordered_map<std::uint32_t, Core::Mat4> m_worldCache;
+    // キャッシュ経由のワールド行列（GetWorldMatrix と同じ合成順序）。
+    Core::Mat4 WorldMatrixOf(const Scene& scene, const Entity& entity);
     // スキニング用（ボーン行列は float4 行として渡す。最大1024ボーン）。
     Graphics::StructuredBuffer m_bonePaletteBuffer;
     Graphics::StructuredBuffer m_boneNormalPaletteBuffer;

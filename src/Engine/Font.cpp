@@ -1,6 +1,7 @@
 #include "Font.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <fstream>
 
@@ -183,6 +184,15 @@ Font::Glyph Font::RasterizeGlyph(std::uint32_t codepoint) {
     if (width <= 0 || height <= 0) {
         return glyph; // 空白など
     }
+    // アトラスより大きいグリフは配置できない。幅の検査がないと棚の行を
+    // 越えて書き込み、アトラス末尾を超える場合があるため、ここで止める。
+    if (width > kAtlasSize || height > kAtlasSize) {
+        if (!m_atlasFullLogged) {
+            Core::LogError("Font glyph is larger than the atlas; it will not render");
+            m_atlasFullLogged = true;
+        }
+        return glyph;
+    }
 
     // シェルフ方式でアトラスへ配置する（1pxのパディング付き）。
     constexpr int kPadding = 1;
@@ -270,7 +280,7 @@ float Font::MeasureLineWidth(const std::string& utf8Line) {
 std::vector<Font::Quad> Font::LayoutText(const std::string& utf8Text, float size,
                                          Alignment alignment) {
     std::vector<Quad> quads;
-    if (!m_loaded || size <= 0.0f) {
+    if (!m_loaded || !std::isfinite(size) || size <= 0.0f) {
         return quads;
     }
     const std::vector<std::string> lines = SplitLines(utf8Text);

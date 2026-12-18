@@ -1,6 +1,7 @@
 #include "ScriptSystem.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -217,6 +218,10 @@ NativeVec3 MUDX_CDECL NativeGetRotation(std::uint32_t id) {
 }
 
 void MUDX_CDECL NativeSetRotation(std::uint32_t id, NativeVec3 value) {
+    // 非有限値はTransformへ入れない（NaN伝播でシーンが壊れるため）。
+    if (!std::isfinite(value.x) || !std::isfinite(value.y) || !std::isfinite(value.z)) {
+        return;
+    }
     if (Entity* entity = ResolveEntity(id)) {
         entity->transform.rotation = {value.x * kDegToRad, value.y * kDegToRad,
                                       value.z * kDegToRad};
@@ -233,12 +238,18 @@ NativeVec3 MUDX_CDECL NativeGetScale(std::uint32_t id) {
 }
 
 void MUDX_CDECL NativeSetScale(std::uint32_t id, NativeVec3 value) {
+    if (!std::isfinite(value.x) || !std::isfinite(value.y) || !std::isfinite(value.z)) {
+        return;
+    }
     if (Entity* entity = ResolveEntity(id)) {
         entity->transform.scale = {value.x, value.y, value.z};
     }
 }
 
 void MUDX_CDECL NativeSetColor(std::uint32_t id, float r, float g, float b, float a) {
+    if (!std::isfinite(r) || !std::isfinite(g) || !std::isfinite(b) || !std::isfinite(a)) {
+        return;
+    }
     if (Entity* entity = ResolveEntity(id)) {
         if (entity->meshRenderer) {
             entity->meshRenderer->color = {r, g, b, a};
@@ -262,6 +273,9 @@ NativeVec3 MUDX_CDECL NativeGetVelocity(std::uint32_t id) {
 }
 
 void MUDX_CDECL NativeSetVelocity(std::uint32_t id, NativeVec3 value) {
+    if (!std::isfinite(value.x) || !std::isfinite(value.y) || !std::isfinite(value.z)) {
+        return;
+    }
     if (Entity* entity = ResolveEntity(id); entity && entity->rigidbody) {
         entity->rigidbody->velocity = {value.x, value.y, value.z};
     }
@@ -1464,6 +1478,9 @@ void ScriptSystem::DispatchUiClicks(Scene& scene,
         return;
     }
     m_impl->scene = &scene;
+    // クリック通知はステップ外（フレーム処理）から呼ばれるため、通知中の
+    // ネイティブAPIが古いコンテキストを見ないよう現在のシーンで張り直す。
+    m_impl->SetContext(g_context.input);
     RuntimeHost& runtime = GetRuntimeHost();
     // クリックは全スクリプトへ通知する（ボタン名で振り分ける想定）。
     // 通知中にスクリプトがエンティティを削除しても安全なよう、ID列で回す。

@@ -35,6 +35,10 @@ void Texture::AnalyzeAlpha(const std::uint8_t* rgbaPixels, std::uint32_t width,
 
 bool Texture::CreateFromPixels(ID3D11Device* device, const std::uint8_t* rgbaPixels,
                                std::uint32_t width, std::uint32_t height, bool srgb) {
+    if (rgbaPixels == nullptr || !IsSupportedTextureSize(width, height)) {
+        Core::LogError("CreateTexture2D (texture) failed: unsupported size");
+        return false;
+    }
     m_width = width;
     m_height = height;
     AnalyzeAlpha(rgbaPixels, width, height);
@@ -133,14 +137,22 @@ bool DecodeWithWic(ID3D11Device* device, Texture& texture, bool srgb,
                         UINT width = 0;
                         UINT height = 0;
                         converter->GetSize(&width, &height);
-                        std::vector<std::uint8_t> pixels(static_cast<size_t>(width) * height * 4);
-                        hr = converter->CopyPixels(nullptr, width * 4,
-                                                   static_cast<UINT>(pixels.size()), pixels.data());
-                        if (SUCCEEDED(hr)) {
-                            succeeded =
-                                texture.CreateFromPixels(device, pixels.data(), width, height, srgb);
+                        // 壊れた画像の巨大寸法で巨大な配列確保を試みない。
+                        if (!IsSupportedTextureSize(width, height)) {
+                            Core::LogError("WIC image size is not supported");
+                            hr = E_FAIL;
                         } else {
-                            Core::LogError("WIC CopyPixels failed");
+                            std::vector<std::uint8_t> pixels(
+                                static_cast<size_t>(width) * height * 4);
+                            hr = converter->CopyPixels(nullptr, width * 4,
+                                                       static_cast<UINT>(pixels.size()),
+                                                       pixels.data());
+                            if (SUCCEEDED(hr)) {
+                                succeeded = texture.CreateFromPixels(device, pixels.data(),
+                                                                     width, height, srgb);
+                            } else {
+                                Core::LogError("WIC CopyPixels failed");
+                            }
                         }
                     } else {
                         Core::LogError("WIC format conversion failed");

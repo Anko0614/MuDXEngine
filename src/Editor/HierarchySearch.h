@@ -168,8 +168,14 @@ inline bool HierarchyEntityMatches(const HierarchyEntityInfo& entity,
     return HierarchyEntityMatches(entity, conditions, entity.parentId == 0);
 }
 
-// 検索結果を計算する。一致したエンティティの祖先は表示対象に加え、強制展開の対象にする。
-// 循環した親子関係でも、辿ったIDを覚えて止まる。
+// 検索結果を計算する。一致したエンティティとその祖先を表示対象にし、
+// 祖先は強制展開の対象にする。
+//
+// 祖先の集合は「自分以外の一致エンティティを子孫に持つエンティティ」と
+// 等しいため、一致ごとに祖先を辿るのではなく、子孫側から一致数を集計して
+// 一度に求める（一致ごとに辿ると深い階層で二乗時間になる）。
+// 循環した親子関係では循環全体を1つの単位として集計し、循環内の一致が
+// 自分だけの場合は自分を展開対象にしない（従来の祖先辿りと同じ結果）。
 inline HierarchyFilterResult ComputeHierarchyFilter(
     const std::vector<HierarchyEntityInfo>& entities,
     const HierarchySearchConditions& conditions) {
@@ -180,38 +186,212 @@ inline HierarchyFilterResult ComputeHierarchyFilter(
     result.filtering = true;
 
     std::unordered_map<std::uint32_t, std::uint32_t> parentById;
+    parentById.reserve(entities.size());
     for (const HierarchyEntityInfo& entity : entities) {
         parentById[entity.id] = entity.parentId;
     }
+    const auto parentOf = [&parentById](std::uint32_t id) -> std::uint32_t {
+        const auto it = parentById.find(id);
+        if (it == parentById.end() || it->second == 0 ||
+            parentById.find(it->second) == parentById.end()) {
+            return 0; // 親なし・親欠落は辿りの終端
+        }
+        return it->second;
+    };
 
+    std::unordered_set<std::uint32_t> matchIds;
     for (const HierarchyEntityInfo& entity : entities) {
         // 親が存在しないエンティティは表示上ルートとして扱うため、
         // ルート条件でもルートとして判定する。
         const bool isRoot = entity.parentId == 0 ||
                             parentById.find(entity.parentId) == parentById.end();
-        if (!HierarchyEntityMatches(entity, conditions, isRoot)) {
+        if (HierarchyEntityMatches(entity, conditions, isRoot)) {
+            ++result.matchCount;
+            matchIds.insert(entity.id);
+            result.visibleIds.insert(entity.id);
+        }
+    }
+    if (matchIds.empty()) {
+        return result;
+    }
+
+    // 子一覧（親子関係の逆向き）。
+    std::unordered_map<std::uint32_t, std::vector<std::uint32_t>> childrenById;
+    childrenById.reserve(parentById.size());
+    for (const auto& [id, parentId] : parentById) {
+        if (parentId != 0 && parentById.find(parentId) != parentById.end()) {
+            childrenById[parentId].push_back(id);
+        }
+    }
+
+    // 循環の検出（親を辿る経路上の再訪で判定する）。循環IDは0以上、非循環は-1。
+    std::unordered_map<std::uint32_t, int> cycleIdById;
+    cycleIdById.reserve(parentById.size());
+    {
+        std::unordered_map<std::uint32_t, int> state; // 0:未訪問 1:経路上 2:完了
+        state.reserve(parentById.size());
+        int nextCycleId = 0;
+        std::vector<std::uint32_t> path;
+        std::unordered_map<std::uint32_t, std::size_t> pathIndex;
+        for (const auto& [startId, startParent] : parentById) {
+            (void)startParent;
+            if (state[startId] != 0) {
+                continue;
+            }
+            path.clear();
+            pathIndex.clear();
+            std::uint32_t current = startId;
+            while (current != 0 && state[current] == 0) {
+                state[current] = 1;
+                pathIndex[current] = path.size();
+                path.push_back(current);
+                current = parentOf(current);
+            }
+            if (current != 0 && state[current] == 1) {
+                const auto it = pathIndex.find(current);
+                if (it != pathIndex.end()) {
+                    for (std::size_t i = it->second; i < path.size(); ++i) {
+                        cycleIdById[path[i]] = nextCycleId;
+                    }
+                    ++nextCycleId;
+                }
+            }
+            for (std::uint32_t id : path) {
+                state[id] = 2;
+            }
+        }
+    }
+    const auto cycleIdOf = [&cycleIdById](std::uint32_t id) {
+        const auto it = cycleIdById.find(id);
+        return it == cycleIdById.end() ? -1 : it->second;
+    };
+
+    // 子孫側の一致数を集計する。循環内の辺は集計順序から外し、
+    // 循環は後でまとめて扱う（循環へ流れ込む木の分だけ先に数える）。
+    std::unordered_map<std::uint32_t, std::size_t> subtreeMatchCount;
+    subtreeMatchCount.reserve(parentById.size());
+    std::unordered_map<std::uint32_t, std::size_t> remainingChildren;
+    remainingChildren.reserve(parentById.size());
+    std::vector<std::uint32_t> ready;
+    for (const auto& [id, parentId] : parentById) {
+        (void)parentId;
+        subtreeMatchCount[id] = matchIds.find(id) != matchIds.end() ? 1 : 0;
+        std::size_t effectiveChildren = 0;
+        const auto childrenIt = childrenById.find(id);
+        if (childrenIt != childrenById.end()) {
+            for (std::uint32_t childId : childrenIt->second) {
+                const bool cycleEdge =
+                    cycleIdOf(id) >= 0 && cycleIdOf(childId) == cycleIdOf(id);
+                if (!cycleEdge) {
+                    ++effectiveChildren;
+                }
+            }
+        }
+        remainingChildren[id] = effectiveChildren;
+        if (effectiveChildren == 0) {
+            ready.push_back(id);
+        }
+    }
+    while (!ready.empty()) {
+        const std::uint32_t id = ready.back();
+        ready.pop_back();
+        const std::uint32_t parentId = parentOf(id);
+        if (parentId == 0) {
             continue;
         }
-        ++result.matchCount;
-        result.visibleIds.insert(entity.id);
+        const bool cycleEdge = cycleIdOf(id) >= 0 && cycleIdOf(parentId) == cycleIdOf(id);
+        if (cycleEdge) {
+            continue; // 循環内の集計は後段でまとめる
+        }
+        subtreeMatchCount[parentId] += subtreeMatchCount[id];
+        if (--remainingChildren[parentId] == 0) {
+            ready.push_back(parentId);
+        }
+    }
 
-        // 祖先を辿って表示と展開の対象にする（循環対策に辿ったIDを記録する）。
-        // 存在しない親IDは対象にしない（親が壊れたエンティティはルートとして表示される）。
-        std::unordered_set<std::uint32_t> visited;
-        visited.insert(entity.id);
-        std::uint32_t current = entity.parentId;
-        while (current != 0 && visited.find(current) == visited.end()) {
-            const auto it = parentById.find(current);
-            if (it == parentById.end()) {
-                break;
-            }
-            visited.insert(current);
-            result.visibleIds.insert(current);
-            result.expandIds.insert(current);
-            current = it->second;
+    // 循環ごとの一致数（循環自体＋流れ込む木）。
+    std::unordered_map<int, std::size_t> cycleMatchCount;
+    for (const auto& [id, cycleId] : cycleIdById) {
+        cycleMatchCount[cycleId] += subtreeMatchCount[id];
+    }
+
+    for (const auto& [id, parentId] : parentById) {
+        (void)parentId;
+        const bool isMatch = matchIds.find(id) != matchIds.end();
+        const int cycleId = cycleIdOf(id);
+        const std::size_t total = cycleId >= 0 ? cycleMatchCount[cycleId]
+                                               : subtreeMatchCount[id];
+        // 自分以外の一致を子孫に持てば祖先として表示・展開する。
+        if (total > (isMatch ? 1u : 0u)) {
+            result.visibleIds.insert(id);
+            result.expandIds.insert(id);
         }
     }
     return result;
+}
+
+// Hierarchy描画でルートとして描くエンティティIDの一覧（入力順）。
+// 通常のルート（親なし）に加え、親が存在しないエンティティと、
+// 循環した親子関係でどのルートからも辿り着けない表示対象も含める。
+// これらを含めないと、条件に一致しても画面に出ないエンティティが生まれる。
+// 循環側は代表1件だけをルートにし、残りはその子孫として描かれる
+// （描画側の循環ガードと組み合わせて無限再帰を防ぐ）。
+inline std::vector<std::uint32_t> ComputeHierarchyDrawRoots(
+    const std::vector<HierarchyEntityInfo>& entities, const HierarchyFilterResult& filter) {
+    std::unordered_map<std::uint32_t, std::uint32_t> parentById;
+    parentById.reserve(entities.size());
+    for (const HierarchyEntityInfo& entity : entities) {
+        parentById[entity.id] = entity.parentId;
+    }
+    const auto isDrawRoot = [&parentById](const HierarchyEntityInfo& entity) {
+        return entity.parentId == 0 ||
+               parentById.find(entity.parentId) == parentById.end();
+    };
+
+    std::unordered_map<std::uint32_t, std::vector<std::uint32_t>> childrenById;
+    childrenById.reserve(entities.size());
+    for (const HierarchyEntityInfo& entity : entities) {
+        if (entity.parentId != 0) {
+            childrenById[entity.parentId].push_back(entity.id);
+        }
+    }
+
+    std::vector<std::uint32_t> roots;
+    std::unordered_set<std::uint32_t> reached;
+    reached.reserve(entities.size());
+    // ルート候補から表示対象の子孫を辿り、到達済みを記録する。
+    const auto markReached = [&childrenById, &filter, &reached](std::uint32_t rootId) {
+        std::vector<std::uint32_t> stack{rootId};
+        while (!stack.empty()) {
+            const std::uint32_t id = stack.back();
+            stack.pop_back();
+            if (!filter.IsVisible(id) || !reached.insert(id).second) {
+                continue;
+            }
+            const auto it = childrenById.find(id);
+            if (it != childrenById.end()) {
+                for (std::uint32_t childId : it->second) {
+                    stack.push_back(childId);
+                }
+            }
+        }
+    };
+    for (const HierarchyEntityInfo& entity : entities) {
+        if (isDrawRoot(entity) && filter.IsVisible(entity.id)) {
+            roots.push_back(entity.id);
+            markReached(entity.id);
+        }
+    }
+    // どのルートからも辿り着けない表示対象（循環した親子関係）は、
+    // 代表をルートにして描く。描画側は辿り中のIDで循環を打ち切る。
+    for (const HierarchyEntityInfo& entity : entities) {
+        if (filter.IsVisible(entity.id) &&
+            reached.find(entity.id) == reached.end()) {
+            roots.push_back(entity.id);
+            markReached(entity.id);
+        }
+    }
+    return roots;
 }
 
 // 名前検索だけの従来の呼び出し（条件なしとして計算する）。

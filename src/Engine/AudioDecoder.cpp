@@ -26,7 +26,9 @@ void ConvertToTarget(const std::vector<float>& interleaved, std::uint32_t channe
     outAudio.sampleRate = kTargetSampleRate;
     outAudio.channels = 2;
     outAudio.samples.clear();
-    if (channels == 0 || sampleRate == 0 || interleaved.empty()) {
+    // 異常なサンプルレート（1Hz等）は変換後のフレーム数を際限なく
+    // 膨らませて巨大確保になるため、実用範囲外は無効として扱う。
+    if (channels == 0 || sampleRate < 4000 || sampleRate > 768000 || interleaved.empty()) {
         return;
     }
     const std::size_t frameCount = interleaved.size() / channels;
