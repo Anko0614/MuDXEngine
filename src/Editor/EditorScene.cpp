@@ -4616,19 +4616,9 @@ void EditorScene::DrawHierarchyPanel() {
     // アセットのドロップでエンティティを作成する（パネルの空き領域が受け付け範囲）。
     ImVec2 dropArea = ImGui::GetContentRegionAvail();
     dropArea.y = dropArea.y < 24.0f ? 24.0f : dropArea.y;
-    ImGui::Dummy(dropArea);
-    // 空き領域の右クリックで作成メニューを出す。
-    if (ImGui::BeginPopupContextWindow("HierarchyContext",
-                                       ImGuiPopupFlags_MouseButtonRight |
-                                           ImGuiPopupFlags_NoOpenOverItems)) {
-        if (m_playing) {
-            ImGui::TextDisabled("Structural changes are disabled during Play.");
-        }
-        ImGui::BeginDisabled(m_playing);
-        DrawCreateEntityMenuItems(0);
-        ImGui::EndDisabled();
-        ImGui::EndPopup();
-    }
+    // Dummy はIDを持たないため、ドロップ先のIDが矩形から導出され不安定になる。
+    // ID付きの不可視ボタンで空き領域を作り、直後にドロップ先を付ける。
+    ImGui::InvisibleButton("##HierarchyBackground", dropArea);
     if (ImGui::BeginDragDropTarget()) {
         if (const ImGuiPayload* payload = ImGui::AcceptDragDropPayload("MUDX_ASSET")) {
             const std::string dropped(static_cast<const char*>(payload->Data),
@@ -4664,6 +4654,16 @@ void EditorScene::DrawHierarchyPanel() {
             }
         }
         ImGui::EndDragDropTarget();
+    }
+    // 空き領域の右クリックで作成メニューを出す（背景ボタンへのポップアップ）。
+    if (ImGui::BeginPopupContextItem("HierarchyContext")) {
+        if (m_playing) {
+            ImGui::TextDisabled("Structural changes are disabled during Play.");
+        }
+        ImGui::BeginDisabled(m_playing);
+        DrawCreateEntityMenuItems(0);
+        ImGui::EndDisabled();
+        ImGui::EndPopup();
     }
     ExecutePendingHierarchyAction();
     // 次フレームの範囲選択で使う表示順を確定する。
@@ -5505,14 +5505,52 @@ void EditorScene::DrawAssetGridNode(const AssetTreeNode& node) {
 
     for (const AssetGridSection& section : sections) {
         // フォルダ見出し（パス）。見出し文が重なってもIDが衝突しないよう節ごとに分ける。
+        // SeparatorText はIDを持たないため、直後に BeginDragDropSource を呼ぶと
+        // Debugビルドで IM_ASSERT(0) に当たる。ID付きの不可視ボタンで見出し行を
+        // 作り、SeparatorText と同じ見た目を描画リストで描く。
         ImGui::PushID(section.folderPath.c_str());
-        ImGui::SeparatorText(section.folderPath.c_str());
-        ImGui::PopID();
+        {
+            const ImGuiStyle& style = ImGui::GetStyle();
+            const ImVec2 padding = style.SeparatorTextPadding;
+            const float headerHeight =
+                std::max(ImGui::GetTextLineHeight() + padding.y * 2.0f,
+                         style.SeparatorTextBorderSize);
+            ImGui::InvisibleButton("##AssetFolderHeader",
+                                   {ImGui::GetContentRegionAvail().x, headerHeight});
+            const ImVec2 headerMin = ImGui::GetItemRectMin();
+            const ImVec2 headerMax = ImGui::GetItemRectMax();
+            ImDrawList* drawList = ImGui::GetWindowDrawList();
+            if (ImGui::IsItemHovered()) {
+                drawList->AddRectFilled(headerMin, headerMax,
+                                        ImGui::GetColorU32(ImGuiCol_HeaderHovered), 2.0f);
+            }
+            const std::string label = TruncateTextToWidth(
+                section.folderPath, headerMax.x - headerMin.x - padding.x * 2.0f);
+            const ImVec2 labelSize = ImGui::CalcTextSize(label.c_str());
+            const ImVec2 labelPos{headerMin.x + padding.x,
+                                  headerMin.y + (headerHeight - labelSize.y) * 0.5f};
+            const float lineY = std::trunc((headerMin.y + headerMax.y) * 0.5f) + 1.0f;
+            const ImU32 lineColor = ImGui::GetColorU32(ImGuiCol_Separator);
+            const float lineLeftEnd = labelPos.x - style.ItemSpacing.x;
+            const float lineRightStart = labelPos.x + labelSize.x + style.ItemSpacing.x;
+            if (lineLeftEnd > headerMin.x) {
+                drawList->AddLineH(headerMin.x, lineLeftEnd, lineY, lineColor,
+                                   style.SeparatorTextBorderSize,
+                                   ImDrawFlags_StrokeCenterBiased);
+            }
+            if (headerMax.x > lineRightStart) {
+                drawList->AddLineH(lineRightStart, headerMax.x, lineY, lineColor,
+                                   style.SeparatorTextBorderSize,
+                                   ImDrawFlags_StrokeCenterBiased);
+            }
+            drawList->AddText(labelPos, ImGui::GetColorU32(ImGuiCol_Text), label.c_str());
+        }
         if (section.folder != nullptr) {
             HandleAssetFolderInteraction(*section.folder);
         } else {
             HandleAssetsRootInteraction("AssetGridRootHeader");
         }
+        ImGui::PopID();
         int column = 0;
         for (const AssetTreeNode* file : section.files) {
             if (column > 0) {
