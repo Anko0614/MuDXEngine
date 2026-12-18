@@ -1880,8 +1880,10 @@ void SceneRenderer::DrawScreenUi(const Scene& scene, const ScreenUiSystem* scree
             return;
         }
         SpriteConstants constants;
+        // スプライト四角形はY上向き前提（+y側の頂点がUVの上端）で作られている。
+        // ピクセル座標は+y下向きのため、Y拡縮を反転しないと上下が逆になる。
         constants.mvp = Core::Mat4Multiply(
-            Core::Mat4Multiply(Core::Mat4Scaling(quadWidth, quadHeight, 1.0f),
+            Core::Mat4Multiply(Core::Mat4Scaling(quadWidth, -quadHeight, 1.0f),
                                Core::Mat4Translation(centerX, centerY, 0.0f)),
             pixelToNdc);
         constants.tint = tint;
