@@ -149,6 +149,8 @@ private:
     void UpdateAutosave(float deltaTime);
     // 現在の編集状態を復旧ファイルへ書き出す（成功したら true）。
     bool WriteAutosaveNow();
+    // 指定したシーンJSONを復旧ファイルへ書き出す（Play中の編集スナップショット用）。
+    AutosaveWriteResult WriteAutosaveJson(const std::string& json);
     // 指定シーン（相対パス。空は未保存シーン）の復旧ファイルを消す。
     void DeleteAutosaveFile(const std::string& sceneRelativePath);
     // 現在のシーンの復旧ファイルを消す（通常保存・破棄・正常終了時）。
@@ -370,6 +372,10 @@ private:
     bool m_multiViewportSetting = true;
     bool m_multiViewportEnabled = false;
     bool m_platformWindowsPending = false; // Present後に描画すべきプラットフォームウィンドウがあるか
+    // プラットフォームウィンドウからの入力転送の状態。
+    bool m_platformInputForwarded = false;   // 前フレームに転送していたか（解放判定用）
+    bool m_platformWasMainForeground = true; // 前フレームにメインが前面だったか（移動量の二重計上防止）
+    bool m_forwardedMouseDown[3] = {};       // 転送中のマウスボタン（左・右・中、ドラッグ継続用）
     // ショートカット割り当てと一覧ウィンドウの状態。
     ShortcutManager m_shortcuts;
     ShortcutWindowState m_shortcutWindowState;

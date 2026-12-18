@@ -2,13 +2,21 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <ctime>
 #include <filesystem>
+#include <limits>
 #include <string>
 #include <utility>
 #include <vector>
+
+#ifdef _WIN32
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
 
 #include "imgui.h"
 #include "nlohmann/json.hpp"
@@ -77,9 +85,39 @@ inline AutosaveDecision DecideAutosave(const AutosaveGateInput& input) {
     return AutosaveDecision::Write;
 }
 
+// シーンパスの同一判定。区切り文字の揺れと大文字小文字の違いを吸収する
+// （Windowsのファイルシステムは大文字小文字を区別しないため、表記違いで
+// 復旧候補と一致せず上書きしてしまう事故を防ぐ）。大文字小文字の吸収は
+// ASCII範囲のみ（非ASCIIの大小対応は扱わない）。
+inline std::string NormalizeScenePathForCompare(const std::string& path) {
+    std::string normalized;
+    normalized.reserve(path.size());
+    for (const char c : path) {
+        if (c == '\\') {
+            normalized += '/';
+        } else if (c >= 'A' && c <= 'Z') {
+            normalized += static_cast<char>(c - 'A' + 'a');
+        } else {
+            normalized += c;
+        }
+    }
+    while (normalized.rfind("./", 0) == 0) {
+        normalized.erase(0, 2);
+    }
+    return normalized;
+}
+
+inline bool ScenePathEquals(const std::string& a, const std::string& b) {
+    return NormalizeScenePathForCompare(a) == NormalizeScenePathForCompare(b);
+}
+
 // 復旧ファイルの保存先（プロジェクトフォルダ基準）。
-// シーンの相対パスを .mudx/autosave/ 配下へ写し、拡張子を .autosave.json にする。
+// シーンの相対パスを .mudx/autosave/ 配下へ写し、ファイル名の末尾へ
+// .autosave.json を付ける（拡張子を落とさないため、未保存シーン用の
+// untitled.autosave.json とルートの untitled.json が衝突しない）。
 // 未保存シーン（空パス）は untitled.autosave.json になる。
+// ".." やルート指定を含む相対パスは要素単位で除去し、autosave フォルダの
+// 外へ出ないようにする（呼び出し側の検証に加えた二重の防御）。
 inline std::filesystem::path AutosaveFilePathFor(const std::filesystem::path& projectDir,
                                                  const std::string& sceneRelativePath) {
     namespace fs = std::filesystem;
@@ -87,9 +125,47 @@ inline std::filesystem::path AutosaveFilePathFor(const std::filesystem::path& pr
     if (sceneRelativePath.empty()) {
         return base / L"untitled.autosave.json";
     }
-    fs::path relative(std::u8string(sceneRelativePath.begin(), sceneRelativePath.end()));
-    std::wstring stem = relative.stem().wstring();
-    return base / relative.parent_path() / (stem + L".autosave.json");
+    const fs::path relative(std::u8string(sceneRelativePath.begin(), sceneRelativePath.end()));
+    fs::path sanitized;
+    for (const fs::path& part : relative) {
+        if (part == L".." || part == L"." || part == relative.root_name() ||
+            part == relative.root_directory()) {
+            continue;
+        }
+        sanitized /= part;
+    }
+    if (sanitized.empty() || sanitized.filename().empty()) {
+        return base / L"untitled.autosave.json";
+    }
+    fs::path fileName = sanitized.filename();
+    fileName += L".autosave.json";
+    return base / sanitized.parent_path() / fileName;
+}
+
+// 旧形式（拡張子を落として .autosave.json を付ける）の復旧ファイル保存先。
+// 旧形式で残った復旧ファイルを通常保存時に片付けるために使う。
+inline std::filesystem::path LegacyAutosaveFilePathFor(const std::filesystem::path& projectDir,
+                                                       const std::string& sceneRelativePath) {
+    namespace fs = std::filesystem;
+    const fs::path base = projectDir / L".mudx" / L"autosave";
+    if (sceneRelativePath.empty()) {
+        return base / L"untitled.autosave.json";
+    }
+    const fs::path relative(std::u8string(sceneRelativePath.begin(), sceneRelativePath.end()));
+    fs::path sanitized;
+    for (const fs::path& part : relative) {
+        if (part == L".." || part == L"." || part == relative.root_name() ||
+            part == relative.root_directory()) {
+            continue;
+        }
+        sanitized /= part;
+    }
+    if (sanitized.empty()) {
+        return base / L"untitled.autosave.json";
+    }
+    fs::path fileName = sanitized.stem();
+    fileName += L".autosave.json";
+    return base / sanitized.parent_path() / fileName;
 }
 
 // 復旧ファイルの形式バージョン。
@@ -113,6 +189,29 @@ inline std::string SerializeAutosaveFile(const AutosaveMeta& meta,
     return root.dump(2, ' ', false, nlohmann::json::error_handler_t::replace);
 }
 
+// JSONの数値をUnix秒として読む。範囲外の値は端へ寄せる
+// （double から int64 への範囲外変換は未定義動作のため、変換前に制限する）。
+inline std::int64_t ParseUnixSecondsValue(const nlohmann::json& value) {
+    if (value.is_number_unsigned()) {
+        const std::uint64_t raw = value.get<std::uint64_t>();
+        return raw > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())
+                   ? std::numeric_limits<std::int64_t>::max()
+                   : static_cast<std::int64_t>(raw);
+    }
+    if (value.is_number_integer()) {
+        return value.get<std::int64_t>();
+    }
+    if (value.is_number_float()) {
+        const double raw = value.get<double>();
+        if (!std::isfinite(raw)) {
+            return 0;
+        }
+        constexpr double kSafeLimit = 9.0e18; // int64 の範囲内に収まる上限
+        return static_cast<std::int64_t>(std::clamp(raw, -kSafeLimit, kSafeLimit));
+    }
+    return 0;
+}
+
 // 復旧ファイルのテキストを読む（型確認付き）。
 // 壊れている場合や形式が違う場合は false を返し、出力は変えない。
 inline bool ParseAutosaveFile(const std::string& text, AutosaveMeta& outMeta,
@@ -122,8 +221,10 @@ inline bool ParseAutosaveFile(const std::string& text, AutosaveMeta& outMeta,
         return false;
     }
     const auto versionIt = root.find("mudxAutosave");
-    if (versionIt == root.end() || !versionIt->is_number_integer() ||
-        versionIt->get<int>() != kAutosaveFileVersion) {
+    // int への変換で大きな値が巻き戻って一致しないよう、64bitで比較する。
+    if (versionIt == root.end() ||
+        (!versionIt->is_number_integer() && !versionIt->is_number_unsigned()) ||
+        ParseUnixSecondsValue(*versionIt) != kAutosaveFileVersion) {
         return false;
     }
     const auto sceneIt = root.find("scene");
@@ -141,11 +242,11 @@ inline bool ParseAutosaveFile(const std::string& text, AutosaveMeta& outMeta,
     }
     const auto savedIt = root.find("savedAt");
     if (savedIt != root.end() && savedIt->is_number()) {
-        meta.savedAtUnix = static_cast<std::int64_t>(savedIt->get<double>());
+        meta.savedAtUnix = ParseUnixSecondsValue(*savedIt);
     }
     const auto modifiedIt = root.find("sourceModified");
     if (modifiedIt != root.end() && modifiedIt->is_number()) {
-        meta.sourceModifiedUnix = static_cast<std::int64_t>(modifiedIt->get<double>());
+        meta.sourceModifiedUnix = ParseUnixSecondsValue(*modifiedIt);
     }
     outMeta = meta;
     outSceneJson = sceneIt->dump(2, ' ', false, nlohmann::json::error_handler_t::replace);
@@ -190,6 +291,133 @@ inline RecoveryDecision DecideRecovery(bool autosaveParseOk, bool sceneParseOk,
         return RecoveryDecision::SkipIdentical;
     }
     return RecoveryDecision::Offer;
+}
+
+// 走査時に復旧ファイルを消してよいか。内容が元シーンと同じ場合だけ消す。
+// 読めない・壊れているファイルは消さない（一時的な読み取り失敗や、
+// 将来の形式バージョンのファイルを失わないため。次回の自動保存で
+// 上書きされるか、ユーザーが破棄を選ぶまで残る）。
+inline bool ShouldDeleteRecoveryFile(RecoveryDecision decision) {
+    return decision == RecoveryDecision::SkipIdentical;
+}
+
+// 復旧ファイルへの書き出し結果。
+enum class AutosaveWriteResult {
+    Written,   // 書き出した
+    Unchanged, // 前回と同じ内容のため書く必要がなかった
+    Blocked,   // 対象外・復旧未決定などのため書かなかった（再試行しても変わらない）
+    Failed,    // 書き込みに失敗した（間隔を待たずに再試行すべき）
+};
+
+// 書き出し後の自動保存タイマーの値。失敗時は全間隔を待たず、
+// 約10秒後に再試行できる位置へタイマーを置く。
+inline double AutosaveTimerAfterWrite(AutosaveWriteResult result, int intervalMinutes) {
+    if (result != AutosaveWriteResult::Failed) {
+        return 0.0;
+    }
+    const double intervalSeconds =
+        static_cast<double>(std::clamp(intervalMinutes, 1, 60)) * 60.0;
+    return std::max(0.0, intervalSeconds - 10.0);
+}
+
+// 通常保存時に消すべき復旧ファイルの計画。
+struct AutosaveSaveDeletionPlan {
+    bool deleteUntitled = false; // 未保存シーン分の復旧ファイルを消すか
+    bool deleteOld = false;      // 旧保存先の復旧ファイルを消すか
+    bool deleteNew = false;      // 新保存先の復旧ファイルを消すか
+};
+
+// 通常保存が成功したときに消す復旧ファイルを決める。
+// 別名保存で別のシーンファイルへ上書きした場合、新保存先の復旧ファイルは
+// そのシーンの未決定の復旧データなので消さない（保存先が同じシーンの
+// 場合だけ消す）。
+inline AutosaveSaveDeletionPlan PlanAutosaveDeletionOnSave(bool wasUntitled,
+                                                           const std::string& oldRelative,
+                                                           const std::string& newRelative) {
+    AutosaveSaveDeletionPlan plan;
+    plan.deleteUntitled = wasUntitled;
+    plan.deleteOld = !wasUntitled && !oldRelative.empty();
+    plan.deleteNew = !newRelative.empty() && ScenePathEquals(newRelative, oldRelative);
+    return plan;
+}
+
+// テキストファイルを原子的（全か無か）に書き出す。
+// 同じフォルダの一時ファイルへ書いてから置き換えるため、書き込み途中で
+// 落ちても既存ファイルは壊れない。書き込み・同期・置き換えのいずれかが
+// 失敗した場合は false を返し、既存ファイルには触れない。
+inline bool WriteFileAtomically(const std::filesystem::path& path, const std::string& text) {
+    namespace fs = std::filesystem;
+    if (path.empty()) {
+        return false;
+    }
+    fs::path tempPath = path;
+    tempPath.concat(".mudx-tmp");
+#ifdef _WIN32
+    std::FILE* file = _wfopen(tempPath.wstring().c_str(), L"wb");
+#else
+    std::FILE* file = std::fopen(tempPath.string().c_str(), "wb");
+#endif
+    if (!file) {
+        return false;
+    }
+    bool ok = text.empty() ||
+              std::fwrite(text.data(), 1, text.size(), file) == text.size();
+    if (ok && std::fflush(file) != 0) {
+        ok = false;
+    }
+    if (ok) {
+        // 置き換え前に内容をディスクへ確定させる（停電時も壊れた内容に
+        // ならないよう、可能な範囲で同期する）。
+#ifdef _WIN32
+        ok = _commit(_fileno(file)) == 0;
+#else
+        ok = ::fsync(::fileno(file)) == 0;
+#endif
+    }
+    if (std::fclose(file) != 0) {
+        ok = false;
+    }
+    if (!ok) {
+        std::error_code error;
+        fs::remove(tempPath, error);
+        return false;
+    }
+    std::error_code error;
+    fs::rename(tempPath, path, error);
+    if (error) {
+        fs::remove(tempPath, error);
+        return false;
+    }
+    return true;
+}
+
+// autosave フォルダ配下の復旧ファイル（*.autosave.json）を列挙する。
+// 読み取れないフォルダがあっても例外にせず、その分を飛ばして続ける。
+// 候補の並びが安定するようパス順に並べる。
+inline std::vector<std::filesystem::path> ListAutosaveFiles(
+    const std::filesystem::path& autosaveDir) {
+    namespace fs = std::filesystem;
+    std::vector<fs::path> files;
+    std::error_code error;
+    if (!fs::is_directory(autosaveDir, error)) {
+        return files;
+    }
+    const std::string suffix = ".autosave.json";
+    fs::recursive_directory_iterator it(autosaveDir, error);
+    const fs::recursive_directory_iterator end;
+    while (!error && it != end) {
+        std::error_code entryError;
+        if (it->is_regular_file(entryError)) {
+            const std::string fileName = it->path().filename().generic_string();
+            if (fileName.size() > suffix.size() &&
+                fileName.compare(fileName.size() - suffix.size(), suffix.size(), suffix) == 0) {
+                files.push_back(it->path());
+            }
+        }
+        it.increment(error);
+    }
+    std::sort(files.begin(), files.end());
+    return files;
 }
 
 // 時刻表示（"18:20" 形式）。時・分から作る純粋な整形。
@@ -243,6 +471,61 @@ struct RecoveryCandidate {
     bool sourceExists = false;          // 元シーンファイルがあるか
     bool sourceNewer = false;           // 元シーンの方が新しいか（外部編集の可能性）
 };
+
+// 指定シーンの復旧候補が未決定で残っているか（表記違いを吸収して判定する）。
+inline bool HasRecoveryCandidateForScene(const std::vector<RecoveryCandidate>& candidates,
+                                         const std::string& scenePath) {
+    for (const RecoveryCandidate& candidate : candidates) {
+        if (ScenePathEquals(candidate.meta.scenePath, scenePath)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// 指定シーンの復旧候補を取り除く（復旧ファイルを消したときに、
+// 消えたファイルを指す候補が残って自動保存を塞ぎ続けないようにする）。
+// 取り除いた件数を返す。
+inline std::size_t RemoveRecoveryCandidatesForScene(
+    std::vector<RecoveryCandidate>& candidates, const std::string& scenePath) {
+    const std::size_t before = candidates.size();
+    candidates.erase(std::remove_if(candidates.begin(), candidates.end(),
+                                    [&scenePath](const RecoveryCandidate& candidate) {
+                                        return ScenePathEquals(candidate.meta.scenePath,
+                                                               scenePath);
+                                    }),
+                     candidates.end());
+    return before - candidates.size();
+}
+
+// 同じシーンの復旧候補が複数ある場合（旧形式ファイルの残りなど）に、
+// 最も新しいものだけを残す。外れた候補のファイルは removedFiles へ入れる
+// （呼び出し側が消す）。残す候補の並びは元の順序を保つ。
+inline std::vector<RecoveryCandidate> SelectNewestRecoveryCandidates(
+    const std::vector<RecoveryCandidate>& candidates,
+    std::vector<std::filesystem::path>& removedFiles) {
+    std::vector<RecoveryCandidate> kept;
+    for (const RecoveryCandidate& candidate : candidates) {
+        bool merged = false;
+        for (RecoveryCandidate& existing : kept) {
+            if (!ScenePathEquals(existing.meta.scenePath, candidate.meta.scenePath)) {
+                continue;
+            }
+            merged = true;
+            if (candidate.meta.savedAtUnix > existing.meta.savedAtUnix) {
+                removedFiles.push_back(existing.autosaveFile);
+                existing = candidate;
+            } else {
+                removedFiles.push_back(candidate.autosaveFile);
+            }
+            break;
+        }
+        if (!merged) {
+            kept.push_back(candidate);
+        }
+    }
+    return kept;
+}
 
 // 復旧ダイアログの操作結果。
 enum class RecoveryAction {
