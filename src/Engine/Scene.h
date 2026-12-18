@@ -394,6 +394,16 @@ struct PostProcessSettings {
     float bloomIntensity = 0.6f; // ブルームの強さ（合成倍率）
 };
 
+// スカイボックスからの環境光（IBL: Image-Based Lighting）のシーン共通設定。
+// 有効時は空（グラデーションまたはパノラマ画像）から環境マップを生成し、
+// 空の色がモデルを照らして反射する。無効時・強さ0のときは従来の固定色の
+// 半球環境光になる。旧形式（v20以前）のシーンは読み込み時に有効・強さ1.0
+// として扱い、従来の半球環境光に近い明るさの既定にする。
+struct IblSettings {
+    bool enabled = true;   // IBLの有効/無効
+    float intensity = 1.0f; // 環境光の強さ倍率（ライトの環境光強さにも比例する）
+};
+
 // C#スクリプト（Play時にコンパイルされ、Playerではコンパイル済みDLLが読み込まれる）。
 struct ScriptComponent {
     std::string scriptPath; // .csファイルの相対パス（クラス名はファイル名と一致させる）
@@ -451,6 +461,9 @@ public:
     // ポストプロセス（ブルーム＋トーンマッピング）の設定。
     // 新規シーンの既定は有効。旧形式シーンの読み込み時は無効になる。
     PostProcessSettings postProcess;
+    // スカイボックスからの環境光（IBL）の設定。
+    // 新規シーン・旧形式シーンとも既定は有効（強さ1.0）。
+    IblSettings ibl;
 
     Entity& CreateEntity(const std::string& name, std::uint32_t parentId = 0);
     // エンティティとその子孫を削除する。
@@ -515,7 +528,7 @@ public:
     // 直近のUpdateで発生した衝突イベント（スクリプトへの通知用）。
     const std::vector<CollisionEvent>& GetCollisionEvents() const { return m_collisionEvents; }
 
-    // JSON形式で保存・読み込みする（形式バージョン20。旧バージョンも読める）。
+    // JSON形式で保存・読み込みする（形式バージョン21。旧バージョンも読める）。
     std::string Serialize() const;
     bool Deserialize(const std::string& jsonText);
 

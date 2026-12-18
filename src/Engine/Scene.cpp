@@ -2120,7 +2120,7 @@ Json EntityToJson(const Entity& entity) {
 
 std::string Scene::Serialize() const {
     Json root;
-    root["version"] = 20;
+    root["version"] = 21;
     root["name"] = name;
     root["uiReference"] = Vec2ToJson({uiReferenceWidth, uiReferenceHeight});
     root["sky"] = {
@@ -2142,6 +2142,10 @@ std::string Scene::Serialize() const {
         {"bloomEnabled", postProcess.bloomEnabled},
         {"bloomThreshold", FiniteOrZero(postProcess.bloomThreshold)},
         {"bloomIntensity", FiniteOrZero(postProcess.bloomIntensity)},
+    };
+    root["ibl"] = {
+        {"enabled", ibl.enabled},
+        {"intensity", FiniteOrZero(ibl.intensity)},
     };
     root["entities"] = Json::array();
 
@@ -2727,6 +2731,14 @@ bool Scene::Deserialize(const std::string& jsonText) {
                 std::clamp(FloatFromJson(postJson, "bloomThreshold", 1.0f), 0.0f, 4.0f);
             postProcess.bloomIntensity =
                 std::clamp(FloatFromJson(postJson, "bloomIntensity", 0.6f), 0.0f, 3.0f);
+        }
+        // スカイからの環境光（v21以降。旧形式は有効・強さ1.0で、
+        // 従来の半球環境光に近い明るさの既定にする）。
+        ibl = IblSettings{};
+        if (root.contains("ibl") && root["ibl"].is_object()) {
+            const Json& iblJson = root["ibl"];
+            ibl.enabled = BoolFromJson(iblJson, "enabled", true);
+            ibl.intensity = std::clamp(FloatFromJson(iblJson, "intensity", 1.0f), 0.0f, 4.0f);
         }
         // 次のID候補は最大IDの次にする。最大値そのものがある場合は
         // 1へ戻し、AllocateId が使用中IDを飛ばして発行する。

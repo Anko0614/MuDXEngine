@@ -4,6 +4,7 @@
 #include "BuildAssetScan.h"
 #include "EditorSettings.h"
 #include "InspectorFields.h"
+#include "IblInspector.h"
 #include "PostProcessInspector.h"
 #include "SkyInspector.h"
 #include "UiInspector.h"
@@ -6022,6 +6023,9 @@ void EditorScene::DrawInspectorPanel() {
             return IsTexturePath(path);
         };
         DrawSkyInspectorFields(m_scene.sky, skyCallbacks);
+        ImGui::Separator();
+        ImGui::TextDisabled("Environment Lighting");
+        DrawIblInspectorFields(m_scene.ibl);
         ImGui::Separator();
         ImGui::TextDisabled("Post Process (HDR)");
         DrawPostProcessInspectorFields(m_scene.postProcess);

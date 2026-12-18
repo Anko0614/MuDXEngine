@@ -18,6 +18,7 @@
 #include "AnimationSystem.h"
 #include "Camera.h"
 #include "Font.h"
+#include "IblMath.h"
 #include "MeshStatsInfo.h"
 #include "ModelLoader.h"
 #include "ParticleSystem.h"
@@ -190,6 +191,9 @@ private:
         Core::Color morphWeights[128]; // チャンネルごとのウェイト（512チャンネル分）
         // x: HDR出力（1でリニア色のまま浮動小数点ターゲットへ出す）
         Core::Color postParams{0.0f, 0.0f, 0.0f, 0.0f};
+        // x: IBL有効（1で環境マップの環境光を使う）、y: IBLの強さ、
+        // z: 鏡面用キューブマップの最大ミップ
+        Core::Color iblParams{0.0f, 0.0f, 0.0f, 0.0f};
     };
     // スキニング入力をシェーダへ渡す（定数とStructuredBufferのバインド）。
     void BindSkinning(const Mesh& mesh, const SkinningData* skinning,
@@ -257,6 +261,15 @@ private:
     // スカイボックス（空の背景）を最遠深度で描く。不透明メッシュの後、
     // 半透明描画の前に呼ぶ。スカイ無効時は何もしない。
     void DrawSky(const Scene& scene, const Core::Mat4& viewProjection);
+    // スカイ設定から環境マップ（放射照度・鏡面反射用キューブマップ）を
+    // 用意する。指紋が前回と同じなら作り直さない。生成・アップロードに
+    // 失敗した指紋では再試行せず false を返す（従来の半球環境光で描く）。
+    bool EnsureEnvironmentMaps(const Scene& scene);
+    // CPUで生成したキューブマップをGPUテクスチャへ送る。
+    // テクスチャが未作成なら作る。失敗時は false。
+    bool UploadCubeMap(const CubeMapData& cube,
+                       Microsoft::WRL::ComPtr<ID3D11Texture2D>& texture,
+                       Microsoft::WRL::ComPtr<ID3D11ShaderResourceView>& view);
     // ポストプロセス用のHDRターゲットとブルーム段を指定条件で用意する。
     // 条件が前回と同じなら作り直さない。作成に失敗した条件では再試行せず
     // false を返す（呼び出し側は従来経路で描く）。
@@ -410,6 +423,21 @@ private:
     std::string m_skyTexturePath;
     bool m_skyTextureReady = false;
     bool m_skyTextureFailed = false;
+    // 環境マップ生成用に保持するパノラマ画像のCPU側ピクセル（縮小済み）。
+    PanoramaPixels m_skyPanoramaPixels;
+
+    // IBL用（空から生成した環境キューブマップとその指紋）。
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> m_irradianceTexture;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> m_irradianceView;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> m_prefilteredTexture;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> m_prefilteredView;
+    Microsoft::WRL::ComPtr<ID3D11SamplerState> m_iblSamplerState; // リニア・クランプ
+    IblFingerprint m_envFingerprint;        // 生成済み環境マップの指紋
+    IblFingerprint m_envFailedFingerprint;  // 生成に失敗した指紋（再試行防止）
+    bool m_envMapsReady = false;            // 環境マップが使えるか
+    bool m_envFailed = false;               // 失敗指紋が記録されているか
+    bool m_iblActive = false;               // 今フレームIBLの環境光を使うか
+    float m_iblIntensity = 1.0f;            // 今フレームのIBLの強さ（丸め済み）
 
     // ポストプロセス用（HDR描画先・解決先・深度と、ブルームの縮小段）。
     // サイズとサンプル数が変わったときだけ作り直す。
