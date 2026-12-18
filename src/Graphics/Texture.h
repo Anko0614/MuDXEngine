@@ -1,7 +1,14 @@
 #pragma once
 
+#include <condition_variable>
 #include <cstdint>
+#include <deque>
+#include <functional>
+#include <map>
+#include <mutex>
 #include <string>
+#include <thread>
+#include <vector>
 
 #include <d3d11.h>
 #include <wrl/client.h>
@@ -53,6 +60,84 @@ private:
     std::uint32_t m_height = 0;
     bool m_hasAlpha = false;
     float m_midAlphaRatio = 0.0f;
+};
+
+// デコード済みのRGBAピクセル（GPUへはまだ送っていない）。
+// デコードはCPU処理のみで、ワーカースレッドで実行できる。
+struct DecodedImage {
+    std::vector<std::uint8_t> rgbaPixels;
+    std::uint32_t width = 0;
+    std::uint32_t height = 0;
+};
+
+// 画像ファイルをRGBAピクセルへデコードする。maxDimension が0より大きい場合は
+// 長辺がその値以下になるよう縮小してデコードする。D3Dデバイスには触れない。
+bool DecodeImageFile(const std::wstring& path, std::uint32_t maxDimension, DecodedImage& out);
+// メモリ上の画像データをRGBAピクセルへデコードする（FBX埋め込み用）。
+bool DecodeImageMemory(const std::uint8_t* data, std::size_t size, DecodedImage& out);
+
+// 画像デコードをワーカースレッドで非同期に行う。
+// 大きな画像（8K級PNG等）の同期デコードはメインスレッドを数秒以上占有し、
+// エディタがフリーズしたように見えるため、デコードだけを別スレッドへ逃がし、
+// GPUへのアップロード（Texture::CreateFromPixels）は呼び出し側が
+// メインスレッドで行う。同じキーへの重複依頼は1回にまとめ、
+// 失敗したキーは再試行しない（Forget で忘れさせるまで）。
+class AsyncImageDecoder {
+public:
+    using DecodeFunction =
+        std::function<bool(const std::wstring& path, std::uint32_t maxDimension, DecodedImage& out)>;
+
+    enum class State {
+        Unknown, // 依頼されていない
+        Pending, // デコード待ち・実行中
+        Ready,   // デコード完了（Take で受け取れる）
+        Failed,  // デコード失敗（再試行しない）
+    };
+
+    AsyncImageDecoder() = default;
+    explicit AsyncImageDecoder(DecodeFunction decodeFunction)
+        : m_decodeFunction(std::move(decodeFunction)) {}
+    ~AsyncImageDecoder();
+
+    AsyncImageDecoder(const AsyncImageDecoder&) = delete;
+    AsyncImageDecoder& operator=(const AsyncImageDecoder&) = delete;
+
+    // デコードを依頼する。既に依頼済み・完了済み・失敗済みの場合は何もしない。
+    // 呼び出しは即座に戻る（デコードはワーカースレッドで行われる）。
+    void Request(const std::string& key, const std::wstring& path, std::uint32_t maxDimension);
+    // キーの現在の状態を返す。
+    State GetState(const std::string& key) const;
+    // 完了したデコード結果を受け取る。Ready でなければ false。
+    // 受け取ったキーは Unknown に戻る（呼び出し側が結果を保持すること）。
+    bool Take(const std::string& key, DecodedImage& out);
+    // キーの状態を忘れる（失敗したキーを再試行させたい場合など）。
+    void Forget(const std::string& key);
+    // デコードが完了（成功・失敗とも）するたびに増える世代番号。
+    // 統計などの再計算判定に使う。
+    std::uint64_t GetGeneration() const;
+
+private:
+    struct Job {
+        std::string key;
+        std::wstring path;
+        std::uint32_t maxDimension = 0;
+    };
+    struct Entry {
+        State state = State::Pending;
+        DecodedImage image; // Ready のときのみ有効
+    };
+
+    void EnsureWorkerStarted();
+    void WorkerMain();
+
+    DecodeFunction m_decodeFunction = &DecodeImageFile;
+    mutable std::mutex m_mutex;
+    std::condition_variable m_condition;
+    std::deque<Job> m_jobs;
+    std::map<std::string, Entry> m_entries;
+    std::uint64_t m_generation = 0;
+    bool m_stopRequested = false;
+    std::thread m_worker;
 };
 
 } // namespace MuDX::Graphics

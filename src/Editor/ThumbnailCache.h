@@ -101,6 +101,18 @@ public:
         return true;
     }
 
+    // 生成中（Generating）の依頼を生成待ちへ戻す。非同期デコードの完了待ちなど、
+    // 生成を次フレーム以降へ持ち越したい場合に使う。状態が Generating で
+    // なければ何もしない。
+    void Requeue(const std::string& path) {
+        const auto it = m_entries.find(path);
+        if (it == m_entries.end() || it->second.state != ThumbnailState::Generating) {
+            return;
+        }
+        it->second.state = ThumbnailState::Queued;
+        Enqueue(path, it->second.stamp);
+    }
+
     bool IsReady(const std::string& path, const ThumbnailFileStamp& stamp) const {
         const auto it = m_entries.find(path);
         return it != m_entries.end() && it->second.state == ThumbnailState::Ready &&

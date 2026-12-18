@@ -135,7 +135,15 @@ private:
     // サムネイル生成待ちを少しずつ処理する（1フレームあたり最大2件、モデルは1件まで）。
     void ProcessThumbnailQueue();
     // サムネイル1件を生成する（失敗時は false）。
-    bool GenerateThumbnail(const std::string& relativePath, AssetThumbnail& out);
+    // サムネイル生成の結果。Pending は非同期デコード待ちで、次フレーム以降に
+    // 再試行する（失敗として確定しない）。
+    enum class ThumbnailGenerateResult {
+        Succeeded,
+        Failed,
+        Pending,
+    };
+    ThumbnailGenerateResult GenerateThumbnail(const std::string& relativePath,
+                                              AssetThumbnail& out);
     // 生成済みサムネイルのSRVを返す（未生成なら生成待ちへ登録して nullptr）。
     ID3D11ShaderResourceView* GetOrRequestThumbnailView(const AssetTreeNode& node,
                                                         std::uint32_t& outWidth,
@@ -600,6 +608,8 @@ private:
     AssetViewMode m_assetViewMode = AssetViewMode::Grid;
     float m_thumbnailSize = 72.0f; // グリッドの画像表示枠（ピクセル）
     ThumbnailWorkQueue m_thumbnailQueue;
+    // テクスチャサムネイルの非同期デコード（大きな画像で固まらないため）。
+    Graphics::AsyncImageDecoder m_thumbnailDecoder;
     std::map<std::string, AssetThumbnail> m_thumbnails;
     std::map<std::string, ThumbnailFileStamp> m_assetStamps; // 現在の更新情報
 

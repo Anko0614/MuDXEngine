@@ -2274,6 +2274,9 @@ void SceneRenderer::Render(const Scene& scene, const Core::Mat4& view,
                            const ScreenUiSystem* screenUi) {
     ID3D11DeviceContext* context = m_graphics->GetContext();
 
+    // 非同期読み込みが完了したテクスチャを描画前に反映する。
+    ProcessCompletedTextureLoads();
+
     // ワールド行列キャッシュはフレームごとに作り直す（変換は毎フレーム変わる）。
     m_worldCacheScene = nullptr;
     m_worldCache.clear();
@@ -2609,12 +2612,20 @@ bool SceneRenderer::GetTextureStatsInfo(const std::string& relativePath, bool mo
     if (relativePath.empty()) {
         return false;
     }
-    Graphics::Texture& texture =
-        modelTexture ? GetModelTexture(relativePath) : GetTexture(relativePath);
+    // 非同期読み込みを依頼し、完了していれば実寸法を返す。読み込み中は
+    // resolved=true のまま寸法0とし、完了後の再計算（世代番号の変化）で
+    // 実寸法に更新される。
+    if (modelTexture) {
+        GetModelTexture(relativePath);
+    } else {
+        GetTexture(relativePath);
+    }
     out.key = (modelTexture ? "model:" : "linear:") + relativePath;
     out.resolved = m_failedAssets.count(relativePath) == 0;
-    out.width = out.resolved ? texture.GetWidth() : 0;
-    out.height = out.resolved ? texture.GetHeight() : 0;
+    const auto& cache = modelTexture ? m_modelTextureCache : m_textureCache;
+    const auto it = cache.find(relativePath);
+    out.width = it != cache.end() ? it->second.GetWidth() : 0;
+    out.height = it != cache.end() ? it->second.GetHeight() : 0;
     return true;
 }
 
@@ -2624,11 +2635,12 @@ bool SceneRenderer::GetSkyTextureStatsInfo(const std::string& relativePath,
         return false;
     }
     // 統計のためにフル解像度で読み直さないよう、描画と同じ縮小読み込みを使う。
+    // 読み込み中は resolved=true のまま寸法0とし、完了後の再計算で更新される。
     Graphics::Texture* texture = GetSkyTexture(relativePath);
     out.key = "sky:" + relativePath;
-    out.resolved = texture != nullptr;
-    out.width = out.resolved ? texture->GetWidth() : 0;
-    out.height = out.resolved ? texture->GetHeight() : 0;
+    out.resolved = !m_skyTextureFailed;
+    out.width = texture != nullptr ? texture->GetWidth() : 0;
+    out.height = texture != nullptr ? texture->GetHeight() : 0;
     return true;
 }
 
@@ -2766,6 +2778,115 @@ SceneRenderer::FontEntry& SceneRenderer::GetFont(const std::string& relativePath
     return entry;
 }
 
+// テクスチャの非同期読み込みキー（用途ごとにキャッシュと色空間が違うため分ける）。
+namespace {
+std::string TextureLoadKey(const std::string& relativePath, bool srgb) {
+    return (srgb ? "model:" : "linear:") + relativePath;
+}
+} // namespace
+
+void SceneRenderer::ProcessCompletedTextureLoads() {
+    // 完了した読み込みをキャッシュへ反映する。デコードはワーカースレッドで
+    // 終わっているため、ここではGPUへのアップロードだけを行う。
+    int uploadsThisFrame = 0;
+    const auto processOne = [this, &uploadsThisFrame](
+                                const std::string& key, bool srgb,
+                                std::map<std::string, Graphics::Texture>& cache) {
+        const std::string relativePath = key.substr(key.find(':') + 1);
+        // 同期読み込みで既に確定している場合は、非同期の結果を捨てる。
+        if (cache.count(relativePath) > 0 || m_failedAssets.count(relativePath) > 0) {
+            Graphics::DecodedImage discard;
+            m_textureDecoder.Take(key, discard);
+            return;
+        }
+        const Graphics::AsyncImageDecoder::State state = m_textureDecoder.GetState(key);
+        if (state == Graphics::AsyncImageDecoder::State::Failed) {
+            m_textureDecoder.Forget(key);
+            Core::LogError("Texture load failed: " + relativePath);
+            m_failedAssets.insert(relativePath);
+            return;
+        }
+        if (state != Graphics::AsyncImageDecoder::State::Ready) {
+            return;
+        }
+        // 巨大テクスチャのアップロードが1フレームに集中しないよう上限を設ける。
+        constexpr int kMaxUploadsPerFrame = 4;
+        if (uploadsThisFrame >= kMaxUploadsPerFrame) {
+            return;
+        }
+        Graphics::DecodedImage image;
+        if (!m_textureDecoder.Take(key, image)) {
+            return;
+        }
+        ++uploadsThisFrame;
+        Graphics::Texture texture;
+        if (!texture.CreateFromPixels(m_graphics->GetDevice(), image.rgbaPixels.data(),
+                                      image.width, image.height, srgb)) {
+            Core::LogError("Texture load failed: " + relativePath);
+            m_failedAssets.insert(relativePath);
+            return;
+        }
+        Core::LogInfo("Texture loaded: " + relativePath);
+        cache.emplace(relativePath, std::move(texture));
+    };
+    // 依頼中のキーを列挙する手段がないため、キャッシュ未登録の既知キーだけを見る
+    // のではなく、依頼時に控えた一覧を走査する。
+    for (const std::string& key : m_pendingTextureKeys) {
+        if (key.rfind("model:", 0) == 0) {
+            processOne(key, true, m_modelTextureCache);
+        } else {
+            processOne(key, false, m_textureCache);
+        }
+    }
+    std::erase_if(m_pendingTextureKeys, [this](const std::string& key) {
+        const std::string relativePath = key.substr(key.find(':') + 1);
+        const auto& cache =
+            key.rfind("model:", 0) == 0 ? m_modelTextureCache : m_textureCache;
+        return cache.count(relativePath) > 0 || m_failedAssets.count(relativePath) > 0;
+    });
+
+    // スカイボックス用パノラマ画像。
+    if (!m_skyTexturePath.empty() && !m_skyTextureReady && !m_skyTextureFailed) {
+        const std::string key = "sky:" + m_skyTexturePath;
+        const Graphics::AsyncImageDecoder::State state = m_textureDecoder.GetState(key);
+        if (state == Graphics::AsyncImageDecoder::State::Failed) {
+            m_textureDecoder.Forget(key);
+            Core::LogError("Sky texture load failed: " + m_skyTexturePath);
+            m_skyTextureFailed = true;
+        } else if (state == Graphics::AsyncImageDecoder::State::Ready) {
+            Graphics::DecodedImage image;
+            if (m_textureDecoder.Take(key, image) &&
+                m_skyTexture.CreateFromPixels(m_graphics->GetDevice(), image.rgbaPixels.data(),
+                                              image.width, image.height, true)) {
+                Core::LogInfo("Sky texture loaded: " + m_skyTexturePath);
+                m_skyTextureReady = true;
+            } else {
+                Core::LogError("Sky texture load failed: " + m_skyTexturePath);
+                m_skyTextureFailed = true;
+            }
+        }
+    }
+}
+
+bool SceneRenderer::LoadTextureSync(const std::string& relativePath, bool srgb) {
+    auto& cache = srgb ? m_modelTextureCache : m_textureCache;
+    if (cache.count(relativePath) > 0) {
+        return true;
+    }
+    if (m_failedAssets.count(relativePath) > 0) {
+        return false;
+    }
+    Graphics::Texture texture;
+    if (!texture.LoadFromFile(m_graphics->GetDevice(), ResolveAssetPath(relativePath), srgb)) {
+        Core::LogError("Texture load failed: " + relativePath);
+        m_failedAssets.insert(relativePath);
+        return false;
+    }
+    Core::LogInfo("Texture loaded: " + relativePath);
+    cache.emplace(relativePath, std::move(texture));
+    return true;
+}
+
 Graphics::Texture& SceneRenderer::GetTexture(const std::string& relativePath) {
     const auto it = m_textureCache.find(relativePath);
     if (it != m_textureCache.end()) {
@@ -2774,14 +2895,21 @@ Graphics::Texture& SceneRenderer::GetTexture(const std::string& relativePath) {
     if (m_failedAssets.count(relativePath) > 0) {
         return m_whiteTexture;
     }
-    Graphics::Texture texture;
-    if (!texture.LoadFromFile(m_graphics->GetDevice(), ResolveAssetPath(relativePath))) {
-        Core::LogError("Texture load failed: " + relativePath);
-        m_failedAssets.insert(relativePath);
-        return m_whiteTexture;
+    if (m_syncTextureLoads) {
+        return LoadTextureSync(relativePath, false) ? m_textureCache.at(relativePath)
+                                                    : m_whiteTexture;
     }
-    Core::LogInfo("Texture loaded: " + relativePath);
-    return m_textureCache.emplace(relativePath, std::move(texture)).first->second;
+    // 大きな画像の同期デコードで固まらないよう、読み込みは非同期に行い
+    // 完了するまでは白テクスチャで描く。
+    const std::string key = TextureLoadKey(relativePath, false);
+    m_textureDecoder.Request(key, ResolveAssetPath(relativePath), 0);
+    if (std::find(m_pendingTextureKeys.begin(), m_pendingTextureKeys.end(), key) ==
+        m_pendingTextureKeys.end()) {
+        m_pendingTextureKeys.push_back(key);
+    }
+    ProcessCompletedTextureLoads();
+    const auto loaded = m_textureCache.find(relativePath);
+    return loaded != m_textureCache.end() ? loaded->second : m_whiteTexture;
 }
 
 // モデル用テクスチャはsRGBとして読み、サンプル時にリニアへ変換される。
@@ -2794,18 +2922,27 @@ Graphics::Texture& SceneRenderer::GetModelTexture(const std::string& relativePat
     if (m_failedAssets.count(relativePath) > 0) {
         return m_whiteTexture;
     }
-    Graphics::Texture texture;
-    if (!texture.LoadFromFile(m_graphics->GetDevice(), ResolveAssetPath(relativePath), true)) {
-        Core::LogError("Model texture load failed: " + relativePath);
-        m_failedAssets.insert(relativePath);
-        return m_whiteTexture;
+    if (m_syncTextureLoads) {
+        return LoadTextureSync(relativePath, true) ? m_modelTextureCache.at(relativePath)
+                                                   : m_whiteTexture;
     }
-    Core::LogInfo("Model texture loaded: " + relativePath);
-    return m_modelTextureCache.emplace(relativePath, std::move(texture)).first->second;
+    const std::string key = TextureLoadKey(relativePath, true);
+    m_textureDecoder.Request(key, ResolveAssetPath(relativePath), 0);
+    if (std::find(m_pendingTextureKeys.begin(), m_pendingTextureKeys.end(), key) ==
+        m_pendingTextureKeys.end()) {
+        m_pendingTextureKeys.push_back(key);
+    }
+    ProcessCompletedTextureLoads();
+    const auto loaded = m_modelTextureCache.find(relativePath);
+    return loaded != m_modelTextureCache.end() ? loaded->second : m_whiteTexture;
 }
 
 Graphics::Texture* SceneRenderer::GetSkyTexture(const std::string& relativePath) {
     if (relativePath != m_skyTexturePath) {
+        // 旧パスの読み込み結果（デコード済みピクセル）を保持し続けない。
+        if (!m_skyTexturePath.empty()) {
+            m_textureDecoder.Forget("sky:" + m_skyTexturePath);
+        }
         m_skyTexturePath = relativePath;
         m_skyTextureReady = false;
         m_skyTextureFailed = false;
@@ -2817,17 +2954,15 @@ Graphics::Texture* SceneRenderer::GetSkyTexture(const std::string& relativePath)
     if (!m_skyTextureReady) {
         // パノラマ画像は数千〜1万ピクセル級が普通であり、フル解像度の
         // 同期デコードはメインスレッドを数秒以上占有してフリーズに見える。
-        // 空の背景には長辺4096で十分なため、縮小読み込みで上限を設ける。
+        // 空の背景には長辺4096で十分なため、縮小読み込みで上限を設け、
+        // デコード自体も非同期に行う（完了まではグラデーションで描く）。
         constexpr std::uint32_t kSkyTextureMaxDimension = 4096;
-        if (!m_skyTexture.LoadThumbnailFromFile(m_graphics->GetDevice(),
-                                                ResolveAssetPath(relativePath),
-                                                kSkyTextureMaxDimension, true)) {
-            Core::LogError("Sky texture load failed: " + relativePath);
-            m_skyTextureFailed = true;
+        m_textureDecoder.Request("sky:" + relativePath, ResolveAssetPath(relativePath),
+                                 kSkyTextureMaxDimension);
+        ProcessCompletedTextureLoads();
+        if (!m_skyTextureReady) {
             return nullptr;
         }
-        Core::LogInfo("Sky texture loaded: " + relativePath);
-        m_skyTextureReady = true;
     }
     return &m_skyTexture;
 }
@@ -2878,7 +3013,11 @@ bool SceneRenderer::RenderModelThumbnail(const std::string& relativePath,
     // サムネイル描画はシーン描画のドローコール統計に含めない
     // （Render が統計を確定するため、退避して戻す）。
     const DrawCallStats savedDrawCallStats = m_lastDrawCallStats;
+    // サムネイルは1回描いて結果を保持するため、テクスチャを同期読み込みして
+    // 実テクスチャで描く（非同期のままだと白いまま保持されてしまう）。
+    m_syncTextureLoads = true;
     Render(thumbnailScene, view, projection, {}, false, false, nullptr, nullptr);
+    m_syncTextureLoads = false;
     m_lastDrawCallStats = savedDrawCallStats;
     // MSAA結果を表示用テクスチャへ解決してから状態を戻す。
     m_graphics->ResolveRenderTarget(target);
