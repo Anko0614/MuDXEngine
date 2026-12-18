@@ -40,11 +40,14 @@ public:
     // ビュー行列と投影行列は呼び出し側が決める（エディタカメラ / メインカメラ）。
     // selectedIds が空なら選択枠なし（複数選択では全てに輪郭を描く）。
     // drawGrid でグリッドを描く（gridOnXY が true ならXY平面、false なら地面XZ平面）。
+    // countDrawCalls が false の場合はドローコール計測を行わず、前回の
+    // 計測結果を保持する（エディタでScene/Gameの両ビューを描くときに、
+    // 統計表示が二重計上にならないよう片方だけ数えるため）。
     void Render(const Scene& scene, const Core::Mat4& view, const Core::Mat4& projection,
                 const std::vector<std::uint32_t>& selectedIds, bool drawGrid,
                 bool gridOnXY = false, const ParticleSystem* particles = nullptr,
                 const AnimationSystem* animation = nullptr,
-                const ScreenUiSystem* screenUi = nullptr);
+                const ScreenUiSystem* screenUi = nullptr, bool countDrawCalls = true);
 
     // エンティティのメッシュのモデル空間バウンディング球を取得する
     // （エディタのフォーカス計算用）。メッシュが無い場合は false。

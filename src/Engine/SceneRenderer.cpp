@@ -2271,7 +2271,7 @@ void SceneRenderer::Render(const Scene& scene, const Core::Mat4& view,
                            const std::vector<std::uint32_t>& selectedIds, bool drawGrid,
                            bool gridOnXY, const ParticleSystem* particles,
                            const AnimationSystem* animation,
-                           const ScreenUiSystem* screenUi) {
+                           const ScreenUiSystem* screenUi, bool countDrawCalls) {
     ID3D11DeviceContext* context = m_graphics->GetContext();
 
     // 非同期読み込みが完了したテクスチャを描画前に反映する。
@@ -2283,8 +2283,9 @@ void SceneRenderer::Render(const Scene& scene, const Core::Mat4& view,
     m_worldCacheById.clear();
 
     // ドローコール計測を始める（サムネイル描画など Render 外の描画は数えない）。
+    // countDrawCalls が false の場合は数えず、前回の計測結果を保持する。
     m_currentDrawCallStats = DrawCallStats{};
-    m_countingDrawCalls = true;
+    m_countingDrawCalls = countDrawCalls;
 
     const Core::Mat4 viewProjection = Core::Mat4Multiply(view, projection);
     m_currentView = view;
@@ -2583,11 +2584,14 @@ void SceneRenderer::Render(const Scene& scene, const Core::Mat4& view,
     }
 
     // ドローコール計測を確定する（描画自体には影響しない）。
-    m_countingDrawCalls = false;
-    m_currentDrawCallStats.total = m_currentDrawCallStats.main +
-                                   m_currentDrawCallStats.shadow +
-                                   m_currentDrawCallStats.outline;
-    m_lastDrawCallStats = m_currentDrawCallStats;
+    // 数えない描画では前回の計測結果をそのまま残す。
+    if (m_countingDrawCalls) {
+        m_countingDrawCalls = false;
+        m_currentDrawCallStats.total = m_currentDrawCallStats.main +
+                                       m_currentDrawCallStats.shadow +
+                                       m_currentDrawCallStats.outline;
+        m_lastDrawCallStats = m_currentDrawCallStats;
+    }
 }
 
 void SceneRenderer::CountDrawCall(DrawCallKind kind) {

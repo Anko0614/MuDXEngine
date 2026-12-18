@@ -89,10 +89,17 @@ void Input::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 void Input::BeginFrame() {
     std::memcpy(m_framePressed, m_pendingPressed, sizeof(m_framePressed));
     std::memcpy(m_frameReleased, m_pendingReleased, sizeof(m_frameReleased));
-    for (int vk = 0; vk < 256; ++vk) {
-        // ステップ用エッジは、ステップが走るまで持ち越す。
-        m_stepPressed[vk] = m_stepPressed[vk] || m_pendingPressed[vk];
-        m_stepReleased[vk] = m_stepReleased[vk] || m_pendingReleased[vk];
+    if (m_gameInputEnabled) {
+        for (int vk = 0; vk < 256; ++vk) {
+            // ステップ用エッジは、ステップが走るまで持ち越す。
+            m_stepPressed[vk] = m_stepPressed[vk] || m_pendingPressed[vk];
+            m_stepReleased[vk] = m_stepReleased[vk] || m_pendingReleased[vk];
+        }
+    } else {
+        // ゲーム入力が無効な間はステップ用エッジを蓄積しない
+        // （有効化した瞬間に無効中の押下が届くのを防ぐ）。
+        std::memset(m_stepPressed, 0, sizeof(m_stepPressed));
+        std::memset(m_stepReleased, 0, sizeof(m_stepReleased));
     }
     std::memset(m_pendingPressed, 0, sizeof(m_pendingPressed));
     std::memset(m_pendingReleased, 0, sizeof(m_pendingReleased));
@@ -100,8 +107,9 @@ void Input::BeginFrame() {
     // Raw Input の移動量があればそちらを優先する（ポインタ加速なし）。
     m_frameMouseDelta = m_rawSeen ? m_pendingRawDelta : m_pendingMouseDelta;
     // ステップ用は、ステップが走るまで持ち越して蓄積する。
-    // マウス抑止中（UI操作のクリック）はステップ側へ移動量もエッジも渡さない。
-    if (m_mouseSuppressed) {
+    // マウス抑止中（UI操作のクリック）とゲーム入力無効中は
+    // ステップ側へ移動量もエッジも渡さない。
+    if (m_mouseSuppressed || !m_gameInputEnabled) {
         const int mouseVks[] = {VK_LBUTTON, VK_RBUTTON, VK_MBUTTON};
         for (int vk : mouseVks) {
             m_stepPressed[vk] = false;
@@ -131,6 +139,28 @@ void Input::ConsumeStepEdges() {
     std::memset(m_stepPressed, 0, sizeof(m_stepPressed));
     std::memset(m_stepReleased, 0, sizeof(m_stepReleased));
     m_stepMouseDelta = {};
+}
+
+void Input::SetGameInputEnabled(bool enabled) {
+    if (m_gameInputEnabled == enabled) {
+        return;
+    }
+    m_gameInputEnabled = enabled;
+    if (!enabled) {
+        // 無効化した時点で蓄積済みのステップ用状態を捨てる。
+        // 押下状態（m_down）はエディタ側の判定に使うため残す。
+        std::memset(m_stepPressed, 0, sizeof(m_stepPressed));
+        std::memset(m_stepReleased, 0, sizeof(m_stepReleased));
+        m_stepMouseDelta = {};
+    }
+}
+
+bool Input::IsKeyDownForGame(Key key) const {
+    return m_gameInputEnabled && IsKeyDown(key);
+}
+
+bool Input::IsMouseButtonDownForGame(MouseButton button) const {
+    return m_gameInputEnabled && IsMouseButtonDown(button);
 }
 
 void Input::SetUiMouseConsumed(bool consumed) {
@@ -274,10 +304,14 @@ void Input::InjectKeyState(Key key, bool down) {
     // 両方へ直接エッジを立てる（次フレームまで待たせない）。
     if (m_down[vk] && !wasDown) {
         m_framePressed[vk] = true;
-        m_stepPressed[vk] = true;
+        if (m_gameInputEnabled) {
+            m_stepPressed[vk] = true;
+        }
     } else if (!m_down[vk] && wasDown) {
         m_frameReleased[vk] = true;
-        m_stepReleased[vk] = true;
+        if (m_gameInputEnabled) {
+            m_stepReleased[vk] = true;
+        }
     }
     UpdateGenericModifiers();
 }
@@ -292,13 +326,13 @@ void Input::InjectMouseButtonState(MouseButton button, bool down) {
     m_down[vk] = m_physicalDown[vk] || m_injectedDown[vk];
     if (m_down[vk] && !wasDown) {
         m_framePressed[vk] = true;
-        // UI操作のクリック抑止中はスクリプト側へ押下を見せない。
-        if (!m_mouseSuppressed) {
+        // UI操作のクリック抑止中とゲーム入力無効中はスクリプト側へ押下を見せない。
+        if (!m_mouseSuppressed && m_gameInputEnabled) {
             m_stepPressed[vk] = true;
         }
     } else if (!m_down[vk] && wasDown) {
         m_frameReleased[vk] = true;
-        if (!m_mouseSuppressed) {
+        if (!m_mouseSuppressed && m_gameInputEnabled) {
             m_stepReleased[vk] = true;
         }
     }
@@ -318,8 +352,9 @@ void Input::ReleaseInjectedState() {
             m_frameReleased[vk] = true;
             const bool isMouseButton =
                 vk == VK_LBUTTON || vk == VK_RBUTTON || vk == VK_MBUTTON;
-            // マウス抑止中はステップ側へ離上を見せない（注入の離上と同じ扱い）。
-            if (!isMouseButton || !m_mouseSuppressed) {
+            // マウス抑止中とゲーム入力無効中はステップ側へ離上を見せない
+            // （注入の離上と同じ扱い）。
+            if (m_gameInputEnabled && (!isMouseButton || !m_mouseSuppressed)) {
                 m_stepReleased[vk] = true;
             }
         }
@@ -330,7 +365,7 @@ void Input::ReleaseInjectedState() {
 
 void Input::InjectMouseDelta(Core::Vec2 delta) {
     m_frameMouseDelta = m_frameMouseDelta + delta;
-    if (!m_mouseSuppressed) {
+    if (!m_mouseSuppressed && m_gameInputEnabled) {
         m_stepMouseDelta = m_stepMouseDelta + delta;
     }
 }
@@ -444,11 +479,11 @@ bool Input::IsKeyReleased(Key key) const {
 }
 
 bool Input::IsKeyPressedStep(Key key) const {
-    return m_stepPressed[KeyToVirtualKey(key)];
+    return m_gameInputEnabled && m_stepPressed[KeyToVirtualKey(key)];
 }
 
 bool Input::IsKeyReleasedStep(Key key) const {
-    return m_stepReleased[KeyToVirtualKey(key)];
+    return m_gameInputEnabled && m_stepReleased[KeyToVirtualKey(key)];
 }
 
 Core::Vec2 Input::GetMousePosition() const {
@@ -468,6 +503,10 @@ Core::Vec2 Input::GetMouseDelta() const {
 }
 
 Core::Vec2 Input::GetMouseDeltaStep() const {
+    // ゲーム入力が無効な間は移動量をゲーム側へ渡さない。
+    if (!m_gameInputEnabled) {
+        return {};
+    }
     // 画面固定UIが消費中は移動量をゲーム側へ渡さない
     // （ボタン上でのマウス移動でカメラが回らないように）。
     // 右・中ボタンを押している間はドラッグ操作を優先して渡す。

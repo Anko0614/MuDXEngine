@@ -15,6 +15,7 @@
 #include "AxisViews.h"
 #include "CameraBookmarks.h"
 #include "ConsoleLog.h"
+#include "GameViewMath.h"
 #include "HierarchyDrag.h"
 #include "HierarchySearch.h"
 #include "PlayEditCopy.h"
@@ -35,9 +36,10 @@
 
 namespace MuDX::Editor {
 
-// MuDXエディタ本体。Dear ImGui で Hierarchy / Inspector / Viewport / Console パネルを表示し、
+// MuDXエディタ本体。Dear ImGui で Hierarchy / Inspector / Scene / Game / Console パネルを表示し、
 // シーンを編集・保存・再生・ビルドできる。シーンはレンダーターゲットへ描き、
-// Viewportパネルに表示する（3D表示と2D表示を切り替えられる）。
+// Sceneパネル（エディタカメラ、3D表示と2D表示を切り替えられる）と
+// Gameパネル（メインカメラ）に表示する。
 // 操作: 右マウスドラッグで視点回転（WASD/QEで移動、Shiftで高速）、
 // 中マウスドラッグで平行移動、ホイールで前後移動、左クリックでエンティティ選択。
 // 2D表示ではドラッグでパン、ホイールでズームする。
@@ -149,7 +151,12 @@ private:
                                                         std::uint32_t& outWidth,
                                                         std::uint32_t& outHeight,
                                                         bool& outHasAlpha);
-    void DrawViewportPanel();
+    // Sceneパネル（エディタカメラの編集用ビュー。ギズモ・ピッキング・
+    // 軸ギズモ・ブックマーク・軸方向ビューはこちらに付く）。
+    void DrawScenePanel();
+    // Gameパネル（メインカメラのゲーム用ビュー。Play中は実行中の映像、
+    // 編集時はプレビュー。ギズモや選択輪郭は出さない）。
+    void DrawGamePanel();
     void DrawConsolePanel();
     // シーンの統計表示（Scene Statsパネル）。集計は指紋が変わったときだけ行う。
     void DrawSceneStatsPanel();
@@ -276,9 +283,13 @@ private:
     bool IsEditorKeyDown(Platform::Key key) const;
     // メインウィンドウがOSフォーカスを持っているか。
     bool IsMainWindowForeground() const;
-    // Play中、プラットフォームウィンドウ内のViewportへフォーカスがあるときに
+    // Play中、プラットフォームウィンドウ内のGameパネルへフォーカスがあるときに
     // ImGui側の入力をゲーム入力へ転送する（外のパネル操作は転送しない）。
-    void ForwardPlatformViewportInput();
+    void ForwardPlatformGameInput();
+    // ゲーム入力の受け付け可否を決めて Platform::Input へ反映する。
+    // Gameパネルへのホバー/フォーカス（とドラッグ継続）で判定し、
+    // Sceneビューや他パネルの操作がゲームへ漏れないようにする。
+    void UpdateGameInputRouting();
 
     // 選択状態（複数選択）。末尾が主選択（Inspector・ギズモの基準）。
     std::uint32_t PrimarySelectedId() const {
@@ -301,24 +312,31 @@ private:
     // 選択全体のワールド境界（選択＋子孫）。選択が無ければ valid=false。
     SphereBounds ComputeSelectionBounds();
 
-    // Viewport表示用レンダーターゲットをパネルサイズに合わせる。
+    // Scene表示用レンダーターゲットをパネルサイズに合わせる。
     void EnsureViewportRenderTarget();
+    // Game表示用レンダーターゲットを画像矩形サイズに合わせる。
+    void EnsureGameRenderTarget();
     // エディタカメラのビュー/投影行列（2D表示では平行投影の正面ビュー）。
     Core::Mat4 GetEditorView() const;
     Core::Mat4 GetEditorProjection(float aspect) const;
-    // Viewport表示に使うビュー/投影行列。Play中はメインカメラ、
-    // それ以外（メインカメラ無しを含む）はエディタカメラを使う。
+    // Scene表示に使うビュー/投影行列（常にエディタカメラ。Play中も同じ）。
     // orthographic には平行投影かどうかを返す（ギズモ・ピッキング用）。
     void GetViewportViewProjection(float aspect, Core::Mat4& outView,
                                    Core::Mat4& outProjection, bool& outOrthographic) const;
+    // Game表示に使うメインカメラのビュー/投影行列。
+    // メインカメラが無い場合は false を返す。
+    bool GetGameViewProjection(float aspect, Core::Mat4& outView,
+                               Core::Mat4& outProjection) const;
     // Play中の選択値を編集シーンへ書き戻せるか
     // （Play開始時のシーンのままである場合だけ。遷移先シーンでは対応が取れない）。
     bool CanCopyToEditScene() const;
     // 選択エンティティの現在の値を編集シーン（Stopで復元される側）へ書き戻す。
     // 書き戻し自体はUndo可能（Stop後のCtrl+Zで書き戻し前に戻る）。
     void CopySelectionToEditScene();
-    // マウスがViewport画像の範囲内にあるか。
+    // マウスがScene画像の範囲内にあるか。
     bool IsMouseInViewport() const;
+    // マウスがGame画像の範囲内にあるか。
+    bool IsMouseInGameView() const;
     // Play中の画面固定UI更新（ボタン判定・入力消費・クリック通知）。
     // FrameUpdate のPlay分岐で、ピッキングより前に呼ぶ。
     void UpdateScreenUiPlay();
@@ -528,16 +546,33 @@ private:
     Core::Mat4 m_gizmoPivotCurrent = Core::Mat4Identity();
     std::vector<std::pair<std::uint32_t, Core::Mat4>> m_gizmoStartWorlds;
 
-    // Viewportパネル（前フレームの描画結果を入力判定に使う）。
+    // Sceneパネル（前フレームの描画結果を入力判定に使う）。
     Graphics::GraphicsDevice::RenderTarget m_viewportTarget;
     float m_viewportPosX = 0.0f;
     float m_viewportPosY = 0.0f;
     float m_viewportWidth = 0.0f;
     float m_viewportHeight = 0.0f;
     bool m_viewportHovered = false;
-    bool m_viewportFocused = false; // Viewportパネルにフォーカスがあるか（Play入力転送用）
+    bool m_viewportFocused = false; // Sceneパネルにフォーカスがあるか
+    bool m_sceneViewVisible = true; // Sceneパネルが表示されているか（描画省略判定用）
+    bool m_showSceneView = true;    // Viewメニューでの表示切替
 
-    // 編集モードでのUI要素ドラッグ（Viewport上のUI要素を掴んで offset を変える）。
+    // Gameパネル（メインカメラの映像。矩形は画像部分の画面座標）。
+    Graphics::GraphicsDevice::RenderTarget m_gameTarget;
+    float m_gamePosX = 0.0f;
+    float m_gamePosY = 0.0f;
+    float m_gameWidth = 0.0f;
+    float m_gameHeight = 0.0f;
+    bool m_gameHovered = false;  // Gameパネルがホバーされているか
+    bool m_gameFocused = false;  // Gameパネルにフォーカスがあるか（Play入力転送用）
+    bool m_gameViewVisible = true; // Gameパネルが表示されているか（描画省略判定用）
+    bool m_showGameView = true;    // Viewメニューでの表示切替
+    GameAspectMode m_gameAspectMode = GameAspectMode::Free; // 表示アスペクト比
+    bool m_gameFocusRequested = false; // 次の描画でGameパネルへフォーカスを移す
+    bool m_gameDragCaptured = false;   // ゲーム側で始まったドラッグが継続中か
+    bool m_sceneDragActive = false;    // Scene側で始まったドラッグが継続中か（越境漏れ防止）
+
+    // 編集モードでのUI要素ドラッグ（Sceneビュー上のUI要素を掴んで offset を変える）。
     bool m_uiDragActive = false;
     std::uint32_t m_uiDragEntityId = 0;
     float m_uiDragStartMouseX = 0.0f; // ドラッグ開始時のViewport内マウス座標（ピクセル）
