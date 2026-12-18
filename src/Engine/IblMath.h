@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -59,6 +60,56 @@ struct PanoramaPixels {
     }
 };
 
+// sRGBバイト値→リニア変換のLUT。入力が uint8 の256通りしかないため、
+// ピクセルごとに pow を呼ぶ代わりに表引きにする（4096x2048 の縮小で
+// 3成分x約800万回の pow がメインスレッドを数百ms占有していた）。
+// 値は SkySrgbToLinear と同一の式で作るため、pow 方式とビット単位で
+// 一致する。生成は初回呼び出し時の関数内 static 初期化であり、
+// C++11以降の保証でスレッド安全（呼び出し自体はメインスレッドの
+// テクスチャ処理と環境マップ生成からのみ行われる）。
+inline const std::array<float, 256>& SrgbByteToLinearLut() {
+    static const std::array<float, 256> lut = [] {
+        std::array<float, 256> table{};
+        for (std::size_t i = 0; i < table.size(); ++i) {
+            table[i] = SkySrgbToLinear(static_cast<float>(i) / 255.0f);
+        }
+        return table;
+    }();
+    return lut;
+}
+
+// リニア→sRGB変換のLUT（8192エントリ、線形補間）。補間誤差は sRGB 値で
+// 最大でも約 5e-6（8ビット換算で 0.002 未満）のため、丸め境界のごく
+// 近傍を除き pow 方式と同一のバイト値になる。境界近傍では最大で
+// ±1 ずれる可能性がある（許容誤差としてこの範囲を認める）。
+inline constexpr std::size_t kLinearToSrgbLutSize = 8192;
+inline const std::array<float, kLinearToSrgbLutSize>& LinearToSrgbLut() {
+    static const std::array<float, kLinearToSrgbLutSize> lut = [] {
+        std::array<float, kLinearToSrgbLutSize> table{};
+        const float denominator = static_cast<float>(kLinearToSrgbLutSize - 1);
+        for (std::size_t i = 0; i < table.size(); ++i) {
+            table[i] = SkyLinearToSrgb(static_cast<float>(i) / denominator);
+        }
+        return table;
+    }();
+    return lut;
+}
+
+// リニア値（0〜1）を sRGB バイト値へ変換する（LUT＋線形補間）。
+// 範囲外・非有限値の寄せ方は SkyLinearToSrgb と同じ（非有限は0）。
+inline std::uint8_t LinearToSrgbByte(float linear) {
+    const float c = SkyClampFinite(linear, 0.0f, 1.0f, 0.0f);
+    const std::array<float, kLinearToSrgbLutSize>& lut = LinearToSrgbLut();
+    const float pos = c * static_cast<float>(kLinearToSrgbLutSize - 1);
+    const std::size_t index = static_cast<std::size_t>(pos);
+    float srgb = lut.back();
+    if (index + 1 < lut.size()) {
+        const float fraction = pos - static_cast<float>(index);
+        srgb = lut[index] + (lut[index + 1] - lut[index]) * fraction;
+    }
+    return static_cast<std::uint8_t>(std::clamp(srgb * 255.0f + 0.5f, 0.0f, 255.0f));
+}
+
 // RGBA8画像を上限寸法以下へ縮小する（ボックス平均）。元が小さい場合は
 // そのまま複写する。入力が不正な場合は空の結果を返す。
 inline PanoramaPixels DownscalePanoramaPixels(const std::uint8_t* rgba, std::uint32_t width,
@@ -78,28 +129,44 @@ inline PanoramaPixels DownscalePanoramaPixels(const std::uint8_t* rgba, std::uin
     out.width = outWidth;
     out.height = outHeight;
     out.rgba.resize(static_cast<std::size_t>(outWidth) * outHeight * 4);
+    // 変換はLUT引きにする（入力は uint8 のため pow は不要）。
+    const std::array<float, 256>& srgbToLinear = SrgbByteToLinearLut();
+    // 出力列ごとの入力範囲を先に求める（出力ピクセルごとの除算を避ける）。
+    std::vector<std::uint32_t> srcXStarts(outWidth);
+    std::vector<std::uint32_t> srcXEnds(outWidth);
+    for (std::uint32_t x = 0; x < outWidth; ++x) {
+        srcXStarts[x] = x * width / outWidth;
+        srcXEnds[x] = std::max(srcXStarts[x] + 1, (x + 1) * width / outWidth);
+    }
     for (std::uint32_t y = 0; y < outHeight; ++y) {
         const std::uint32_t srcY0 = y * height / outHeight;
         const std::uint32_t srcY1 = std::max(srcY0 + 1, (y + 1) * height / outHeight);
         for (std::uint32_t x = 0; x < outWidth; ++x) {
-            const std::uint32_t srcX0 = x * width / outWidth;
-            const std::uint32_t srcX1 = std::max(srcX0 + 1, (x + 1) * width / outWidth);
-            std::uint32_t sums[4] = {0, 0, 0, 0};
+            const std::uint32_t srcX0 = srcXStarts[x];
+            const std::uint32_t srcX1 = srcXEnds[x];
+            // 色はリニア空間で平均する。sRGB値のまま平均すると明暗の
+            // 混ざった領域が暗くなり、環境光の明るさがずれるため。
+            float linearSums[3] = {0.0f, 0.0f, 0.0f};
+            std::uint32_t alphaSum = 0;
             std::uint32_t count = 0;
             for (std::uint32_t sy = srcY0; sy < srcY1; ++sy) {
+                const std::uint8_t* row =
+                    rgba + (static_cast<std::size_t>(sy) * width + srcX0) * 4;
                 for (std::uint32_t sx = srcX0; sx < srcX1; ++sx) {
-                    const std::uint8_t* pixel =
-                        rgba + (static_cast<std::size_t>(sy) * width + sx) * 4;
-                    for (int c = 0; c < 4; ++c) {
-                        sums[c] += pixel[c];
+                    for (int c = 0; c < 3; ++c) {
+                        linearSums[c] += srgbToLinear[row[c]];
                     }
+                    alphaSum += row[3];
+                    row += 4;
                     ++count;
                 }
             }
             std::uint8_t* dst = &out.rgba[(static_cast<std::size_t>(y) * outWidth + x) * 4];
-            for (int c = 0; c < 4; ++c) {
-                dst[c] = static_cast<std::uint8_t>((sums[c] + count / 2) / count);
+            for (int c = 0; c < 3; ++c) {
+                const float averaged = linearSums[c] / static_cast<float>(count);
+                dst[c] = LinearToSrgbByte(averaged);
             }
+            dst[3] = static_cast<std::uint8_t>((alphaSum + count / 2) / count);
         }
     }
     return out;
@@ -125,12 +192,14 @@ inline Core::Vec3 SamplePanoramaLinear(const PanoramaPixels& panorama, Core::Vec
     const std::int32_t y0 = static_cast<std::int32_t>(std::floor(fy));
     const float tx = fx - static_cast<float>(x0);
     const float ty = fy - static_cast<float>(y0);
-    const auto texel = [&panorama](std::int32_t x, std::int32_t y) {
+    // 変換はLUT引きにする（入力は uint8 のため pow は不要。値は
+    // SkySrgbToLinear と同一のため結果は変わらない）。
+    const std::array<float, 256>& srgbToLinear = SrgbByteToLinearLut();
+    const auto texel = [&panorama, &srgbToLinear](std::int32_t x, std::int32_t y) {
         const std::uint8_t* pixel =
             &panorama.rgba[(static_cast<std::size_t>(y) * panorama.width + x) * 4];
-        return Core::Vec3{SkySrgbToLinear(pixel[0] / 255.0f),
-                          SkySrgbToLinear(pixel[1] / 255.0f),
-                          SkySrgbToLinear(pixel[2] / 255.0f)};
+        return Core::Vec3{srgbToLinear[pixel[0]], srgbToLinear[pixel[1]],
+                          srgbToLinear[pixel[2]]};
     };
     const Core::Vec3 c00 = texel(wrapX(x0), clampY(y0));
     const Core::Vec3 c10 = texel(wrapX(x0 + 1), clampY(y0));
@@ -362,9 +431,15 @@ inline CubeMapData GenerateIrradianceCube(const CubeMapLevel& source,
                     sum.y += sample.y;
                     sum.z += sample.z;
                 }
-                const float invCount = 1.0f / static_cast<float>(sampleCount);
-                level.texels[(static_cast<std::size_t>(face) * size + y) * size + x] = {
-                    sum.x * invCount, sum.y * invCount, sum.z * invCount};
+                // サンプル数0では積分できないため、法線方向の環境色で代用する
+                // （1/0 で NaN を作らない）。
+                const Core::Vec3 result =
+                    sampleCount > 0
+                        ? Core::Vec3{sum.x / static_cast<float>(sampleCount),
+                                     sum.y / static_cast<float>(sampleCount),
+                                     sum.z / static_cast<float>(sampleCount)}
+                        : SampleCubeMapLevel(source, normal);
+                level.texels[(static_cast<std::size_t>(face) * size + y) * size + x] = result;
             }
         }
     }
@@ -489,6 +564,9 @@ struct IblFingerprint {
 // 現在のスカイ設定とパノラマ読み込み状態から指紋を作る。
 // パノラマ指定でも読み込みが終わっていない間はグラデーションの指紋に
 // なり、読み込み完了で指紋が変わって再生成される。
+// 色は環境サンプルで実際に効く範囲（SkySrgbToLinear が丸める0〜4）へ
+// 先に寄せる。生の値を比べると、非有限成分がある場合に NaN != NaN で
+// 同一設定でも毎回不一致になり、毎フレーム再生成してしまう。
 inline IblFingerprint MakeIblFingerprint(const SkySettings& sky, bool panoramaReady) {
     IblFingerprint fingerprint;
     fingerprint.usePanorama = sky.useTexture && !sky.texturePath.empty() && panoramaReady;
@@ -496,12 +574,85 @@ inline IblFingerprint MakeIblFingerprint(const SkySettings& sky, bool panoramaRe
         fingerprint.panoramaPath = sky.texturePath;
         return fingerprint;
     }
-    fingerprint.zenithColor = sky.zenithColor;
-    fingerprint.horizonColor = sky.horizonColor;
-    fingerprint.groundColor = sky.groundColor;
+    const auto sanitizeColor = [](const Core::Color& color) {
+        return Core::Color{SkyClampFinite(color.r, 0.0f, 4.0f, 0.0f),
+                           SkyClampFinite(color.g, 0.0f, 4.0f, 0.0f),
+                           SkyClampFinite(color.b, 0.0f, 4.0f, 0.0f), color.a};
+    };
+    fingerprint.zenithColor = sanitizeColor(sky.zenithColor);
+    fingerprint.horizonColor = sanitizeColor(sky.horizonColor);
+    fingerprint.groundColor = sanitizeColor(sky.groundColor);
     fingerprint.gradientExponent = SkyClampFinite(sky.gradientExponent, 0.05f, 8.0f, 0.6f);
     return fingerprint;
 }
+
+// 環境マップ再生成のタイミングを決めるゲート。
+// スカイ色のスライダードラッグ中は指紋が毎フレーム変わるため、そのたびに
+// 生成するとメインスレッドを数百ms占有して操作が固まってしまう。
+// 使えるマップがある間は、指紋が安定するか上限回数に達するまで生成を
+// 先送りし、それまでは古いマップで描き続ける。
+struct IblRegenerationGate {
+    // 指紋がこの回数連続で変わらなければ生成する（Scene/Game両ビューの
+    // 呼び出し回数で数えるため、実フレームではその半分程度になる）。
+    static constexpr int kStableCalls = 4;
+    // 変化し続けてもこの回数で生成する（古い照明のまま止まらないため）。
+    static constexpr int kMaxWaitCalls = 120;
+
+    IblFingerprint pending;
+    bool hasPending = false;
+    int stableCalls = 0;
+    int waitCalls = 0;
+
+    // 生成すべきなら true。hasUsableMaps が false の初回は即時生成する。
+    bool ShouldRegenerateNow(const IblFingerprint& fingerprint, bool hasUsableMaps) {
+        if (!hasUsableMaps) {
+            Reset();
+            return true;
+        }
+        if (!hasPending) {
+            pending = fingerprint;
+            hasPending = true;
+            stableCalls = 0;
+            waitCalls = 0;
+            return false;
+        }
+        ++waitCalls;
+        if (fingerprint == pending) {
+            ++stableCalls;
+        } else {
+            pending = fingerprint;
+            stableCalls = 0;
+        }
+        if (stableCalls >= kStableCalls || waitCalls >= kMaxWaitCalls) {
+            Reset();
+            return true;
+        }
+        return false;
+    }
+
+    void Reset() {
+        hasPending = false;
+        stableCalls = 0;
+        waitCalls = 0;
+    }
+};
+
+// 失敗した処理の再試行を遅らせるクールダウン。
+// 失敗直後は再試行せず（ログ連発と無駄な確保試行を防ぐ）、回数が
+// 経過したら再試行を許す（一時的な確保失敗で恒久無効化しないため）。
+struct RetryCooldown {
+    int remaining = 0;
+
+    void Arm(int calls) { remaining = calls > 0 ? calls : 0; }
+    // 1回進め、再試行してよければ true を返す。
+    bool TickAndShouldRetry() {
+        if (remaining <= 0) {
+            return true;
+        }
+        return --remaining == 0;
+    }
+    void Reset() { remaining = 0; }
+};
 
 // 従来の半球環境光（シェーダの従来経路と同じ式・定数）。
 inline Core::Vec3 LegacyAmbientLight(Core::Vec3 normal, float ambientStrength) {
@@ -612,6 +763,71 @@ inline std::uint16_t FloatToHalf(float value) {
     }
     return static_cast<std::uint16_t>(sign | (static_cast<std::uint32_t>(exponent) << 10) |
                                       (mantissa >> 13));
+}
+
+// キューブマップのGPUアップロード用 half データ（全ミップ・全面分）。
+// アップロード前に確保と変換をすべて済ませるための保持領域であり、
+// SceneRenderer はこれを UpdateSubresource で送るだけにする。
+struct CubeHalfUploadData {
+    struct Subresource {
+        std::uint32_t levelIndex = 0;
+        std::uint32_t face = 0;
+        std::uint32_t size = 0;
+        // RGBA half（1テクセル8バイト、行ピッチは size*8）。
+        std::vector<std::uint16_t> halfPixels;
+    };
+    std::vector<Subresource> subresources;
+
+    bool IsValid() const { return !subresources.empty(); }
+};
+
+// キューブマップ全段・全面分の half データを先に確保・変換する。
+// 変換途中で失敗（確保失敗の例外を含む）しても out は空のままになる
+// ため、呼び出し側は「確保がすべて済んでからアップロードする」順序を
+// 保てる。アップロードと変換を交互に行うと、後段の確保失敗で
+// 新旧が混ざったマップが残ってしまう。
+inline bool PrepareCubeHalfUploadData(const CubeMapData& cube, CubeHalfUploadData& out) {
+    out = CubeHalfUploadData{};
+    if (!cube.IsValid()) {
+        return false;
+    }
+    // 全段の妥当性を変換前に確認する（CubeMapData::IsValid は先頭段しか
+    // 見ないため、後段が壊れたデータで途中まで変換しない）。
+    for (const CubeMapLevel& level : cube.levels) {
+        if (!level.IsValid()) {
+            return false;
+        }
+    }
+    CubeHalfUploadData prepared;
+    prepared.subresources.reserve(cube.levels.size() * 6);
+    const std::uint32_t levelCount = static_cast<std::uint32_t>(cube.levels.size());
+    for (std::uint32_t levelIndex = 0; levelIndex < levelCount; ++levelIndex) {
+        const CubeMapLevel& level = cube.levels[levelIndex];
+        for (std::uint32_t face = 0; face < 6; ++face) {
+            CubeHalfUploadData::Subresource subresource;
+            subresource.levelIndex = levelIndex;
+            subresource.face = face;
+            subresource.size = level.size;
+            subresource.halfPixels.resize(static_cast<std::size_t>(level.size) * level.size *
+                                          4);
+            for (std::uint32_t y = 0; y < level.size; ++y) {
+                for (std::uint32_t x = 0; x < level.size; ++x) {
+                    const Core::Vec3 color =
+                        level.Texel(static_cast<int>(face), x, y);
+                    std::uint16_t* dst =
+                        &subresource.halfPixels[(static_cast<std::size_t>(y) * level.size + x) *
+                                                4];
+                    dst[0] = FloatToHalf(color.x);
+                    dst[1] = FloatToHalf(color.y);
+                    dst[2] = FloatToHalf(color.z);
+                    dst[3] = FloatToHalf(1.0f);
+                }
+            }
+            prepared.subresources.push_back(std::move(subresource));
+        }
+    }
+    out = std::move(prepared);
+    return true;
 }
 
 } // namespace MuDX::Engine

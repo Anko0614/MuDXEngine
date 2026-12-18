@@ -13,6 +13,7 @@
 #include "imgui.h"
 
 #include "AssetTree.h"
+#include "../Engine/IblMath.h"
 #include "../Engine/Scene.h"
 
 namespace MuDX::Editor {
@@ -182,7 +183,16 @@ inline std::vector<AssetReferenceRecord> CollectSceneReferences(const Engine::Sc
     std::vector<AssetReferenceRecord> records;
     // スカイボックスのパノラマ画像はシーン共通設定からの参照（エンティティ無し）。
     // クリック時はシーンを開くだけで選択はしない（ID 0 は選択対象外）。
-    if (!scene.sky.texturePath.empty()) {
+    // 実際に使われる場合（背景表示、または環境光IBLの源として使用）だけを
+    // 実参照として数える。グラデーション使用中（useTexture=false）の残り
+    // パスや、背景もIBLも使わない設定済みパスは、描画にもBuildGameの
+    // 収集にも現れないため数えない（BuildGame の収集条件と揃える）。
+    // 強さの判定は描画側と同じくクランプ後の値で行う。
+    Engine::IblSettings clampedIbl = scene.ibl;
+    Engine::ClampIblSettings(clampedIbl);
+    const bool panoramaUsed =
+        scene.sky.enabled || (clampedIbl.enabled && clampedIbl.intensity > 0.0f);
+    if (panoramaUsed && scene.sky.useTexture && !scene.sky.texturePath.empty()) {
         AssetReferenceRecord record;
         record.assetPath = scene.sky.texturePath;
         record.kind = AssetReferenceKind::SkyTexture;

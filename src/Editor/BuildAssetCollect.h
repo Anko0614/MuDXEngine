@@ -4,6 +4,7 @@
 #include <string>
 #include <vector>
 
+#include "../Engine/IblMath.h"
 #include "../Engine/Scene.h"
 
 namespace MuDX::Editor {
@@ -15,7 +16,18 @@ namespace MuDX::Editor {
 inline void CollectSceneAssetPaths(const Engine::Scene& scene,
                                    std::set<std::string>& assetPaths,
                                    std::vector<std::string>& scriptPaths) {
-    if (scene.sky.enabled && scene.sky.useTexture && !scene.sky.texturePath.empty()) {
+    // パノラマは背景描画（sky.enabled）だけでなく、環境光IBLの源としても
+    // 使われる（SceneRenderer::EnsureEnvironmentMaps は sky.enabled を
+    // 見ない）。背景OFFでもIBLが使う場合は集めないと、ビルド版だけ
+    // グラデーション環境へ落ちて照明が変わってしまう。
+    // 強さの判定は描画側と同じくクランプ後の値で行う（生の NaN は
+    // >0 が偽になるが、描画側は既定値 1.0 へ寄せて IBL を使うため、
+    // 生値で判定すると収集だけが漏れる）。
+    Engine::IblSettings clampedIbl = scene.ibl;
+    Engine::ClampIblSettings(clampedIbl);
+    const bool panoramaUsed =
+        scene.sky.enabled || (clampedIbl.enabled && clampedIbl.intensity > 0.0f);
+    if (panoramaUsed && scene.sky.useTexture && !scene.sky.texturePath.empty()) {
         assetPaths.insert(scene.sky.texturePath);
     }
     for (const Engine::Entity& entity : scene.GetEntities()) {

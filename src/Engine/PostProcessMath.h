@@ -21,10 +21,31 @@ inline constexpr float kBloomSoftKnee = 0.5f;
 // ブルームのダウンサンプル段数の上限。
 inline constexpr std::size_t kBloomMaxLevels = 5;
 
+// HDR色の1成分を有限な範囲へ寄せる。Infは半精度の最大値へ、NaNと負値は0へ。
+// HDRターゲットには半精度の溢れでInfが入り得るため、NaN/Infをそのまま
+// 計算へ通すとブルームの縮小で画面全体へ広がってしまう。
+inline float SanitizeHdrComponent(float value) {
+    if (!(value >= 0.0f)) {
+        return 0.0f; // NaNと負値
+    }
+    return std::min(value, 65504.0f); // Infは半精度の最大有限値へ
+}
+
+inline Core::Vec3 SanitizeHdrColor(Core::Vec3 color) {
+    return {SanitizeHdrComponent(color.x), SanitizeHdrComponent(color.y),
+            SanitizeHdrComponent(color.z)};
+}
+
 // ACESフィルミックトーンマッピング（Narkowicz近似）。
 // 入力0で0、単調増加し、大きな入力でも1へなだらかに近づく。
+// 非有限入力でも有限な結果を返す（Infは1、NaNは0）。
 inline float AcesTonemap(float x) {
-    x = std::max(x, 0.0f);
+    if (!std::isfinite(x)) {
+        return x > 0.0f ? 1.0f : 0.0f;
+    }
+    // 大きな入力では分子・分母とも溢れてNaNになるため、先に抑える
+    // （この範囲では結果は1へ丸まる）。
+    x = std::clamp(x, 0.0f, 1000.0f);
     const float mapped = x * (2.51f * x + 0.03f) / (x * (2.43f * x + 0.59f) + 0.14f);
     return std::clamp(mapped, 0.0f, 1.0f);
 }
@@ -49,7 +70,11 @@ inline float Luminance(Core::Vec3 c) {
 
 // ブルーム用に明るい部分だけを抽出する（ソフトニー付き）。
 // しきい値以下の暗い部分は0になり、しきい値を超えた分だけが残る。
+// 入力の非有限成分は先に寄せる（Inf輝度で寄与率がInf/Inf=NaNになるのを防ぐ）。
 inline Core::Vec3 BloomBrightExtract(Core::Vec3 color, float threshold, float softKnee) {
+    color = SanitizeHdrColor(color);
+    threshold = std::isfinite(threshold) ? std::clamp(threshold, 0.0f, 65504.0f) : 1.0f;
+    softKnee = std::isfinite(softKnee) ? std::clamp(softKnee, 0.0f, 1.0f) : kBloomSoftKnee;
     const float luminance = Luminance(color);
     const float knee = threshold * softKnee;
     float soft = std::clamp(luminance - threshold + knee, 0.0f, 2.0f * knee);
@@ -117,12 +142,17 @@ struct FloatImage {
 };
 
 // バイリニアサンプル（UVは0〜1、端はクランプ）。
+// GPUのテクスチャサンプリングと同じテクセル中心規約で引く
+// （テクセルiの中心はUV (i+0.5)/幅。CPUシミュレーションがGPUと
+// 半テクセルずれた位置を引くと、ぼかしの広がり方が実描画と食い違う）。
 inline Core::Vec3 SampleBilinear(const FloatImage& image, float u, float v) {
     if (image.width == 0 || image.height == 0) {
         return {};
     }
-    const float x = std::clamp(u, 0.0f, 1.0f) * static_cast<float>(image.width - 1);
-    const float y = std::clamp(v, 0.0f, 1.0f) * static_cast<float>(image.height - 1);
+    const float x = std::clamp(u * static_cast<float>(image.width) - 0.5f, 0.0f,
+                               static_cast<float>(image.width - 1));
+    const float y = std::clamp(v * static_cast<float>(image.height) - 0.5f, 0.0f,
+                               static_cast<float>(image.height - 1));
     const std::uint32_t x0 = static_cast<std::uint32_t>(x);
     const std::uint32_t y0 = static_cast<std::uint32_t>(y);
     const std::uint32_t x1 = std::min(x0 + 1, image.width - 1);

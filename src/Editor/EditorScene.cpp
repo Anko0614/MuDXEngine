@@ -3,6 +3,7 @@
 #include "BuildAssetCollect.h"
 #include "BuildAssetScan.h"
 #include "EditorSettings.h"
+#include "FogInspector.h"
 #include "InspectorFields.h"
 #include "IblInspector.h"
 #include "PostProcessInspector.h"
@@ -6029,6 +6030,9 @@ void EditorScene::DrawInspectorPanel() {
         ImGui::Separator();
         ImGui::TextDisabled("Post Process (HDR)");
         DrawPostProcessInspectorFields(m_scene.postProcess);
+        ImGui::Separator();
+        ImGui::TextDisabled("Fog");
+        DrawFogInspectorFields(m_scene.fog);
         ImGui::End();
         return;
     }

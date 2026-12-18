@@ -18,7 +18,8 @@ inline bool DrawIblInspectorFields(Engine::IblSettings& settings) {
         return changed;
     }
 
-    changed |= SliderFloatField("Environment Intensity", &settings.intensity, 0.0f, 3.0f);
+    // スライダー範囲は ClampIblSettings の範囲と揃える。
+    changed |= SliderFloatField("Environment Intensity", &settings.intensity, 0.0f, 4.0f);
     ImGui::TextDisabled("The sky lights and reflects on materials.\n"
                         "It follows the sky settings above.");
     // スライダー範囲外の直接入力でも壊れた値を持ち込まない。

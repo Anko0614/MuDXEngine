@@ -128,6 +128,9 @@
     <ClInclude Include="src\Engine\IblMath.h">
       <Filter>src\Engine</Filter>
     </ClInclude>
+    <ClInclude Include="src\Engine\FogMath.h">
+      <Filter>src\Engine</Filter>
+    </ClInclude>
     <ClInclude Include="src\Engine\MeshStatsInfo.h">
       <Filter>src\Engine</Filter>
     </ClInclude>

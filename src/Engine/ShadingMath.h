@@ -17,8 +17,10 @@ inline float SrgbToLinear(float c) {
 }
 
 // リニアからsRGB（表示用）へ変換する。
+// 非有限値は有限へ寄せる（std::clamp は NaN をそのまま通すため、
+// HDR経路のNaNが表示色まで残らないようにする）。
 inline float LinearToSrgb(float c) {
-    c = std::clamp(c, 0.0f, 1.0f);
+    c = std::isfinite(c) ? std::clamp(c, 0.0f, 1.0f) : (c > 0.0f ? 1.0f : 0.0f);
     return c <= 0.0031308f ? c * 12.92f : 1.055f * std::pow(c, 1.0f / 2.4f) - 0.055f;
 }
 

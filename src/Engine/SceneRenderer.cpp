@@ -73,6 +73,8 @@ cbuffer Scene : register(b0)
     float4 iblParams;  // x: IBL有効、y: IBLの強さ、z: 鏡面用マップの最大ミップ
     float4 emissiveParams;       // rgb: サブメッシュ発光（リニア色×強さ）、w: 発光テクスチャ有効
     float4 entityEmissiveParams; // rgb: エンティティ発光（リニア色×強さ）、w: 発光テクスチャ有効
+    float4 fogColor;  // rgb: フォグ色（リニア）、w: フォグ有効（1で有効）
+    float4 fogParams; // x: 開始距離、y: 終了距離、z: 密度、w: 方式（0: 線形、1: 指数）
 };
 
 Texture2D meshTexture : register(t0);
@@ -269,6 +271,19 @@ float3 GgxSpecular(float3 normal, float3 lightDir, float3 viewDir, float roughne
     return fresnel * (distribution * geometryV * geometryL * ndl / (4.0f * ndv * ndl + 1e-4f));
 }
 
+// 距離フォグの係数（FogMath.h の ComputeFogFactor と同じ式）。
+// 距離はビュー空間のZ（視点深度）を使うため、平行投影でも深度で効く。
+float ComputeFogFactor(float viewDepth)
+{
+    if (fogParams.w > 0.5f) {
+        // 指数方式: 1-exp(-密度×深度)
+        return saturate(1.0f - exp(-fogParams.z * max(viewDepth, 0.0f)));
+    }
+    // 線形方式: 開始距離で0、終了距離で1
+    float range = max(fogParams.y - fogParams.x, 0.01f);
+    return saturate((viewDepth - fogParams.x) / range);
+}
+
 float4 PSMain(VSOutput input, bool isFrontFace : SV_IsFrontFace) : SV_TARGET
 {
     float4 texColor = meshTexture.Sample(meshSampler, input.uv);
@@ -348,6 +363,14 @@ float4 PSMain(VSOutput input, bool isFrontFace : SV_IsFrontFace) : SV_TARGET
         entityEmissive *= entityEmissiveTexture.Sample(meshSampler, input.uv).rgb;
     }
     color += emissive + entityEmissive;
+    if (fogColor.w > 0.5f) {
+        // 距離フォグ: 発光も含めてフォグ色へ混ぜる（遠くの発光が霧に溶ける）。
+        // 混合はリニア空間で行い、HDR経路ではそのまま、非HDR経路では
+        // この後の表示変換で表示色になる。輪郭（solidColor）は手前で
+        // 返しているためフォグの影響を受けない。
+        float viewDepth = mul(float4(input.worldPosition, 1.0f), view).z;
+        color = lerp(color, fogColor.rgb, ComputeFogFactor(viewDepth));
+    }
     float outAlpha = texColor.a * input.color.a * tint.a;
     if (alphaCutout > 1.5f) {
         outAlpha = texColor.a; // AlphaToCoverage: 被覆率はテクスチャアルファのみで決める
@@ -377,23 +400,33 @@ void PSDepthMain(VSOutput input)
 
 struct SpriteConstants {
     Core::Mat4 mvp;
+    Core::Mat4 world; // フォグの視点深度計算用（パーティクルは単位行列）
+    Core::Mat4 view;  // フォグの視点深度計算用
     Core::Color tint;
     // xy: UVスケール（反転時は-1）、zw: UVオフセット（反転時は1）
     float uvScaleX;
     float uvScaleY;
     float uvOffsetX;
     float uvOffsetY;
-    // x: HDR出力（1でリニアへ変換して出す）
+    // x: HDR出力（1でリニアへ変換して出す）、y: 加算合成のフォグ減衰（1で有効）
     Core::Color postParams{0.0f, 0.0f, 0.0f, 0.0f};
+    // rgb: フォグ色（リニア）、w: フォグ有効（1で有効）
+    Core::Color fogColor{0.0f, 0.0f, 0.0f, 0.0f};
+    // x: 開始距離、y: 終了距離、z: 密度、w: 方式（0: 線形、1: 指数）
+    Core::Color fogParams{0.0f, 0.0f, 0.0f, 0.0f};
 };
 
 constexpr const char* kSpriteShaderSource = R"(
 cbuffer Sprite : register(b0)
 {
     row_major float4x4 mvp;
+    row_major float4x4 world; // フォグの視点深度計算用
+    row_major float4x4 view;  // フォグの視点深度計算用
     float4 tint;
     float4 uvTransform;
-    float4 postParams; // x: HDR出力（1でリニアへ変換して出す）
+    float4 postParams; // x: HDR出力（1でリニアへ変換して出す）、y: 加算合成のフォグ減衰
+    float4 fogColor;   // rgb: フォグ色（リニア）、w: フォグ有効（1で有効）
+    float4 fogParams;  // x: 開始距離、y: 終了距離、z: 密度、w: 方式（0: 線形、1: 指数）
 };
 
 Texture2D spriteTexture : register(t0);
@@ -405,6 +438,25 @@ float3 SrgbToLinear(float3 c)
     float3 lo = c / 12.92f;
     float3 hi = pow(max((c + 0.055f) / 1.055f, 0.0f), 2.4f);
     return lerp(hi, lo, step(c, 0.04045f));
+}
+
+// リニアからsRGB（表示用）へ変換する。本体シェーダと同じ式。
+float3 LinearToSrgb(float3 c)
+{
+    c = clamp(c, 0.0f, 1.0f);
+    float3 lo = c * 12.92f;
+    float3 hi = 1.055f * pow(c, 1.0f / 2.4f) - 0.055f;
+    return lerp(hi, lo, step(c, 0.0031308f));
+}
+
+// 距離フォグの係数（FogMath.h の ComputeFogFactor と同じ式）。
+float ComputeFogFactor(float viewDepth)
+{
+    if (fogParams.w > 0.5f) {
+        return saturate(1.0f - exp(-fogParams.z * max(viewDepth, 0.0f)));
+    }
+    float range = max(fogParams.y - fogParams.x, 0.01f);
+    return saturate((viewDepth - fogParams.x) / range);
 }
 
 struct VSInput
@@ -420,6 +472,7 @@ struct VSOutput
     float4 position : SV_POSITION;
     float2 uv : TEXCOORD;
     float4 color : COLOR;
+    float fogDepth : TEXCOORD1; // 視点深度（フォグ用）
 };
 
 VSOutput VSMain(VSInput input)
@@ -428,6 +481,8 @@ VSOutput VSMain(VSInput input)
     output.position = mul(float4(input.position, 1.0f), mvp);
     output.uv = input.uv * uvTransform.xy + uvTransform.zw;
     output.color = input.color;
+    float3 worldPosition = mul(float4(input.position, 1.0f), world).xyz;
+    output.fogDepth = mul(float4(worldPosition, 1.0f), view).z;
     return output;
 }
 
@@ -435,6 +490,21 @@ float4 PSMain(VSOutput input) : SV_TARGET
 {
     float4 texColor = spriteTexture.Sample(spriteSampler, input.uv);
     float4 result = texColor * input.color * tint;
+    if (fogColor.w > 0.5f) {
+        float fogFactor = ComputeFogFactor(input.fogDepth);
+        if (fogFactor > 0.0f) {
+            // フォグはリニア空間で混ぜる。加算合成のパーティクルは
+            // フォグ色を足すと光ってしまうため、寄与を弱める方向へ倒す。
+            float3 linearColor = SrgbToLinear(result.rgb);
+            if (postParams.y > 0.5f) {
+                linearColor *= 1.0f - fogFactor;
+            } else {
+                linearColor = lerp(linearColor, fogColor.rgb, fogFactor);
+            }
+            result.rgb = postParams.x > 0.5f ? linearColor : LinearToSrgb(linearColor);
+            return result;
+        }
+    }
     if (postParams.x > 0.5f) {
         // HDR描画: スプライトの色は表示用（sRGB）値のため、合成後の
         // トーンマッピングと表示変換を通っても色が変わらないよう
@@ -590,16 +660,30 @@ float3 LinearToSrgb(float3 c)
     return lerp(hi, lo, step(c, 0.0031308f));
 }
 
+// HDR色を有限な範囲へ寄せる。半精度ターゲットの溢れで入ったInfや、
+// ライティング計算のNaNをそのまま通すと、ブルームの縮小で画面全体へ
+// 広がってしまうため、合成と抽出の入口で止める（PostProcessMath.h の
+// SanitizeHdrColor と同じ寄せ方）。
+float3 SanitizeHdrColor(float3 color)
+{
+    return float3(color.r >= 0.0f ? min(color.r, 65504.0f) : 0.0f,
+                  color.g >= 0.0f ? min(color.g, 65504.0f) : 0.0f,
+                  color.b >= 0.0f ? min(color.b, 65504.0f) : 0.0f);
+}
+
 // ACESフィルミックトーンマッピング（Narkowicz近似）。
 float AcesTonemap(float x)
 {
-    x = max(x, 0.0f);
+    // NaNは0、Infと大きな値は結果が1へ丸まる範囲へ寄せる
+    // （大きな入力では分子・分母が溢れてNaNになるため）。
+    x = x >= 0.0f ? min(x, 1000.0f) : 0.0f;
     return clamp(x * (2.51f * x + 0.03f) / (x * (2.43f * x + 0.59f) + 0.14f), 0.0f, 1.0f);
 }
 
 // ブルーム用に明るい部分だけを抽出する（ソフトニー付き）。
 float3 BloomBrightExtract(float3 color, float threshold, float softKnee)
 {
+    color = SanitizeHdrColor(color);
     float luminance = dot(color, float3(0.2126f, 0.7152f, 0.0722f));
     float knee = threshold * softKnee;
     float soft = clamp(luminance - threshold + knee, 0.0f, 2.0f * knee);
@@ -670,9 +754,9 @@ float4 PSUpsample(VSOutput input) : SV_TARGET
 // 最終合成: ブルーム加算 → 露出 → トーンマッピング → sRGB変換。
 float4 PSComposite(VSOutput input) : SV_TARGET
 {
-    float3 color = sourceTexture.Sample(linearSampler, input.uv).rgb;
+    float3 color = SanitizeHdrColor(sourceTexture.Sample(linearSampler, input.uv).rgb);
     if (params1.y > 0.5f) {
-        color += bloomTexture.Sample(linearSampler, input.uv).rgb * params0.z;
+        color += SanitizeHdrColor(bloomTexture.Sample(linearSampler, input.uv).rgb) * params0.z;
     }
     color *= params0.w; // 露出
     if (params1.x > 0.5f) {
@@ -1498,6 +1582,15 @@ bool SceneRenderer::PrepareSkinning(const Entity& entity, const Mesh& mesh,
     return true;
 }
 
+void SceneRenderer::FillFogConstants(Core::Color& fogColor, Core::Color& fogParams,
+                                     bool apply) const {
+    fogColor = {m_fogColorLinear.x, m_fogColorLinear.y, m_fogColorLinear.z,
+                (apply && m_fogActive) ? 1.0f : 0.0f};
+    fogParams = {m_fogSettings.startDistance, m_fogSettings.endDistance,
+                 m_fogSettings.density,
+                 m_fogSettings.mode == FogMode::Exponential ? 1.0f : 0.0f};
+}
+
 void SceneRenderer::BindSkinning(const Mesh& mesh, const SkinningData* skinning,
                                  SceneConstants& constants) {
     ID3D11DeviceContext* context = m_graphics->GetContext();
@@ -1870,6 +1963,9 @@ void SceneRenderer::DrawMesh(Mesh& mesh, const Core::Mat4& world, const Core::Ma
     constants.cameraPosition = {m_cameraPosition.x, m_cameraPosition.y, m_cameraPosition.z, 0.0f};
     constants.ambientParams = {m_ambientStrength, 0.35f, 0.0f, 0.0f};
     constants.postParams = {m_hdrOutput ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f};
+    // フォグも影を受ける通常メッシュだけに効かせる（グリッドや枠などの
+    // エディタ表示はフォグで薄まらないようにする）。
+    FillFogConstants(constants.fogColor, constants.fogParams, receiveShadow);
     // IBLは影を受ける通常メッシュだけに効かせる（グリッドや枠などの
     // エディタ表示は従来の環境光のままにして色を安定させる）。
     constants.iblParams = {(m_iblActive && receiveShadow) ? 1.0f : 0.0f, m_iblIntensity,
@@ -2064,19 +2160,24 @@ void SceneRenderer::DrawSprites(const Scene& scene, const Core::Mat4& view,
     m_spriteQuadMesh.indexBuffer.Bind(context);
     context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 
-    const auto drawQuad = [this, context](const Core::Mat4& model,
-                                          const Core::Mat4& viewProjection,
-                                          const Core::Color& tint, float uvScaleX, float uvScaleY,
-                                          float uvOffsetX, float uvOffsetY,
-                                          ID3D11ShaderResourceView* view) {
+    const Core::Mat4& viewMatrix = view; // ラムダの引数 view（SRV）と名前が重なるため別名で捕捉する
+    const auto drawQuad = [this, context, &viewMatrix](const Core::Mat4& model,
+                                                       const Core::Mat4& viewProjection,
+                                                       const Core::Color& tint, float uvScaleX,
+                                                       float uvScaleY, float uvOffsetX,
+                                                       float uvOffsetY,
+                                                       ID3D11ShaderResourceView* view) {
         SpriteConstants constants;
         constants.mvp = Core::Mat4Multiply(model, viewProjection);
+        constants.world = model;
+        constants.view = viewMatrix;
         constants.tint = tint;
         constants.uvScaleX = uvScaleX;
         constants.uvScaleY = uvScaleY;
         constants.uvOffsetX = uvOffsetX;
         constants.uvOffsetY = uvOffsetY;
         constants.postParams = {m_hdrOutput ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f};
+        FillFogConstants(constants.fogColor, constants.fogParams, true);
         m_spriteConstantBuffer.Update(context, &constants, sizeof(constants));
         context->PSSetShaderResources(0, 1, &view);
         context->DrawIndexed(m_spriteQuadMesh.indexBuffer.GetCount(), 0, 0);
@@ -2179,14 +2280,17 @@ void SceneRenderer::DrawParticles(const Scene& scene, const ParticleSystem& part
     context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 
     // 頂点はワールド座標で作るため、定数バッファのMVPは ViewProjection のみ。
+    // フォグの視点深度もワールド座標からそのまま求める（world は単位行列）。
     SpriteConstants constants;
     constants.mvp = viewProjection;
+    constants.view = view;
     constants.tint = kWhite;
     constants.uvScaleX = 1.0f;
     constants.uvScaleY = 1.0f;
     constants.uvOffsetX = 0.0f;
     constants.uvOffsetY = 0.0f;
     constants.postParams = {m_hdrOutput ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f};
+    FillFogConstants(constants.fogColor, constants.fogParams, true);
     m_spriteConstantBuffer.Update(context, &constants, sizeof(constants));
 
     // カメラの右・上ベクトル（ビルボード用）。行ベクトル方式ではビューの列が基底になる。
@@ -2225,10 +2329,13 @@ void SceneRenderer::DrawParticles(const Scene& scene, const ParticleSystem& part
         if (vertices.empty()) {
             continue;
         }
-        context->OMSetBlendState(emitter.blendMode == ParticleBlendMode::Additive
-                                     ? m_additiveBlendState.Get()
-                                     : m_spriteBlendState.Get(),
+        const bool additive = emitter.blendMode == ParticleBlendMode::Additive;
+        context->OMSetBlendState(additive ? m_additiveBlendState.Get()
+                                          : m_spriteBlendState.Get(),
                                  nullptr, 0xFFFFFFFF);
+        // 加算合成ではフォグ色を足さず寄与を弱める（シェーダ側で切り替える）。
+        constants.postParams.g = additive ? 1.0f : 0.0f; // y成分（加算合成のフォグ減衰）
+        m_spriteConstantBuffer.Update(context, &constants, sizeof(constants));
         Graphics::Texture& texture = emitter.texturePath.empty()
                                          ? m_particleTexture
                                          : GetTexture(emitter.texturePath);
@@ -2339,17 +2446,14 @@ void SceneRenderer::DrawSky(const Scene& scene, const Core::Mat4& viewProjection
     context->RSSetState(m_defaultRasterizerState.Get());
 }
 
-bool SceneRenderer::UploadCubeMap(const CubeMapData& cube,
-                                  Microsoft::WRL::ComPtr<ID3D11Texture2D>& texture,
-                                  Microsoft::WRL::ComPtr<ID3D11ShaderResourceView>& view) {
-    if (!m_graphics || !cube.IsValid()) {
+bool SceneRenderer::EnsureCubeTexture(
+    std::uint32_t baseSize, std::uint32_t mipLevels,
+    Microsoft::WRL::ComPtr<ID3D11Texture2D>& texture,
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView>& view) {
+    if (!m_graphics || baseSize == 0 || mipLevels == 0) {
         return false;
     }
     ID3D11Device* device = m_graphics->GetDevice();
-    ID3D11DeviceContext* context = m_graphics->GetContext();
-    const std::uint32_t baseSize = cube.levels[0].size;
-    const std::uint32_t mipLevels = static_cast<std::uint32_t>(cube.levels.size());
-
     if (!texture) {
         D3D11_TEXTURE2D_DESC desc{};
         desc.Width = baseSize;
@@ -2365,8 +2469,10 @@ bool SceneRenderer::UploadCubeMap(const CubeMapData& cube,
             Core::LogError("CreateTexture2D (environment cube map) failed");
             return false;
         }
+    }
+    if (!view) {
         D3D11_SHADER_RESOURCE_VIEW_DESC viewDesc{};
-        viewDesc.Format = desc.Format;
+        viewDesc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
         viewDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURECUBE;
         viewDesc.TextureCube.MostDetailedMip = 0;
         viewDesc.TextureCube.MipLevels = mipLevels;
@@ -2376,32 +2482,21 @@ bool SceneRenderer::UploadCubeMap(const CubeMapData& cube,
             return false;
         }
     }
-
-    // 各面・各ミップを half へ変換して送る（サブリソース番号は
-    // 面 * ミップ数 + ミップ）。
-    std::vector<std::uint16_t> halfPixels;
-    for (std::uint32_t levelIndex = 0; levelIndex < mipLevels; ++levelIndex) {
-        const CubeMapLevel& level = cube.levels[levelIndex];
-        halfPixels.resize(static_cast<std::size_t>(level.size) * level.size * 4);
-        for (int face = 0; face < 6; ++face) {
-            for (std::uint32_t y = 0; y < level.size; ++y) {
-                for (std::uint32_t x = 0; x < level.size; ++x) {
-                    const Core::Vec3 color = level.Texel(face, x, y);
-                    std::uint16_t* dst =
-                        &halfPixels[(static_cast<std::size_t>(y) * level.size + x) * 4];
-                    dst[0] = FloatToHalf(color.x);
-                    dst[1] = FloatToHalf(color.y);
-                    dst[2] = FloatToHalf(color.z);
-                    dst[3] = FloatToHalf(1.0f);
-                }
-            }
-            const UINT subresource = D3D11CalcSubresource(levelIndex, static_cast<UINT>(face),
-                                                          mipLevels);
-            context->UpdateSubresource(texture.Get(), subresource, nullptr, halfPixels.data(),
-                                       level.size * 8, 0);
-        }
-    }
     return true;
+}
+
+void SceneRenderer::UploadPreparedCubeMap(const CubeHalfUploadData& data,
+                                          ID3D11Texture2D* texture,
+                                          std::uint32_t mipLevels) {
+    // 準備済みデータを送るだけであり、確保を伴わないため途中で失敗しない
+    // （サブリソース番号は 面 * ミップ数 + ミップ）。
+    ID3D11DeviceContext* context = m_graphics->GetContext();
+    for (const CubeHalfUploadData::Subresource& subresource : data.subresources) {
+        const UINT subresourceIndex = D3D11CalcSubresource(
+            subresource.levelIndex, static_cast<UINT>(subresource.face), mipLevels);
+        context->UpdateSubresource(texture, subresourceIndex, nullptr,
+                                   subresource.halfPixels.data(), subresource.size * 8, 0);
+    }
 }
 
 bool SceneRenderer::EnsureEnvironmentMaps(const Scene& scene) {
@@ -2417,40 +2512,83 @@ bool SceneRenderer::EnsureEnvironmentMaps(const Scene& scene) {
     }
     const IblFingerprint fingerprint = MakeIblFingerprint(scene.sky, panoramaReady);
     if (m_envMapsReady && fingerprint == m_envFingerprint) {
+        // 指紋が生成済みの値へ戻った。ゲートに残った待ち回数を捨てないと、
+        // 次のドラッグで上限より早く生成が走ってしまう。
+        m_envRegenerationGate.Reset();
         return true;
     }
     if (m_envFailed && fingerprint == m_envFailedFingerprint) {
-        return false; // 同じ条件で失敗済み（再試行とログ連発を防ぐ）
+        // 同じ条件で失敗済み。クールダウン中は再試行しないが、経過したら
+        // 再試行を許す（一時的な確保失敗で恒久無効化しないため）。
+        // 古いマップが使える間はそれで描き続ける。
+        if (!m_envRetryCooldown.TickAndShouldRetry()) {
+            return m_envMapsReady;
+        }
+        m_envFailed = false;
+    }
+    // スカイ色のドラッグ中など指紋が連続変化する間は生成を先送りし、
+    // 古いマップで描く（生成はメインスレッドを数百ms占有するため）。
+    if (!m_envRegenerationGate.ShouldRegenerateNow(fingerprint, m_envMapsReady)) {
+        return m_envMapsReady;
     }
 
+    // 生成に失敗したときの扱い: 古いマップがあればそれを使い続け、
+    // 無ければ従来の半球環境光へ落とす。失敗指紋と再試行間隔を記録する。
+    const auto failGeneration = [this, &fingerprint]() {
+        m_envFailedFingerprint = fingerprint;
+        m_envFailed = true;
+        m_envRetryCooldown.Arm(600);
+        m_envRegenerationGate.Reset();
+        // 両方のビューが揃った古いマップがある場合だけ使い続ける
+        // （下の順序により片方だけ更新された状態は生じないが、
+        // 初回生成の途中失敗でも未完成マップを使わないための保険）。
+        m_envMapsReady = m_envMapsReady && m_irradianceView && m_prefilteredView;
+        return m_envMapsReady;
+    };
+
     // 環境マップ生成の失敗（確保失敗等）で描画全体を落とさない。
+    // 順序は「両マップ分の確保と変換 → 両テクスチャの確保 →
+    // アップロード」とし、失敗しうる処理をすべてアップロードより前に
+    // 済ませる。変換とアップロードを交互に行うと、後段の確保失敗で
+    // 新旧が混ざったマップが使われ続けてしまうため。
     try {
         const EnvironmentMaps maps = GenerateEnvironmentMaps(
             scene.sky, panoramaReady ? &m_skyPanoramaPixels : nullptr);
+        CubeHalfUploadData irradianceData;
+        CubeHalfUploadData prefilteredData;
         if (!maps.IsValid() ||
-            !UploadCubeMap(maps.irradiance, m_irradianceTexture, m_irradianceView) ||
-            !UploadCubeMap(maps.prefiltered, m_prefilteredTexture, m_prefilteredView)) {
-            m_envFailedFingerprint = fingerprint;
-            m_envFailed = true;
-            m_envMapsReady = false;
-            return false;
+            !PrepareCubeHalfUploadData(maps.irradiance, irradianceData) ||
+            !PrepareCubeHalfUploadData(maps.prefiltered, prefilteredData)) {
+            return failGeneration();
         }
+        const std::uint32_t irradianceMips =
+            static_cast<std::uint32_t>(maps.irradiance.levels.size());
+        const std::uint32_t prefilteredMips =
+            static_cast<std::uint32_t>(maps.prefiltered.levels.size());
+        if (!EnsureCubeTexture(maps.irradiance.levels[0].size, irradianceMips,
+                               m_irradianceTexture, m_irradianceView) ||
+            !EnsureCubeTexture(maps.prefiltered.levels[0].size, prefilteredMips,
+                               m_prefilteredTexture, m_prefilteredView)) {
+            return failGeneration();
+        }
+        // アップロード先テクスチャをSRVとしてバインドしたまま更新しない
+        // （前フレームのバインドが残っている場合に備える）。
+        ID3D11ShaderResourceView* nullIblViews[2] = {nullptr, nullptr};
+        m_graphics->GetContext()->PSSetShaderResources(9, 2, nullIblViews);
+        // ここからは確保を伴わない送信のみであり、途中で失敗しない。
+        UploadPreparedCubeMap(irradianceData, m_irradianceTexture.Get(), irradianceMips);
+        UploadPreparedCubeMap(prefilteredData, m_prefilteredTexture.Get(), prefilteredMips);
     } catch (const std::exception& error) {
         Core::LogError(std::string("Environment map generation failed: ") + error.what());
-        m_envFailedFingerprint = fingerprint;
-        m_envFailed = true;
-        m_envMapsReady = false;
-        return false;
+        return failGeneration();
     } catch (...) {
         Core::LogError("Environment map generation failed: unknown error");
-        m_envFailedFingerprint = fingerprint;
-        m_envFailed = true;
-        m_envMapsReady = false;
-        return false;
+        return failGeneration();
     }
     m_envFingerprint = fingerprint;
     m_envMapsReady = true;
     m_envFailed = false;
+    m_envRetryCooldown.Reset();
     return true;
 }
 
@@ -2463,14 +2601,22 @@ bool SceneRenderer::EnsurePostProcessTargets(std::uint32_t width, std::uint32_t 
     for (int i = 0; i < 2; ++i) {
         const HdrTarget& candidate = m_postTargetSets[i].hdr;
         if (candidate.width == width && candidate.height == height &&
-            candidate.samples == samples && candidate.renderView) {
+            candidate.samples == samples && candidate.renderView &&
+            candidate.resolvedView && candidate.depthView) {
             m_activePostTargetSet = i;
             return true;
         }
     }
     if (m_postFailedWidth == width && m_postFailedHeight == height &&
         m_postFailedSamples == samples) {
-        return false; // 同じ条件で失敗済み（再試行とログ連発を防ぐ）
+        // 同じ条件で失敗済み。クールダウン中は再試行しないが、経過したら
+        // 再試行を許す（一時的な確保失敗で恒久無効化しないため）。
+        if (!m_postRetryCooldown.TickAndShouldRetry()) {
+            return false;
+        }
+        m_postFailedWidth = 0;
+        m_postFailedHeight = 0;
+        m_postFailedSamples = 0;
     }
     const int targetSetIndex = 1 - m_activePostTargetSet;
 
@@ -2480,6 +2626,7 @@ bool SceneRenderer::EnsurePostProcessTargets(std::uint32_t width, std::uint32_t 
         m_postFailedWidth = width;
         m_postFailedHeight = height;
         m_postFailedSamples = samples;
+        m_postRetryCooldown.Arm(600);
         Core::LogError("Post process target creation failed; falling back to direct rendering");
         return false;
     };
@@ -2590,6 +2737,7 @@ bool SceneRenderer::EnsurePostProcessTargets(std::uint32_t width, std::uint32_t 
     m_postTargetSets[targetSetIndex].hdr = std::move(fresh);
     m_postTargetSets[targetSetIndex].bloomLevels = std::move(levels);
     m_activePostTargetSet = targetSetIndex;
+    m_postRetryCooldown.Reset();
     return true;
 }
 
@@ -2995,6 +3143,25 @@ void SceneRenderer::Render(const Scene& scene, const Core::Mat4& view,
         m_iblIntensity = iblSettings.intensity;
         m_iblActive = iblSettings.enabled && iblSettings.intensity > 0.0f &&
                       EnsureEnvironmentMaps(scene);
+    }
+
+    // 距離フォグ: 設定を丸め、フォグ色を解決する。地平色追随でパノラマ
+    // スカイを使う場合は、読み込み済みのパノラマから地平線の平均色を取る
+    // （未読み込みの間はグラデーションの地平色で代用し、完了後に切り替わる）。
+    {
+        m_fogSettings = scene.fog;
+        ClampFogSettings(m_fogSettings);
+        m_fogActive = IsFogActive(m_fogSettings);
+        const PanoramaPixels* panorama = nullptr;
+        if (scene.sky.enabled && scene.sky.useTexture && !scene.sky.texturePath.empty()) {
+            GetSkyTexture(scene.sky.texturePath); // 読み込み依頼と完了反映を進める
+            if (m_skyTextureReady && m_skyTexturePath == scene.sky.texturePath &&
+                m_skyPanoramaPixels.IsValid()) {
+                panorama = &m_skyPanoramaPixels;
+            }
+        }
+        m_fogColorLinear =
+            ResolveFogColorLinear(m_fogSettings, scene.sky, clearColor, panorama);
     }
 
     // メッシュエンティティの描画情報を先に作る。スキニング入力はここで1回だけ
@@ -3864,6 +4031,7 @@ bool SceneRenderer::RenderModelThumbnail(const std::string& relativePath,
     Scene thumbnailScene;
     thumbnailScene.postProcess.enabled = false;
     thumbnailScene.ibl.enabled = false; // サムネイルは従来の環境光で描く
+    thumbnailScene.fog.enabled = false; // サムネイルにはフォグを掛けない
     {
         Entity& light = thumbnailScene.CreateEntity("Thumbnail Light");
         // カメラ側の右上から照らす向きにする。

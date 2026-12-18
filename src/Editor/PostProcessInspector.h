@@ -18,7 +18,9 @@ inline bool DrawPostProcessInspectorFields(Engine::PostProcessSettings& settings
         return changed;
     }
 
-    changed |= SliderFloatField("Exposure", &settings.exposure, 0.05f, 4.0f);
+    // スライダー範囲は ClampPostProcessSettings の範囲と揃える
+    // （範囲外の直接入力値でつまみが端に張り付き、ドラッグで跳ぶのを防ぐ）。
+    changed |= SliderFloatField("Exposure", &settings.exposure, 0.05f, 8.0f);
     changed |= ImGui::Checkbox("Tone Mapping (ACES)", &settings.tonemapping);
     changed |= ImGui::Checkbox("Bloom", &settings.bloomEnabled);
     if (settings.bloomEnabled) {

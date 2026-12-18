@@ -175,6 +175,7 @@
     <ClInclude Include="src\Editor\SkyInspector.h" />
     <ClInclude Include="src\Editor\PostProcessInspector.h" />
     <ClInclude Include="src\Editor\IblInspector.h" />
+    <ClInclude Include="src\Editor\FogInspector.h" />
     <ClInclude Include="src\Editor\EditorSettings.h" />
     <ClInclude Include="src\Editor\ViewportMath.h" />
     <ClInclude Include="src\Editor\GameViewMath.h" />

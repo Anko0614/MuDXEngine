@@ -409,6 +409,30 @@ struct IblSettings {
     float intensity = 1.0f; // 環境光の強さ倍率（ライトの環境光強さにも比例する）
 };
 
+// 距離フォグの方式。Linear は開始距離から終了距離まで直線的に混ざり、
+// Exponential は密度に応じて指数関数的に混ざる。
+enum class FogMode {
+    Linear = 0,
+    Exponential = 1,
+};
+
+// 距離フォグのシーン共通設定。カメラからの視点深度に応じて、メッシュ・
+// スプライト・パーティクルの色をフォグ色へ混ぜる。スカイ自体・画面固定UI・
+// 選択輪郭・グリッドには掛からない。色は表示用（sRGB）の値で、描画時に
+// リニアへ変換される。旧形式（v22以前）のシーンは読み込み時に無効として扱い、
+// 従来の見た目を保つ。
+struct FogSettings {
+    bool enabled = false; // フォグの有効/無効（新規シーンの既定は無効）
+    FogMode mode = FogMode::Linear;
+    float startDistance = 10.0f; // 線形方式: フォグが掛かり始める距離
+    float endDistance = 60.0f;   // 線形方式: フォグ色へ完全に混ざる距離
+    float density = 0.02f;       // 指数方式: 密度（大きいほど近くから濃くなる）
+    // true: スカイの地平色へ自動追随する（遠景が空へ自然に溶ける）。
+    // パノラマ画像のスカイでは地平線付近の平均色を使う。
+    bool followHorizonColor = true;
+    Core::Color color{0.74f, 0.83f, 0.92f, 1.0f}; // フォグ色（地平色追随が無効時）
+};
+
 // C#スクリプト（Play時にコンパイルされ、Playerではコンパイル済みDLLが読み込まれる）。
 struct ScriptComponent {
     std::string scriptPath; // .csファイルの相対パス（クラス名はファイル名と一致させる）
@@ -469,6 +493,8 @@ public:
     // スカイボックスからの環境光（IBL）の設定。
     // 新規シーン・旧形式シーンとも既定は有効（強さ1.0）。
     IblSettings ibl;
+    // 距離フォグの設定。新規シーン・旧形式シーンとも既定は無効。
+    FogSettings fog;
 
     Entity& CreateEntity(const std::string& name, std::uint32_t parentId = 0);
     // エンティティとその子孫を削除する。
@@ -533,7 +559,7 @@ public:
     // 直近のUpdateで発生した衝突イベント（スクリプトへの通知用）。
     const std::vector<CollisionEvent>& GetCollisionEvents() const { return m_collisionEvents; }
 
-    // JSON形式で保存・読み込みする（形式バージョン22。旧バージョンも読める）。
+    // JSON形式で保存・読み込みする（形式バージョン23。旧バージョンも読める）。
     std::string Serialize() const;
     bool Deserialize(const std::string& jsonText);
 
