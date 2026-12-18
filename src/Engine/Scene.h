@@ -361,6 +361,25 @@ struct UiElementComponent {
     TextAlignment alignment = TextAlignment::Left; // 要素矩形内での横方向の寄せ
 };
 
+// スカイボックス（空の背景）のシーン共通設定。カメラの回転にだけ追随する
+// 無限遠の背景として描かれる（SceneRenderer::DrawSky）。色は表示用（sRGB）
+// の値で、描画時にリニアへ変換される。
+struct SkySettings {
+    bool enabled = false;  // 無効時は従来のクリア色表示（旧シーンの既定）
+    bool useTexture = false; // true: パノラマ画像、false: グラデーション
+    std::string texturePath; // パノラマ画像（正距円筒図法）の相対パス
+    Core::Color zenithColor{0.22f, 0.43f, 0.85f, 1.0f};  // 天頂（真上）の色
+    Core::Color horizonColor{0.74f, 0.83f, 0.92f, 1.0f}; // 地平線の色
+    Core::Color groundColor{0.36f, 0.33f, 0.30f, 1.0f};  // 地平線下（地面側）の色
+    // グラデーションの寄り方。地平線から天頂への混ざり具合を
+    // pow(視線の上向き成分, この値) で決める。小さいほど地平線付近で
+    // 急に天頂色へ寄り、大きいほど天頂付近まで地平線色が残る。
+    float gradientExponent = 0.6f;
+    bool sunEnabled = true;       // 平行光源の向きに太陽を描くか
+    float sunSizeDegrees = 1.5f;  // 太陽ディスクの半径（度）
+    float sunIntensity = 1.0f;    // 太陽の明るさ倍率（ライトの強さにも比例する）
+};
+
 // C#スクリプト（Play時にコンパイルされ、Playerではコンパイル済みDLLが読み込まれる）。
 struct ScriptComponent {
     std::string scriptPath; // .csファイルの相対パス（クラス名はファイル名と一致させる）
@@ -413,6 +432,8 @@ public:
     // スケールする（ScreenUi.h の ComputeUiScale）。
     float uiReferenceWidth = 1280.0f;
     float uiReferenceHeight = 720.0f;
+    // スカイボックス（空の背景）の設定。既定は無効（従来のクリア色表示）。
+    SkySettings sky;
 
     Entity& CreateEntity(const std::string& name, std::uint32_t parentId = 0);
     // エンティティとその子孫を削除する。

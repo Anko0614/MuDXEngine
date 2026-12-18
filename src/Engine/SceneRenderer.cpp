@@ -380,6 +380,111 @@ float4 PSMain(VSOutput input) : SV_TARGET
 }
 )";
 
+// スカイボックス用定数（HLSL側の cbuffer Sky とレイアウト一致）。
+// 色はリニアで渡す（設定色の変換はCPU側で行う）。
+struct SkyConstants {
+    Core::Mat4 inverseViewProjection;
+    Core::Color zenithColor;
+    Core::Color horizonColor;
+    Core::Color groundColor;
+    Core::Color sunDirection; // xyz: 太陽への方向、w: 太陽有効（1で有効）
+    Core::Color sunColor;     // rgb: 太陽の色（リニア、強さ込み）
+    // x: グラデーション指数、y: 太陽半径の余弦、z: パノラマ有効（1で有効）
+    Core::Color skyParams;
+};
+
+// スカイボックスシェーダ。全画面三角形を最遠深度で描き、視線方向から
+// 空の色を求める。計算式は SkyMath.h と同じ（片方を変えたら合わせること）。
+constexpr const char* kSkyShaderSource = R"(
+cbuffer Sky : register(b0)
+{
+    row_major float4x4 inverseViewProjection;
+    float4 zenithColor;
+    float4 horizonColor;
+    float4 groundColor;
+    float4 sunDirection; // xyz: 太陽への方向、w: 太陽有効（1で有効）
+    float4 sunColor;     // rgb: 太陽の色（リニア、強さ込み）
+    float4 skyParams;    // x: グラデーション指数、y: 太陽半径の余弦、z: パノラマ有効
+};
+
+Texture2D skyTexture : register(t0);
+SamplerState skySampler : register(s0);
+
+// リニアからsRGB（表示用）へ変換する。本体シェーダと同じ式。
+float3 LinearToSrgb(float3 c)
+{
+    c = clamp(c, 0.0f, 1.0f);
+    float3 lo = c * 12.92f;
+    float3 hi = 1.055f * pow(c, 1.0f / 2.4f) - 0.055f;
+    return lerp(hi, lo, step(c, 0.0031308f));
+}
+
+struct VSInput
+{
+    float3 position : POSITION; // 使わない（頂点IDから画面座標を作る）
+    uint vertexId : SV_VertexID;
+};
+
+struct VSOutput
+{
+    float4 position : SV_POSITION;
+    float3 direction : TEXCOORD0;
+};
+
+VSOutput VSMain(VSInput input)
+{
+    // 全画面を覆う三角形のNDC座標を頂点IDから作る。
+    float2 ndc = float2((input.vertexId << 1) & 2, input.vertexId & 2) * 2.0f - 1.0f;
+    VSOutput output;
+    // 深度は最遠（z=w）に固定し、不透明形状の後ろにだけ描かれるようにする。
+    output.position = float4(ndc, 1.0f, 1.0f);
+    // NDCの奥と手前の2点を逆変換し、その差を視線方向とする。
+    // 平行投影でも正しい方向になる（画面全体で同じ方向）。
+    float4 farPoint = mul(float4(ndc, 1.0f, 1.0f), inverseViewProjection);
+    float4 nearPoint = mul(float4(ndc, 0.0f, 1.0f), inverseViewProjection);
+    output.direction = farPoint.xyz / farPoint.w - nearPoint.xyz / nearPoint.w;
+    return output;
+}
+
+float4 PSMain(VSOutput input) : SV_TARGET
+{
+    float3 dir = normalize(input.direction);
+    float3 color;
+    if (skyParams.z > 0.5f)
+    {
+        // パノラマ画像（正距円筒図法）。経度の継ぎ目は繰り返しサンプラーで繋ぐ。
+        float u = 0.5f + atan2(dir.x, dir.z) / 6.2831853f;
+        float v = 0.5f - asin(clamp(dir.y, -1.0f, 1.0f)) / 3.14159265f;
+        color = skyTexture.Sample(skySampler, float2(u, v)).rgb;
+    }
+    else
+    {
+        float exponent = skyParams.x;
+        if (dir.y >= 0.0f)
+        {
+            color = lerp(horizonColor.rgb, zenithColor.rgb,
+                         pow(saturate(dir.y), exponent));
+        }
+        else
+        {
+            color = lerp(horizonColor.rgb, groundColor.rgb,
+                         pow(saturate(-dir.y), exponent));
+        }
+    }
+    if (sunDirection.w > 0.5f)
+    {
+        float cosAngle = dot(dir, sunDirection.xyz);
+        float cosRadius = skyParams.y;
+        float soft = max((1.0f - cosRadius) * 0.25f, 0.0002f);
+        float disc = smoothstep(cosRadius - soft, cosRadius + soft, cosAngle);
+        float c = max(cosAngle, 0.0f);
+        float glow = pow(c, 350.0f) * 0.6f + pow(c, 8.0f) * 0.12f;
+        color += sunColor.rgb * (disc + glow * (1.0f - disc));
+    }
+    return float4(LinearToSrgb(color), 1.0f);
+}
+)";
+
 bool CreateMesh(Graphics::GraphicsDevice& graphics, const std::vector<Vertex>& vertices,
                 const std::vector<std::uint32_t>& indices,
                 Graphics::VertexBuffer& outVertexBuffer, Graphics::IndexBuffer& outIndexBuffer) {
@@ -866,6 +971,17 @@ bool SceneRenderer::Initialize(Graphics::GraphicsDevice& graphics) {
         return false;
     }
     if (!m_spriteConstantBuffer.Create(device, sizeof(SpriteConstants))) {
+        return false;
+    }
+    // スカイボックスシェーダ（頂点はIDから作るため、レイアウトはスプライト用を流用）。
+    if (!m_skyVertexShader.Create(device, kSkyShaderSource, "VSMain", spriteLayout,
+                                  static_cast<UINT>(std::size(spriteLayout)))) {
+        return false;
+    }
+    if (!m_skyPixelShader.Create(device, kSkyShaderSource, "PSMain")) {
+        return false;
+    }
+    if (!m_skyConstantBuffer.Create(device, sizeof(SkyConstants))) {
         return false;
     }
     {
@@ -1837,6 +1953,83 @@ void SceneRenderer::DrawParticles(const Scene& scene, const ParticleSystem& part
     m_constantBuffer.BindPixelShader(context, 0);
 }
 
+void SceneRenderer::DrawSky(const Scene& scene, const Core::Mat4& viewProjection) {
+    const SkySettings& sky = scene.sky;
+    if (!sky.enabled) {
+        return;
+    }
+    ID3D11DeviceContext* context = m_graphics->GetContext();
+
+    SkyConstants constants;
+    constants.inverseViewProjection = Core::Mat4Inverse(viewProjection);
+    constants.zenithColor = SkyColorToLinear(sky.zenithColor);
+    constants.horizonColor = SkyColorToLinear(sky.horizonColor);
+    constants.groundColor = SkyColorToLinear(sky.groundColor);
+
+    // 太陽は平行光源の向き（ライトへの方向）に置く。ライトが無い場合は
+    // Render() が設定した既定の向きを使う。
+    Core::Vec3 sunDirection{m_lightDirection.r, m_lightDirection.g, m_lightDirection.b};
+    sunDirection = sunDirection.Normalized();
+    if (sunDirection.Length() <= 0.0f) {
+        sunDirection = Core::Vec3{0.4f, 0.8f, -0.3f}.Normalized();
+    }
+    constants.sunDirection = {sunDirection.x, sunDirection.y, sunDirection.z,
+                              sky.sunEnabled ? 1.0f : 0.0f};
+    const Core::Color sunLinear = SkyColorToLinear(m_lightColor);
+    const float sunScale =
+        std::max(m_lightDirection.a, 0.0f) * std::clamp(sky.sunIntensity, 0.0f, 10.0f);
+    constants.sunColor = {sunLinear.r * sunScale, sunLinear.g * sunScale,
+                          sunLinear.b * sunScale, 1.0f};
+
+    // パノラマ画像が読めない場合はグラデーションへフォールバックする。
+    bool useTexture = sky.useTexture && !sky.texturePath.empty();
+    Graphics::Texture* skyTexture = &m_whiteTexture;
+    if (useTexture) {
+        skyTexture = &GetModelTexture(sky.texturePath);
+        if (m_failedAssets.count(sky.texturePath) > 0) {
+            useTexture = false;
+        }
+    }
+    const float cosRadius =
+        std::cos(std::clamp(sky.sunSizeDegrees, 0.1f, 30.0f) * kSkyPi / 180.0f);
+    constants.skyParams = {std::clamp(sky.gradientExponent, 0.05f, 8.0f), cosRadius,
+                           useTexture ? 1.0f : 0.0f, 0.0f};
+
+    m_skyVertexShader.Bind(context);
+    m_skyPixelShader.Bind(context);
+    m_skyConstantBuffer.BindVertexShader(context, 0);
+    m_skyConstantBuffer.BindPixelShader(context, 0);
+    m_skyConstantBuffer.Update(context, &constants, sizeof(constants));
+    // サンプラーは繰り返し（Wrap）であり、パノラマの経度の継ぎ目が繋がる。
+    context->PSSetSamplers(0, 1, m_samplerState.GetAddressOf());
+    ID3D11ShaderResourceView* skyView = skyTexture->GetView();
+    context->PSSetShaderResources(0, 1, &skyView);
+    context->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
+    // 深度テストのみ（書き込みなし）で最遠深度に描くため、不透明形状の
+    // 後ろにだけ現れる。ステンシルは使わない（選択輪郭へ影響しない）。
+    context->OMSetDepthStencilState(m_spriteDepthState.Get(), 0);
+    context->RSSetState(m_spriteRasterizerState.Get());
+    m_spriteQuadMesh.vertexBuffer.Bind(context);
+    context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    context->Draw(3, 0);
+    CountDrawCall(DrawCallKind::Main);
+
+    // 後続のメッシュ描画のために本体シェーダのバインドへ戻す。
+    m_vertexShader.Bind(context);
+    m_pixelShader.Bind(context);
+    m_constantBuffer.BindVertexShader(context, 0);
+    m_constantBuffer.BindPixelShader(context, 0);
+    context->PSSetSamplers(0, 1, m_samplerState.GetAddressOf());
+    {
+        ID3D11ShaderResourceView* shadowView = m_shadowEnabled ? m_shadowView.Get() : nullptr;
+        context->PSSetShaderResources(5, 1, &shadowView);
+        context->PSSetSamplers(1, 1, m_shadowSampler.GetAddressOf());
+    }
+    context->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
+    context->OMSetDepthStencilState(nullptr, 0);
+    context->RSSetState(m_defaultRasterizerState.Get());
+}
+
 void SceneRenderer::DrawScreenUi(const Scene& scene, const ScreenUiSystem* screenUi,
                                  const std::vector<std::uint32_t>& selectedIds) {
     ID3D11DeviceContext* context = m_graphics->GetContext();
@@ -2153,6 +2346,10 @@ void SceneRenderer::Render(const Scene& scene, const Core::Mat4& view,
             transparentItems.push_back(&item);
         }
     }
+
+    // スカイボックスは不透明形状の後ろに描く。半透明より先に描くことで、
+    // 透ける形状越しにも空が見える。無効時は何もしない。
+    DrawSky(scene, viewProjection);
 
     // 半透明サブメッシュ（透ける布・髪など）を奥から順に描く。
     if (!transparentItems.empty()) {

@@ -157,6 +157,10 @@ inline SceneStats ComputeSceneStats(const Engine::Scene& scene,
     };
 
     std::vector<SceneStatsHeavyEntity> heavy;
+    // スカイボックスのパノラマ画像（sRGBキャッシュ側で読まれる）。
+    if (scene.sky.enabled && scene.sky.useTexture) {
+        addTexturePath(scene.sky.texturePath, true);
+    }
     for (const Engine::Entity& entity : scene.GetEntities()) {
         ++stats.entityCount;
         if (entity.parentId == 0) {
@@ -326,6 +330,10 @@ inline std::uint64_t SceneStatsFingerprint(const Engine::Scene& scene) {
         }
     };
     mix(static_cast<std::uint64_t>(scene.GetEntities().size()));
+    // スカイボックスのパノラマ画像はテクスチャ推定に効く。
+    mix(scene.sky.enabled ? 1u : 0u);
+    mix(scene.sky.useTexture ? 1u : 0u);
+    mixString(scene.sky.texturePath);
     for (const Engine::Entity& entity : scene.GetEntities()) {
         mix(static_cast<std::uint64_t>(entity.id));
         mix(static_cast<std::uint64_t>(entity.parentId));
