@@ -59,6 +59,33 @@ inline Core::Vec3 GgxSpecular(Core::Vec3 normal, Core::Vec3 lightDir, Core::Vec3
     return {fresnel.x * scale, fresnel.y * scale, fresnel.z * scale};
 }
 
+// 発光（emissive）の強さの上限。ブルームで光らせるため1を超える値を許すが、
+// 極端な値で画面が白飛びし続けないよう上限を設ける。
+inline constexpr float kEmissiveIntensityMax = 16.0f;
+
+// 発光の強さを有効範囲へ丸める（非有限値は0＝発光なし）。
+inline float ClampEmissiveIntensity(float intensity) {
+    return std::isfinite(intensity) ? std::clamp(intensity, 0.0f, kEmissiveIntensityMax) : 0.0f;
+}
+
+// 発光色（表示用sRGB）の成分を有効範囲へ丸める（非有限値は0）。
+// 1を超える成分も許す（HDRの発光色として扱う）。
+inline float ClampEmissiveColorChannel(float channel) {
+    return std::isfinite(channel) ? std::clamp(channel, 0.0f, kEmissiveIntensityMax) : 0.0f;
+}
+
+// 発光の寄与（リニア色）を求める。シェーダの発光加算と同じ式。
+// emissiveColor は表示用sRGBの発光色、textureLinear は発光テクスチャの
+// リニア値（テクスチャ無しは白）。結果はライティング結果へそのまま加算され、
+// 直接光や影の影響を受けない。強さ0・色が黒のときはゼロになる。
+inline Core::Vec3 ComputeEmissive(Core::Vec3 emissiveColor, float intensity,
+                                  Core::Vec3 textureLinear) {
+    const Core::Vec3 linear = SrgbToLinearVec3(emissiveColor);
+    const float scale = ClampEmissiveIntensity(intensity);
+    return {linear.x * scale * textureLinear.x, linear.y * scale * textureLinear.y,
+            linear.z * scale * textureLinear.z};
+}
+
 // 法線マップの接空間法線（0〜1へ格納された値）からワールド法線を求める。
 // tangent は正規化済み、tangentSign は従法線の向き（±1）。
 inline Core::Vec3 ApplyNormalMap(Core::Vec3 normal, Core::Vec3 tangent, float tangentSign,

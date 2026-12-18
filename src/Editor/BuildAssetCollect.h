@@ -26,6 +26,9 @@ inline void CollectSceneAssetPaths(const Engine::Scene& scene,
             if (!entity.meshRenderer->modelPath.empty()) {
                 assetPaths.insert(entity.meshRenderer->modelPath);
             }
+            if (!entity.meshRenderer->emissiveTexturePath.empty()) {
+                assetPaths.insert(entity.meshRenderer->emissiveTexturePath);
+            }
         }
         if (entity.spriteRenderer && !entity.spriteRenderer->texturePath.empty()) {
             assetPaths.insert(entity.spriteRenderer->texturePath);

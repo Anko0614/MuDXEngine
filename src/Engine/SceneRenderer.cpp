@@ -71,6 +71,8 @@ cbuffer Scene : register(b0)
     float4 morphWeights[128];
     float4 postParams; // x: HDR出力（1でリニア色のまま出す）
     float4 iblParams;  // x: IBL有効、y: IBLの強さ、z: 鏡面用マップの最大ミップ
+    float4 emissiveParams;       // rgb: サブメッシュ発光（リニア色×強さ）、w: 発光テクスチャ有効
+    float4 entityEmissiveParams; // rgb: エンティティ発光（リニア色×強さ）、w: 発光テクスチャ有効
 };
 
 Texture2D meshTexture : register(t0);
@@ -84,6 +86,9 @@ Texture2D metallicTexture : register(t8);
 TextureCube irradianceMap : register(t9);
 TextureCube prefilteredMap : register(t10);
 SamplerState iblSampler : register(s2);
+// 発光テクスチャ（sRGBビューで読むためリニア変換済み）。
+Texture2D emissiveTexture : register(t11);
+Texture2D entityEmissiveTexture : register(t12);
 
 // sRGB（表示用）からリニアへ変換する。拡散テクスチャはsRGBビューで読むため
 // ハードウェア変換済みであり、ここでは色定数（頂点色・ティント・ライト色）へ使う。
@@ -331,6 +336,18 @@ float4 PSMain(VSOutput input, bool isFrontFace : SV_IsFrontFace) : SV_TARGET
     // リムライト: 輪郭を光の側で際立たせる。
     float rim = pow(1.0f - saturate(dot(normal, viewDir)), 3.0f) * ndl * ambientParams.y;
     float3 color = direct + ambient + lightLinear * rim;
+    // 発光（emissive）: 直接光や影の影響を受けず、ライティング結果へ加算する
+    // （ShadingMath.h の ComputeEmissive と同じ式。色×強さはCPU側で
+    // リニア変換済み）。HDR経路では1を超える値が残りブルームで光る。
+    float3 emissive = emissiveParams.rgb;
+    if (emissiveParams.w > 0.5f) {
+        emissive *= emissiveTexture.Sample(meshSampler, input.uv).rgb;
+    }
+    float3 entityEmissive = entityEmissiveParams.rgb;
+    if (entityEmissiveParams.w > 0.5f) {
+        entityEmissive *= entityEmissiveTexture.Sample(meshSampler, input.uv).rgb;
+    }
+    color += emissive + entityEmissive;
     float outAlpha = texColor.a * input.color.a * tint.a;
     if (alphaCutout > 1.5f) {
         outAlpha = texColor.a; // AlphaToCoverage: 被覆率はテクスチャアルファのみで決める
@@ -986,7 +1003,7 @@ struct SavedRenderState {
     Microsoft::WRL::ComPtr<ID3D11PixelShader> pixelShader;
     Microsoft::WRL::ComPtr<ID3D11Buffer> vertexConstantBuffer;
     Microsoft::WRL::ComPtr<ID3D11Buffer> pixelConstantBuffer;
-    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> pixelViews[11];
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> pixelViews[13]; // t12（エンティティ発光）まで退避する
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> vertexViews[5];
     Microsoft::WRL::ComPtr<ID3D11SamplerState> pixelSamplers[3];
 
@@ -1008,9 +1025,9 @@ struct SavedRenderState {
         context->PSGetShader(pixelShader.GetAddressOf(), nullptr, nullptr);
         context->VSGetConstantBuffers(0, 1, vertexConstantBuffer.GetAddressOf());
         context->PSGetConstantBuffers(0, 1, pixelConstantBuffer.GetAddressOf());
-        ID3D11ShaderResourceView* rawPixelViews[11] = {};
-        context->PSGetShaderResources(0, 11, rawPixelViews);
-        for (int i = 0; i < 11; ++i) {
+        ID3D11ShaderResourceView* rawPixelViews[13] = {};
+        context->PSGetShaderResources(0, 13, rawPixelViews);
+        for (int i = 0; i < 13; ++i) {
             pixelViews[i].Attach(rawPixelViews[i]);
         }
         ID3D11ShaderResourceView* rawVertexViews[5] = {};
@@ -1049,11 +1066,11 @@ struct SavedRenderState {
         context->PSSetShader(pixelShader.Get(), nullptr, 0);
         context->VSSetConstantBuffers(0, 1, vertexConstantBuffer.GetAddressOf());
         context->PSSetConstantBuffers(0, 1, pixelConstantBuffer.GetAddressOf());
-        ID3D11ShaderResourceView* rawPixelViews[11] = {};
-        for (int i = 0; i < 11; ++i) {
+        ID3D11ShaderResourceView* rawPixelViews[13] = {};
+        for (int i = 0; i < 13; ++i) {
             rawPixelViews[i] = pixelViews[i].Get();
         }
-        context->PSSetShaderResources(0, 11, rawPixelViews);
+        context->PSSetShaderResources(0, 13, rawPixelViews);
         ID3D11ShaderResourceView* rawVertexViews[5] = {};
         for (int i = 0; i < 5; ++i) {
             rawVertexViews[i] = vertexViews[i].Get();
@@ -1828,7 +1845,9 @@ void SceneRenderer::DrawMesh(Mesh& mesh, const Core::Mat4& world, const Core::Ma
                              D3D11_PRIMITIVE_TOPOLOGY topology, bool useSubMeshTextures,
                              bool transparentPass, const SkinningData* skinning,
                              bool receiveShadow, float materialRoughness,
-                             float materialMetallic, DrawCallKind drawCallKind) {
+                             float materialMetallic, const Core::Color& emissiveColor,
+                             float emissiveIntensity, Graphics::Texture* emissiveTexture,
+                             DrawCallKind drawCallKind) {
     ID3D11DeviceContext* context = m_graphics->GetContext();
 
     SceneConstants constants;
@@ -1855,14 +1874,27 @@ void SceneRenderer::DrawMesh(Mesh& mesh, const Core::Mat4& world, const Core::Ma
     // エディタ表示は従来の環境光のままにして色を安定させる）。
     constants.iblParams = {(m_iblActive && receiveShadow) ? 1.0f : 0.0f, m_iblIntensity,
                            static_cast<float>(kPrefilteredMipLevels - 1), 0.0f};
+    // エンティティ側の発光（色×強さをリニアへ変換して渡す。テクスチャは
+    // シェーダ側で掛ける）。サブメッシュ側の発光は描画ループで設定する。
+    {
+        const Core::Vec3 entityEmissive = ComputeEmissive(
+            {emissiveColor.r, emissiveColor.g, emissiveColor.b}, emissiveIntensity,
+            {1.0f, 1.0f, 1.0f});
+        constants.entityEmissiveParams = {entityEmissive.x, entityEmissive.y, entityEmissive.z,
+                                          emissiveTexture != nullptr ? 1.0f : 0.0f};
+        ID3D11ShaderResourceView* entityEmissiveView =
+            emissiveTexture != nullptr ? emissiveTexture->GetView() : m_whiteTexture.GetView();
+        context->PSSetShaderResources(12, 1, &entityEmissiveView);
+    }
     BindSkinning(mesh, skinning, constants);
 
-    // マテリアル用テクスチャ（法線・粗さ・金属感）をバインドする。
+    // マテリアル用テクスチャ（法線・粗さ・金属感・発光）をバインドする。
     // 未設定の場合は平坦な法線・白テクスチャを使い、値だけで質感が決まる。
     const auto bindMaterialTextures = [this, context](Mesh::SubMesh* subMesh) {
         ID3D11ShaderResourceView* normalView = m_flatNormalTexture.GetView();
         ID3D11ShaderResourceView* roughnessView = m_whiteTexture.GetView();
         ID3D11ShaderResourceView* metallicView = m_whiteTexture.GetView();
+        ID3D11ShaderResourceView* emissiveView = m_whiteTexture.GetView();
         if (subMesh != nullptr) {
             if (subMesh->hasEmbeddedNormalTexture) {
                 normalView = subMesh->embeddedNormalTexture.GetView();
@@ -1879,10 +1911,28 @@ void SceneRenderer::DrawMesh(Mesh& mesh, const Core::Mat4& world, const Core::Ma
             } else if (!subMesh->metallicTexturePath.empty()) {
                 metallicView = GetTexture(subMesh->metallicTexturePath).GetView();
             }
+            if (subMesh->hasEmbeddedEmissiveTexture) {
+                emissiveView = subMesh->embeddedEmissiveTexture.GetView();
+            } else if (!subMesh->emissiveTexturePath.empty()) {
+                emissiveView = GetModelTexture(subMesh->emissiveTexturePath).GetView();
+            }
         }
         context->PSSetShaderResources(6, 1, &normalView);
         context->PSSetShaderResources(7, 1, &roughnessView);
         context->PSSetShaderResources(8, 1, &metallicView);
+        context->PSSetShaderResources(11, 1, &emissiveView);
+    };
+    // サブメッシュ側の発光定数（色×強さをリニアへ変換し、テクスチャ有無を添える）。
+    const auto emissiveParamsOf = [](Mesh::SubMesh* subMesh) {
+        if (subMesh == nullptr || subMesh->emissiveIntensity <= 0.0f) {
+            return Core::Color{0.0f, 0.0f, 0.0f, 0.0f};
+        }
+        const Core::Vec3 emissive = ComputeEmissive(
+            {subMesh->emissiveColor.r, subMesh->emissiveColor.g, subMesh->emissiveColor.b},
+            subMesh->emissiveIntensity, {1.0f, 1.0f, 1.0f});
+        const bool hasTexture =
+            subMesh->hasEmbeddedEmissiveTexture || !subMesh->emissiveTexturePath.empty();
+        return Core::Color{emissive.x, emissive.y, emissive.z, hasTexture ? 1.0f : 0.0f};
     };
     const auto materialParamsOf = [materialRoughness, materialMetallic](Mesh::SubMesh* subMesh) {
         const float roughness =
@@ -1927,6 +1977,7 @@ void SceneRenderer::DrawMesh(Mesh& mesh, const Core::Mat4& world, const Core::Ma
             context->PSSetShaderResources(0, 1, &view);
             bindMaterialTextures(&subMesh);
             constants.materialParams = materialParamsOf(&subMesh);
+            constants.emissiveParams = emissiveParamsOf(&subMesh);
             // 切り抜きはMSAA有効時のみAlphaToCoverage、無効時はdiscard。
             // 半透明はブレンド（呼び出し側の設定をそのまま使う）。どちらも両面描画する。
             constants.alphaCutout = CutoutConstant(alphaMode == 1);
@@ -1955,6 +2006,7 @@ void SceneRenderer::DrawMesh(Mesh& mesh, const Core::Mat4& world, const Core::Ma
     context->RSSetState(m_defaultRasterizerState.Get());
     bindMaterialTextures(nullptr);
     constants.materialParams = materialParamsOf(nullptr);
+    constants.emissiveParams = emissiveParamsOf(nullptr);
     m_constantBuffer.Update(context, &constants, sizeof(constants));
     ID3D11ShaderResourceView* view = texture.GetView();
     context->PSSetShaderResources(0, 1, &view);
@@ -2976,6 +3028,11 @@ void SceneRenderer::Render(const Scene& scene, const Core::Mat4& view,
         item.uvRepeat = entity.meshRenderer->uvRepeat;
         item.materialRoughness = entity.meshRenderer->materialRoughness;
         item.materialMetallic = entity.meshRenderer->materialMetallic;
+        item.emissiveColor = entity.meshRenderer->emissiveColor;
+        item.emissiveIntensity = entity.meshRenderer->emissiveIntensity;
+        if (!entity.meshRenderer->emissiveTexturePath.empty()) {
+            item.emissiveTexture = &GetModelTexture(entity.meshRenderer->emissiveTexturePath);
+        }
         item.hasSkinning = PrepareSkinning(entity, *item.mesh, item.world, animation,
                                            item.skinning, &scene);
         renderItems.push_back(std::move(item));
@@ -3094,7 +3151,8 @@ void SceneRenderer::Render(const Scene& scene, const Core::Mat4& view,
                  item.uvRepeat, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
                  item.useSubMeshTextures, false,
                  item.hasSkinning ? &item.skinning : nullptr, true, item.materialRoughness,
-                 item.materialMetallic);
+                 item.materialMetallic, item.emissiveColor, item.emissiveIntensity,
+                 item.emissiveTexture);
         if (item.hasTransparentSubMesh) {
             transparentItems.push_back(&item);
         }
@@ -3125,7 +3183,8 @@ void SceneRenderer::Render(const Scene& scene, const Core::Mat4& view,
                      item->uvRepeat, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
                      item->useSubMeshTextures, true,
                      item->hasSkinning ? &item->skinning : nullptr, true,
-                     item->materialRoughness, item->materialMetallic);
+                     item->materialRoughness, item->materialMetallic, item->emissiveColor,
+                     item->emissiveIntensity, item->emissiveTexture);
         }
         context->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
         context->OMSetDepthStencilState(nullptr, 0);
@@ -3242,7 +3301,8 @@ void SceneRenderer::Render(const Scene& scene, const Core::Mat4& view,
                 }
                 DrawMesh(m_wireCubeMesh, world, viewProjection, m_whiteTexture,
                          {1.0f, 0.85f, 0.25f, 1.0f}, 1.0f, D3D11_PRIMITIVE_TOPOLOGY_LINELIST,
-                         false, false, nullptr, false, -1.0f, -1.0f, DrawCallKind::Outline);
+                         false, false, nullptr, false, -1.0f, -1.0f, {0.0f, 0.0f, 0.0f, 1.0f},
+                         0.0f, nullptr, DrawCallKind::Outline);
             }
 
             // 選択中エンティティのコライダ形状（緑、トリガーは水色）。
@@ -3302,7 +3362,8 @@ void SceneRenderer::Render(const Scene& scene, const Core::Mat4& view,
                                                                  : m_wireCubeMesh,
                          colliderWorld, viewProjection, m_whiteTexture, colliderColor, 1.0f,
                          D3D11_PRIMITIVE_TOPOLOGY_LINELIST, false, false, nullptr, false,
-                         -1.0f, -1.0f, DrawCallKind::Outline);
+                         -1.0f, -1.0f, {0.0f, 0.0f, 0.0f, 1.0f}, 0.0f, nullptr,
+                         DrawCallKind::Outline);
             }
         }
     }
@@ -3726,7 +3787,8 @@ void SceneRenderer::ForgetAsset(const std::string& relativePath) {
                 if (normalizeForCompare(subMesh.texturePath) == normalizedTarget ||
                     normalizeForCompare(subMesh.normalTexturePath) == normalizedTarget ||
                     normalizeForCompare(subMesh.roughnessTexturePath) == normalizedTarget ||
-                    normalizeForCompare(subMesh.metallicTexturePath) == normalizedTarget) {
+                    normalizeForCompare(subMesh.metallicTexturePath) == normalizedTarget ||
+                    normalizeForCompare(subMesh.emissiveTexturePath) == normalizedTarget) {
                     references = true;
                     break;
                 }
@@ -4065,6 +4127,14 @@ SceneRenderer::Mesh& SceneRenderer::GetModelMesh(const std::string& relativePath
                        subMesh.hasEmbeddedRoughnessTexture, subMesh.roughnessTexturePath);
         resolveTexture(modelSubMesh.metallicTexture, false, subMesh.embeddedMetallicTexture,
                        subMesh.hasEmbeddedMetallicTexture, subMesh.metallicTexturePath);
+        // 発光は色テクスチャとしてsRGBで読む。強さ0の場合は解決自体を行わない
+        // （ローダー側でもテクスチャを取り込まない）。
+        subMesh.emissiveColor = modelSubMesh.emissiveColor;
+        subMesh.emissiveIntensity = modelSubMesh.emissiveIntensity;
+        if (subMesh.emissiveIntensity > 0.0f) {
+            resolveTexture(modelSubMesh.emissiveTexture, true, subMesh.embeddedEmissiveTexture,
+                           subMesh.hasEmbeddedEmissiveTexture, subMesh.emissiveTexturePath);
+        }
         mesh.subMeshes.push_back(std::move(subMesh));
     }
     return m_modelCache.emplace(relativePath, std::move(mesh)).first->second;

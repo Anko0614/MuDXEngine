@@ -41,6 +41,11 @@ struct MeshRendererComponent {
     // マテリアルの上書き（-1: モデル側の値を使う。0〜1で上書き）。
     float materialRoughness = -1.0f;
     float materialMetallic = -1.0f;
+    // 発光（emissive）。ライティング結果へ加算され、影の中でも光る。
+    // モデル側（FBX）の発光とは別に加算される。強さ0で発光なし。
+    Core::Color emissiveColor{0.0f, 0.0f, 0.0f, 1.0f}; // 発光色（表示用sRGB）
+    float emissiveIntensity = 0.0f; // 発光の強さ倍率（0〜16。HDRでは1を超えてブルームで光る）
+    std::string emissiveTexturePath; // 発光テクスチャの相対パス（空なら色のみ）
 };
 
 struct LightComponent {
@@ -528,7 +533,7 @@ public:
     // 直近のUpdateで発生した衝突イベント（スクリプトへの通知用）。
     const std::vector<CollisionEvent>& GetCollisionEvents() const { return m_collisionEvents; }
 
-    // JSON形式で保存・読み込みする（形式バージョン21。旧バージョンも読める）。
+    // JSON形式で保存・読み込みする（形式バージョン22。旧バージョンも読める）。
     std::string Serialize() const;
     bool Deserialize(const std::string& jsonText);
 

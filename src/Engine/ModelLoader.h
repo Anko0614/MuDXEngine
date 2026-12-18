@@ -101,7 +101,19 @@ struct ModelSubMesh {
     float roughness = 0.5f;            // 粗さ（0: 鏡面、1: 拡散）
     float metallic = 0.0f;             // 金属感（0: 非金属、1: 金属）
     float normalScale = 1.0f;          // 法線マップの強さ
+    // 発光（emissive）。発光色×強さ×発光テクスチャがライティング結果へ
+    // 加算される。強さ0なら発光なし（テクスチャも読み込まない）。
+    ModelTextureInfo emissiveTexture;  // 発光マップ（sRGBで読む）
+    Core::Color emissiveColor{0.0f, 0.0f, 0.0f, 1.0f}; // 発光色（表示用sRGB）
+    float emissiveIntensity = 0.0f;    // 発光の強さ倍率（0〜16）
 };
+
+// FBXマテリアルの発光色と発光倍率から、取り込む発光の強さを決める。
+// 発光は「色×倍率×テクスチャ」で効くため、色が黒（全成分0以下）または
+// 倍率が0以下の場合は発光なし（0）として扱う。拡散画像が発光スロットへ
+// 重複参照されているモデル（VRChat系FBX等）でも、色が黒なら光らない。
+// 戻り値は0〜16へ丸めた強さ。非有限値は0として扱う。
+float ResolveModelEmissiveIntensity(const Core::Color& emissiveColor, float emissiveFactor);
 
 // FBX ファイルを読み込む（ufbx使用）。全メッシュをワールド変換込みで統合し、
 // マテリアルごとにサブメッシュへ分ける（テクスチャはサブメッシュ単位で適用される）。

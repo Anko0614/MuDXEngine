@@ -2016,7 +2016,15 @@
         "model": "",
         "texture": "",
         "type": "Sphere",
-        "uvRepeat": 0.0
+        "uvRepeat": 0.0,
+        "emissiveColor": [
+          0.4,
+          0.85,
+          1.0,
+          1.0
+        ],
+        "emissiveIntensity": 1.2,
+        "emissiveTexture": ""
       },
       "name": "Crystal1",
       "parent": 0,
@@ -2070,7 +2078,15 @@
         "model": "",
         "texture": "",
         "type": "Sphere",
-        "uvRepeat": 0.0
+        "uvRepeat": 0.0,
+        "emissiveColor": [
+          0.4,
+          0.85,
+          1.0,
+          1.0
+        ],
+        "emissiveIntensity": 1.2,
+        "emissiveTexture": ""
       },
       "name": "Crystal2",
       "parent": 0,
@@ -2124,7 +2140,15 @@
         "model": "",
         "texture": "",
         "type": "Sphere",
-        "uvRepeat": 0.0
+        "uvRepeat": 0.0,
+        "emissiveColor": [
+          0.4,
+          0.85,
+          1.0,
+          1.0
+        ],
+        "emissiveIntensity": 1.2,
+        "emissiveTexture": ""
       },
       "name": "Crystal3",
       "parent": 0,
@@ -2178,7 +2202,15 @@
         "model": "",
         "texture": "",
         "type": "Sphere",
-        "uvRepeat": 0.0
+        "uvRepeat": 0.0,
+        "emissiveColor": [
+          0.4,
+          0.85,
+          1.0,
+          1.0
+        ],
+        "emissiveIntensity": 1.2,
+        "emissiveTexture": ""
       },
       "name": "Crystal4",
       "parent": 0,
@@ -2232,7 +2264,15 @@
         "model": "",
         "texture": "",
         "type": "Sphere",
-        "uvRepeat": 0.0
+        "uvRepeat": 0.0,
+        "emissiveColor": [
+          0.4,
+          0.85,
+          1.0,
+          1.0
+        ],
+        "emissiveIntensity": 1.2,
+        "emissiveTexture": ""
       },
       "name": "Crystal5",
       "parent": 0,
