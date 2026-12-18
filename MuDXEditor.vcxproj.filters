@@ -80,6 +80,9 @@
     <ClInclude Include="src\Editor\SkyInspector.h">
       <Filter>src\Editor</Filter>
     </ClInclude>
+    <ClInclude Include="src\Editor\PostProcessInspector.h">
+      <Filter>src\Editor</Filter>
+    </ClInclude>
     <ClInclude Include="src\Editor\EditorSettings.h">
       <Filter>src\Editor</Filter>
     </ClInclude>

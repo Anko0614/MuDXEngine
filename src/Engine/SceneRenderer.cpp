@@ -13,6 +13,7 @@
 #include "../Core/Math.h"
 #include "../Core/ThumbnailMath.h"
 #include "ModelLoader.h"
+#include "PostProcessMath.h"
 
 namespace MuDX::Engine {
 
@@ -68,6 +69,7 @@ cbuffer Scene : register(b0)
     float4 materialParams; // x: 粗さ、y: 金属感、z: 法線マップの強さ、w: 法線マップ有効
     float4 ambientParams;  // x: 半球環境光の強さ、y: リムライトの強さ
     float4 morphWeights[128];
+    float4 postParams; // x: HDR出力（1でリニア色のまま出す）
 };
 
 Texture2D meshTexture : register(t0);
@@ -314,6 +316,12 @@ float4 PSMain(VSOutput input, bool isFrontFace : SV_IsFrontFace) : SV_TARGET
     } else if (alphaCutout > 0.5f) {
         outAlpha = 1.0f; // discard方式: 残ったピクセルは不透明として書く
     }
+    if (postParams.x > 0.5f) {
+        // HDR描画: 1.0を超える明るさ（鏡面反射のハイライト等）を残すため、
+        // sRGB変換とクランプをせずリニア色のまま浮動小数点ターゲットへ出す。
+        // 負の値はブルーム抽出とトーンマッピングを壊すため0で止める。
+        return float4(max(color, 0.0f), outAlpha);
+    }
     return float4(LinearToSrgb(color), outAlpha);
 }
 
@@ -337,6 +345,8 @@ struct SpriteConstants {
     float uvScaleY;
     float uvOffsetX;
     float uvOffsetY;
+    // x: HDR出力（1でリニアへ変換して出す）
+    Core::Color postParams{0.0f, 0.0f, 0.0f, 0.0f};
 };
 
 constexpr const char* kSpriteShaderSource = R"(
@@ -345,10 +355,19 @@ cbuffer Sprite : register(b0)
     row_major float4x4 mvp;
     float4 tint;
     float4 uvTransform;
+    float4 postParams; // x: HDR出力（1でリニアへ変換して出す）
 };
 
 Texture2D spriteTexture : register(t0);
 SamplerState spriteSampler : register(s0);
+
+// sRGB（表示用）からリニアへ変換する。本体シェーダと同じ式。
+float3 SrgbToLinear(float3 c)
+{
+    float3 lo = c / 12.92f;
+    float3 hi = pow(max((c + 0.055f) / 1.055f, 0.0f), 2.4f);
+    return lerp(hi, lo, step(c, 0.04045f));
+}
 
 struct VSInput
 {
@@ -377,7 +396,14 @@ VSOutput VSMain(VSInput input)
 float4 PSMain(VSOutput input) : SV_TARGET
 {
     float4 texColor = spriteTexture.Sample(spriteSampler, input.uv);
-    return texColor * input.color * tint;
+    float4 result = texColor * input.color * tint;
+    if (postParams.x > 0.5f) {
+        // HDR描画: スプライトの色は表示用（sRGB）値のため、合成後の
+        // トーンマッピングと表示変換を通っても色が変わらないよう
+        // リニアへ変換して出す。
+        result.rgb = SrgbToLinear(result.rgb);
+    }
+    return result;
 }
 )";
 
@@ -390,7 +416,8 @@ struct SkyConstants {
     Core::Color groundColor;
     Core::Color sunDirection; // xyz: 太陽への方向、w: 太陽有効（1で有効）
     Core::Color sunColor;     // rgb: 太陽の色（リニア、強さ込み）
-    // x: グラデーション指数、y: 太陽半径の余弦、z: パノラマ有効（1で有効）
+    // x: グラデーション指数、y: 太陽半径の余弦、z: パノラマ有効（1で有効）、
+    // w: HDR出力（1でリニア色のまま出し、太陽ディスクを明るくする）
     Core::Color skyParams;
 };
 
@@ -405,7 +432,7 @@ cbuffer Sky : register(b0)
     float4 groundColor;
     float4 sunDirection; // xyz: 太陽への方向、w: 太陽有効（1で有効）
     float4 sunColor;     // rgb: 太陽の色（リニア、強さ込み）
-    float4 skyParams;    // x: グラデーション指数、y: 太陽半径の余弦、z: パノラマ有効
+    float4 skyParams;    // x: グラデーション指数、y: 太陽半径の余弦、z: パノラマ有効、w: HDR出力
 };
 
 Texture2D skyTexture : register(t0);
@@ -480,7 +507,138 @@ float4 PSMain(VSOutput input) : SV_TARGET
         float disc = smoothstep(cosRadius - soft, cosRadius + soft, cosAngle);
         float c = max(cosAngle, 0.0f);
         float glow = pow(c, 350.0f) * 0.6f + pow(c, 8.0f) * 0.12f;
-        color += sunColor.rgb * (disc + glow * (1.0f - disc));
+        // HDR描画では太陽ディスクを明るくし、ブルームで光って見えるようにする
+        // （トーンマッピングで白へなだらかに寄る。SkyMath.h のCPU計算は
+        // 従来表示用であり、この倍率はHDR経路だけのもの）。
+        float discBoost = skyParams.w > 0.5f ? 3.0f : 1.0f;
+        color += sunColor.rgb * (disc * discBoost + glow * (1.0f - disc));
+    }
+    if (skyParams.w > 0.5f)
+    {
+        // HDR描画: sRGB変換をせずリニア色のまま出す。
+        return float4(max(color, 0.0f), 1.0f);
+    }
+    return float4(LinearToSrgb(color), 1.0f);
+}
+)";
+
+// ポストプロセス用定数（HLSL側の cbuffer PostProcess とレイアウト一致）。
+struct PostProcessConstants {
+    // x: ブルームしきい値、y: ソフトニー、z: ブルーム強さ、w: 露出
+    Core::Color params0;
+    // x: トーンマッピング有効、y: ブルーム有効、zw: 入力テクスチャのテクセル大きさ
+    Core::Color params1;
+};
+
+// ポストプロセスシェーダ。全画面三角形でHDR画像を処理する。
+// 計算式は PostProcessMath.h と同じ（片方を変えたら合わせること）。
+constexpr const char* kPostProcessShaderSource = R"(
+cbuffer PostProcess : register(b0)
+{
+    float4 params0; // x: ブルームしきい値、y: ソフトニー、z: ブルーム強さ、w: 露出
+    float4 params1; // x: トーンマッピング有効、y: ブルーム有効、zw: 入力テクセルの大きさ
+};
+
+Texture2D sourceTexture : register(t0);
+Texture2D bloomTexture : register(t1);
+SamplerState linearSampler : register(s0);
+
+// リニアからsRGB（表示用）へ変換する。本体シェーダと同じ式。
+float3 LinearToSrgb(float3 c)
+{
+    c = clamp(c, 0.0f, 1.0f);
+    float3 lo = c * 12.92f;
+    float3 hi = 1.055f * pow(c, 1.0f / 2.4f) - 0.055f;
+    return lerp(hi, lo, step(c, 0.0031308f));
+}
+
+// ACESフィルミックトーンマッピング（Narkowicz近似）。
+float AcesTonemap(float x)
+{
+    x = max(x, 0.0f);
+    return clamp(x * (2.51f * x + 0.03f) / (x * (2.43f * x + 0.59f) + 0.14f), 0.0f, 1.0f);
+}
+
+// ブルーム用に明るい部分だけを抽出する（ソフトニー付き）。
+float3 BloomBrightExtract(float3 color, float threshold, float softKnee)
+{
+    float luminance = dot(color, float3(0.2126f, 0.7152f, 0.0722f));
+    float knee = threshold * softKnee;
+    float soft = clamp(luminance - threshold + knee, 0.0f, 2.0f * knee);
+    soft = soft * soft / (4.0f * knee + 1e-5f);
+    float contribution = max(soft, luminance - threshold) / max(luminance, 1e-5f);
+    return color * contribution;
+}
+
+struct VSInput
+{
+    float3 position : POSITION; // 使わない（頂点IDから画面座標を作る）
+    uint vertexId : SV_VertexID;
+};
+
+struct VSOutput
+{
+    float4 position : SV_POSITION;
+    float2 uv : TEXCOORD0;
+};
+
+VSOutput VSMain(VSInput input)
+{
+    // 全画面を覆う三角形のNDC座標を頂点IDから作る（スカイと同じ方式）。
+    float2 ndc = float2((input.vertexId << 1) & 2, input.vertexId & 2) * 2.0f - 1.0f;
+    VSOutput output;
+    output.position = float4(ndc, 0.0f, 1.0f);
+    output.uv = ndc * 0.5f + 0.5f;
+    output.uv.y = 1.0f - output.uv.y; // NDCの+y上向きをテクスチャの+y下向きへ合わせる
+    return output;
+}
+
+// 明るさ抽出（ブルーム初段。半分の大きさのターゲットへ描く）。
+float4 PSBright(VSOutput input) : SV_TARGET
+{
+    float3 color = sourceTexture.Sample(linearSampler, input.uv).rgb;
+    return float4(BloomBrightExtract(color, params0.x, params0.y), 1.0f);
+}
+
+// 4点平均の縮小（ブルームのダウンサンプル段）。
+float4 PSDownsample(VSOutput input) : SV_TARGET
+{
+    float2 texel = params1.zw;
+    float3 sum = sourceTexture.Sample(linearSampler, input.uv + float2(-0.5f, -0.5f) * texel).rgb;
+    sum += sourceTexture.Sample(linearSampler, input.uv + float2(0.5f, -0.5f) * texel).rgb;
+    sum += sourceTexture.Sample(linearSampler, input.uv + float2(-0.5f, 0.5f) * texel).rgb;
+    sum += sourceTexture.Sample(linearSampler, input.uv + float2(0.5f, 0.5f) * texel).rgb;
+    return float4(sum * 0.25f, 1.0f);
+}
+
+// テントフィルタ（3x3）の拡大（ブルームのアップサンプル段。加算合成で重ねる）。
+float4 PSUpsample(VSOutput input) : SV_TARGET
+{
+    float2 texel = params1.zw;
+    float3 sum = float3(0.0f, 0.0f, 0.0f);
+    [unroll]
+    for (int offsetY = -1; offsetY <= 1; ++offsetY) {
+        [unroll]
+        for (int offsetX = -1; offsetX <= 1; ++offsetX) {
+            float weight = float((2 - abs(offsetX)) * (2 - abs(offsetY)));
+            sum += sourceTexture.Sample(linearSampler,
+                                        input.uv + float2(offsetX, offsetY) * texel).rgb *
+                   (weight / 16.0f);
+        }
+    }
+    return float4(sum, 1.0f);
+}
+
+// 最終合成: ブルーム加算 → 露出 → トーンマッピング → sRGB変換。
+float4 PSComposite(VSOutput input) : SV_TARGET
+{
+    float3 color = sourceTexture.Sample(linearSampler, input.uv).rgb;
+    if (params1.y > 0.5f) {
+        color += bloomTexture.Sample(linearSampler, input.uv).rgb * params0.z;
+    }
+    color *= params0.w; // 露出
+    if (params1.x > 0.5f) {
+        color = float3(AcesTonemap(color.r), AcesTonemap(color.g), AcesTonemap(color.b));
     }
     return float4(LinearToSrgb(color), 1.0f);
 }
@@ -985,6 +1143,45 @@ bool SceneRenderer::Initialize(Graphics::GraphicsDevice& graphics) {
     if (!m_skyConstantBuffer.Create(device, sizeof(SkyConstants))) {
         return false;
     }
+    // ポストプロセスシェーダ（頂点はIDから作るため、レイアウトはスプライト用を流用）。
+    // 作成に失敗した場合はポストプロセスだけを無効にし、従来経路で描画を続ける。
+    m_postProcessAvailable =
+        m_postVertexShader.Create(device, kPostProcessShaderSource, "VSMain", spriteLayout,
+                                  static_cast<UINT>(std::size(spriteLayout))) &&
+        m_postBrightPixelShader.Create(device, kPostProcessShaderSource, "PSBright") &&
+        m_postDownsamplePixelShader.Create(device, kPostProcessShaderSource, "PSDownsample") &&
+        m_postUpsamplePixelShader.Create(device, kPostProcessShaderSource, "PSUpsample") &&
+        m_postCompositePixelShader.Create(device, kPostProcessShaderSource, "PSComposite") &&
+        m_postConstantBuffer.Create(device, sizeof(PostProcessConstants));
+    if (!m_postProcessAvailable) {
+        Core::LogError("Post process shader creation failed; post processing disabled");
+    } else {
+        // ポストプロセス用サンプラー（リニア・クランプ。画面端で色が回り込まないようにする）。
+        D3D11_SAMPLER_DESC postSamplerDesc{};
+        postSamplerDesc.Filter = D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT;
+        postSamplerDesc.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP;
+        postSamplerDesc.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;
+        postSamplerDesc.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+        postSamplerDesc.MaxLOD = D3D11_FLOAT32_MAX;
+        if (FAILED(device->CreateSamplerState(&postSamplerDesc, &m_postSamplerState))) {
+            Core::LogError("CreateSamplerState (post process) failed");
+            m_postProcessAvailable = false;
+        }
+        // ブルームのアップサンプル用加算合成（ONE/ONE）。
+        D3D11_BLEND_DESC postBlendDesc{};
+        postBlendDesc.RenderTarget[0].BlendEnable = TRUE;
+        postBlendDesc.RenderTarget[0].SrcBlend = D3D11_BLEND_ONE;
+        postBlendDesc.RenderTarget[0].DestBlend = D3D11_BLEND_ONE;
+        postBlendDesc.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+        postBlendDesc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
+        postBlendDesc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ONE;
+        postBlendDesc.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+        postBlendDesc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+        if (FAILED(device->CreateBlendState(&postBlendDesc, &m_postAdditiveBlendState))) {
+            Core::LogError("CreateBlendState (post process) failed");
+            m_postProcessAvailable = false;
+        }
+    }
     {
         // アルファブレンド（通常の半透明合成）。
         D3D11_BLEND_DESC blendDesc{};
@@ -1381,6 +1578,7 @@ void SceneRenderer::DrawShadowMesh(RenderItem& item, const ShadowCamera& shadowC
     constants.outlineThickness = 0.0f;
     constants.viewportSize = {1.0f, 1.0f};
     constants.outlineOffset = {0.0f, 0.0f};
+    constants.postParams = {0.0f, 0.0f, 0.0f, 0.0f}; // 深度パスでは使わない
     // スキニング＋モーフは本体描画と同じ頂点シェーダで適用され、
     // 変形後の形で影を落とす。
     BindSkinning(mesh, item.hasSkinning ? &item.skinning : nullptr, constants);
@@ -1498,6 +1696,7 @@ void SceneRenderer::DrawSelectionOutline(const std::vector<RenderItem*>& items,
     constants.outlineThickness = 0.0f;
     constants.viewportSize = {viewport.Width, viewport.Height};
     constants.outlineOffset = {0.0f, 0.0f};
+    constants.postParams = {0.0f, 0.0f, 0.0f, 0.0f}; // 輪郭は合成後の表示用ターゲットへ描く
 
     context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     // 平面のような片面メッシュや、カメラが中に入った場合でも正しく扱えるよう両面描画する。
@@ -1614,6 +1813,7 @@ void SceneRenderer::DrawMesh(Mesh& mesh, const Core::Mat4& world, const Core::Ma
     constants.shadowParams = receiveShadow ? m_shadowParams : Core::Color{0.0f, 0.0f, 0.0f, 0.0f};
     constants.cameraPosition = {m_cameraPosition.x, m_cameraPosition.y, m_cameraPosition.z, 0.0f};
     constants.ambientParams = {m_ambientStrength, 0.35f, 0.0f, 0.0f};
+    constants.postParams = {m_hdrOutput ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f};
     BindSkinning(mesh, skinning, constants);
 
     // マテリアル用テクスチャ（法線・粗さ・金属感）をバインドする。
@@ -1783,6 +1983,7 @@ void SceneRenderer::DrawSprites(const Scene& scene, const Core::Mat4& view,
         constants.uvScaleY = uvScaleY;
         constants.uvOffsetX = uvOffsetX;
         constants.uvOffsetY = uvOffsetY;
+        constants.postParams = {m_hdrOutput ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f};
         m_spriteConstantBuffer.Update(context, &constants, sizeof(constants));
         context->PSSetShaderResources(0, 1, &view);
         context->DrawIndexed(m_spriteQuadMesh.indexBuffer.GetCount(), 0, 0);
@@ -1892,6 +2093,7 @@ void SceneRenderer::DrawParticles(const Scene& scene, const ParticleSystem& part
     constants.uvScaleY = 1.0f;
     constants.uvOffsetX = 0.0f;
     constants.uvOffsetY = 0.0f;
+    constants.postParams = {m_hdrOutput ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f};
     m_spriteConstantBuffer.Update(context, &constants, sizeof(constants));
 
     // カメラの右・上ベクトル（ビルボード用）。行ベクトル方式ではビューの列が基底になる。
@@ -1997,7 +2199,8 @@ void SceneRenderer::DrawSky(const Scene& scene, const Core::Mat4& viewProjection
     const float cosRadius = std::cos(
         SkyClampFinite(sky.sunSizeDegrees, 0.1f, 30.0f, 1.5f) * kSkyPi / 180.0f);
     constants.skyParams = {SkyClampFinite(sky.gradientExponent, 0.05f, 8.0f, 0.6f),
-                           cosRadius, useTexture ? 1.0f : 0.0f, 0.0f};
+                           cosRadius, useTexture ? 1.0f : 0.0f,
+                           m_hdrOutput ? 1.0f : 0.0f};
 
     m_skyVertexShader.Bind(context);
     m_skyPixelShader.Bind(context);
@@ -2032,6 +2235,252 @@ void SceneRenderer::DrawSky(const Scene& scene, const Core::Mat4& viewProjection
     context->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
     context->OMSetDepthStencilState(nullptr, 0);
     context->RSSetState(m_defaultRasterizerState.Get());
+}
+
+bool SceneRenderer::EnsurePostProcessTargets(std::uint32_t width, std::uint32_t height,
+                                             int samples) {
+    if (!m_postProcessAvailable || width == 0 || height == 0 || samples < 1) {
+        return false;
+    }
+    // 同じ条件の組があればそれを使い、無ければ古い方の組を作り直す。
+    for (int i = 0; i < 2; ++i) {
+        const HdrTarget& candidate = m_postTargetSets[i].hdr;
+        if (candidate.width == width && candidate.height == height &&
+            candidate.samples == samples && candidate.renderView) {
+            m_activePostTargetSet = i;
+            return true;
+        }
+    }
+    if (m_postFailedWidth == width && m_postFailedHeight == height &&
+        m_postFailedSamples == samples) {
+        return false; // 同じ条件で失敗済み（再試行とログ連発を防ぐ）
+    }
+    const int targetSetIndex = 1 - m_activePostTargetSet;
+
+    ID3D11Device* device = m_graphics->GetDevice();
+    const auto fail = [this, width, height, samples, targetSetIndex]() {
+        m_postTargetSets[targetSetIndex] = PostTargetSet{};
+        m_postFailedWidth = width;
+        m_postFailedHeight = height;
+        m_postFailedSamples = samples;
+        Core::LogError("Post process target creation failed; falling back to direct rendering");
+        return false;
+    };
+
+    // 浮動小数点ターゲットが描画先・サンプル数として使えるか確認する。
+    // MSAAのサンプル数は表示用ターゲットと一致させる（深度バッファを
+    // 共有して輪郭描画の遮蔽を従来どおりにするため）。対応しない場合は
+    // 従来経路へフォールバックする。
+    UINT formatSupport = 0;
+    if (FAILED(device->CheckFormatSupport(DXGI_FORMAT_R16G16B16A16_FLOAT, &formatSupport)) ||
+        (formatSupport & D3D11_FORMAT_SUPPORT_RENDER_TARGET) == 0 ||
+        (formatSupport & D3D11_FORMAT_SUPPORT_SHADER_SAMPLE) == 0) {
+        return fail();
+    }
+    if (samples > 1) {
+        UINT qualityLevels = 0;
+        if ((formatSupport & D3D11_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET) == 0 ||
+            FAILED(device->CheckMultisampleQualityLevels(DXGI_FORMAT_R16G16B16A16_FLOAT,
+                                                         static_cast<UINT>(samples),
+                                                         &qualityLevels)) ||
+            qualityLevels == 0 ||
+            FAILED(device->CheckMultisampleQualityLevels(DXGI_FORMAT_D24_UNORM_S8_UINT,
+                                                         static_cast<UINT>(samples),
+                                                         &qualityLevels)) ||
+            qualityLevels == 0) {
+            return fail();
+        }
+    }
+
+    HdrTarget fresh;
+    fresh.width = width;
+    fresh.height = height;
+    fresh.samples = samples;
+    {
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width = width;
+        desc.Height = height;
+        desc.MipLevels = 1;
+        desc.ArraySize = 1;
+        desc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        desc.SampleDesc.Count = static_cast<UINT>(samples);
+        desc.SampleDesc.Quality = 0;
+        desc.Usage = D3D11_USAGE_DEFAULT;
+        // 1サンプル時は解決先を兼ねるためSRVとしても使えるようにする。
+        desc.BindFlags = D3D11_BIND_RENDER_TARGET |
+                         (samples == 1 ? D3D11_BIND_SHADER_RESOURCE : 0);
+        if (FAILED(device->CreateTexture2D(&desc, nullptr, &fresh.renderTexture)) ||
+            FAILED(device->CreateRenderTargetView(fresh.renderTexture.Get(), nullptr,
+                                                  &fresh.renderView))) {
+            return fail();
+        }
+        if (samples > 1) {
+            // MSAAテクスチャはSRVとして直接読めないため、解決先を用意する。
+            desc.SampleDesc.Count = 1;
+            desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            if (FAILED(device->CreateTexture2D(&desc, nullptr, &fresh.resolvedTexture)) ||
+                FAILED(device->CreateShaderResourceView(fresh.resolvedTexture.Get(), nullptr,
+                                                       &fresh.resolvedView))) {
+                return fail();
+            }
+        } else if (FAILED(device->CreateShaderResourceView(fresh.renderTexture.Get(), nullptr,
+                                                           &fresh.resolvedView))) {
+            return fail();
+        }
+    }
+    {
+        // ステンシル付き深度（選択輪郭のステンシル描画に使う）。
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width = width;
+        desc.Height = height;
+        desc.MipLevels = 1;
+        desc.ArraySize = 1;
+        desc.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
+        desc.SampleDesc.Count = static_cast<UINT>(samples);
+        desc.SampleDesc.Quality = 0;
+        desc.Usage = D3D11_USAGE_DEFAULT;
+        desc.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+        if (FAILED(device->CreateTexture2D(&desc, nullptr, &fresh.depthTexture)) ||
+            FAILED(device->CreateDepthStencilView(fresh.depthTexture.Get(), nullptr,
+                                                  &fresh.depthView))) {
+            return fail();
+        }
+    }
+
+    std::vector<BloomLevel> levels;
+    for (const auto& [levelWidth, levelHeight] : ComputeBloomLevelSizes(width, height)) {
+        BloomLevel level;
+        level.width = levelWidth;
+        level.height = levelHeight;
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width = levelWidth;
+        desc.Height = levelHeight;
+        desc.MipLevels = 1;
+        desc.ArraySize = 1;
+        desc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        desc.SampleDesc.Count = 1;
+        desc.Usage = D3D11_USAGE_DEFAULT;
+        desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        if (FAILED(device->CreateTexture2D(&desc, nullptr, &level.texture)) ||
+            FAILED(device->CreateRenderTargetView(level.texture.Get(), nullptr,
+                                                 &level.renderView)) ||
+            FAILED(device->CreateShaderResourceView(level.texture.Get(), nullptr, &level.view))) {
+            return fail();
+        }
+        levels.push_back(std::move(level));
+    }
+
+    m_postTargetSets[targetSetIndex].hdr = std::move(fresh);
+    m_postTargetSets[targetSetIndex].bloomLevels = std::move(levels);
+    m_activePostTargetSet = targetSetIndex;
+    return true;
+}
+
+void SceneRenderer::ApplyPostProcess(const PostProcessSettings& settings,
+                                     ID3D11RenderTargetView* outputTarget,
+                                     const D3D11_VIEWPORT& outputViewport) {
+    ID3D11DeviceContext* context = m_graphics->GetContext();
+    PostProcessSettings clamped = settings;
+    ClampPostProcessSettings(clamped);
+
+    const auto setViewport = [context](std::uint32_t width, std::uint32_t height) {
+        D3D11_VIEWPORT viewport{};
+        viewport.Width = static_cast<float>(width);
+        viewport.Height = static_cast<float>(height);
+        viewport.MinDepth = 0.0f;
+        viewport.MaxDepth = 1.0f;
+        context->RSSetViewports(1, &viewport);
+    };
+    const auto unbindSources = [context]() {
+        ID3D11ShaderResourceView* nullViews[2] = {nullptr, nullptr};
+        context->PSSetShaderResources(0, 2, nullViews);
+    };
+    const auto drawFullscreen = [this, context](Graphics::PixelShader& pixelShader,
+                                                ID3D11ShaderResourceView* source,
+                                                ID3D11ShaderResourceView* bloom,
+                                                const PostProcessConstants& constants) {
+        pixelShader.Bind(context);
+        m_postConstantBuffer.Update(context, &constants, sizeof(constants));
+        context->PSSetShaderResources(0, 1, &source);
+        context->PSSetShaderResources(1, 1, &bloom);
+        context->Draw(3, 0);
+        CountDrawCall(DrawCallKind::Main);
+    };
+
+    // 全画面三角形の描画状態（深度なし・カリングなし）。
+    m_postVertexShader.Bind(context);
+    m_postConstantBuffer.BindVertexShader(context, 0);
+    m_postConstantBuffer.BindPixelShader(context, 0);
+    context->PSSetSamplers(0, 1, m_postSamplerState.GetAddressOf());
+    context->OMSetDepthStencilState(m_uiDepthState.Get(), 0);
+    context->RSSetState(m_spriteRasterizerState.Get());
+    m_spriteQuadMesh.vertexBuffer.Bind(context);
+    context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+
+    HdrTarget& hdrTarget = m_postTargetSets[m_activePostTargetSet].hdr;
+    std::vector<BloomLevel>& bloomLevels = m_postTargetSets[m_activePostTargetSet].bloomLevels;
+    const bool useBloom = clamped.bloomEnabled && clamped.bloomIntensity > 0.0f &&
+                          !bloomLevels.empty();
+    if (useBloom) {
+        PostProcessConstants constants;
+        constants.params0 = {clamped.bloomThreshold, kBloomSoftKnee, clamped.bloomIntensity,
+                             clamped.exposure};
+        // 明るさ抽出（初段へ）。
+        {
+            BloomLevel& level = bloomLevels[0];
+            unbindSources();
+            context->OMSetRenderTargets(1, level.renderView.GetAddressOf(), nullptr);
+            setViewport(level.width, level.height);
+            context->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
+            constants.params1 = {0.0f, 0.0f, 1.0f / static_cast<float>(hdrTarget.width),
+                                 1.0f / static_cast<float>(hdrTarget.height)};
+            drawFullscreen(m_postBrightPixelShader, hdrTarget.resolvedView.Get(), nullptr,
+                           constants);
+        }
+        // ダウンサンプル（段ごとに半分へ）。
+        for (std::size_t i = 1; i < bloomLevels.size(); ++i) {
+            BloomLevel& level = bloomLevels[i];
+            BloomLevel& source = bloomLevels[i - 1];
+            unbindSources();
+            context->OMSetRenderTargets(1, level.renderView.GetAddressOf(), nullptr);
+            setViewport(level.width, level.height);
+            constants.params1 = {0.0f, 0.0f, 1.0f / static_cast<float>(source.width),
+                                 1.0f / static_cast<float>(source.height)};
+            drawFullscreen(m_postDownsamplePixelShader, source.view.Get(), nullptr, constants);
+        }
+        // アップサンプル（小さい段から大きい段へ加算合成で重ねる）。
+        context->OMSetBlendState(m_postAdditiveBlendState.Get(), nullptr, 0xFFFFFFFF);
+        for (std::size_t i = bloomLevels.size() - 1; i > 0; --i) {
+            BloomLevel& level = bloomLevels[i - 1];
+            BloomLevel& source = bloomLevels[i];
+            unbindSources();
+            context->OMSetRenderTargets(1, level.renderView.GetAddressOf(), nullptr);
+            setViewport(level.width, level.height);
+            constants.params1 = {0.0f, 0.0f, 1.0f / static_cast<float>(source.width),
+                                 1.0f / static_cast<float>(source.height)};
+            drawFullscreen(m_postUpsamplePixelShader, source.view.Get(), nullptr, constants);
+        }
+        context->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
+    }
+
+    // 最終合成を表示用ターゲットへ描く。深度はHDR側を付けたままにし、
+    // 後続のグリッド・選択輪郭で遮蔽が従来どおり効くようにする
+    // （合成自体は深度テストなしで深度を書き換えない）。
+    unbindSources();
+    context->OMSetRenderTargets(1, &outputTarget, hdrTarget.depthView.Get());
+    context->RSSetViewports(1, &outputViewport);
+    {
+        PostProcessConstants constants;
+        constants.params0 = {clamped.bloomThreshold, kBloomSoftKnee, clamped.bloomIntensity,
+                             clamped.exposure};
+        constants.params1 = {clamped.tonemapping ? 1.0f : 0.0f, useBloom ? 1.0f : 0.0f,
+                             1.0f / static_cast<float>(hdrTarget.width),
+                             1.0f / static_cast<float>(hdrTarget.height)};
+        drawFullscreen(m_postCompositePixelShader, hdrTarget.resolvedView.Get(),
+                       useBloom ? bloomLevels[0].view.Get() : nullptr, constants);
+    }
+    // 次フレームでHDRターゲットを描画先にできるよう、SRVのバインドを外す。
+    unbindSources();
 }
 
 void SceneRenderer::DrawScreenUi(const Scene& scene, const ScreenUiSystem* screenUi,
@@ -2092,6 +2541,8 @@ void SceneRenderer::DrawScreenUi(const Scene& scene, const ScreenUiSystem* scree
         constants.uvScaleY = uvScaleY;
         constants.uvOffsetX = uvOffsetX;
         constants.uvOffsetY = uvOffsetY;
+        // 画面固定UIは合成後の表示用ターゲットへ描くため、常に表示用色のまま出す。
+        constants.postParams = {0.0f, 0.0f, 0.0f, 0.0f};
         m_spriteConstantBuffer.Update(context, &constants, sizeof(constants));
         context->PSSetShaderResources(0, 1, &view);
         context->DrawIndexed(m_spriteQuadMesh.indexBuffer.GetCount(), 0, 0);
@@ -2272,7 +2723,8 @@ void SceneRenderer::Render(const Scene& scene, const Core::Mat4& view,
                            const std::vector<std::uint32_t>& selectedIds, bool drawGrid,
                            bool gridOnXY, const ParticleSystem* particles,
                            const AnimationSystem* animation,
-                           const ScreenUiSystem* screenUi, bool countDrawCalls) {
+                           const ScreenUiSystem* screenUi, bool countDrawCalls,
+                           const Core::Color& clearColor) {
     ID3D11DeviceContext* context = m_graphics->GetContext();
 
     // 非同期読み込みが完了したテクスチャを描画前に反映する。
@@ -2395,7 +2847,57 @@ void SceneRenderer::Render(const Scene& scene, const Core::Mat4& view,
         context->PSSetSamplers(1, 1, m_shadowSampler.GetAddressOf());
     }
 
-    if (drawGrid) {
+    // ポストプロセス有効時は、シーンをHDRターゲットへ描いてから合成する。
+    // 現在の出力先（表示用ターゲットとその深度・ビューポート）を退避し、
+    // 合成後にグリッド・UI・選択輪郭を表示用ターゲットへ描く。
+    Microsoft::WRL::ComPtr<ID3D11RenderTargetView> savedRenderTarget;
+    Microsoft::WRL::ComPtr<ID3D11DepthStencilView> savedDepthStencil;
+    context->OMGetRenderTargets(1, savedRenderTarget.GetAddressOf(),
+                                savedDepthStencil.GetAddressOf());
+    D3D11_VIEWPORT savedViewport{};
+    UINT savedViewportCount = 1;
+    context->RSGetViewports(&savedViewportCount, &savedViewport);
+    const bool viewportValid = savedViewportCount > 0 &&
+                               std::isfinite(savedViewport.Width) &&
+                               std::isfinite(savedViewport.Height) &&
+                               savedViewport.Width > 0.0f && savedViewport.Height > 0.0f;
+    const std::uint32_t viewportWidth =
+        viewportValid ? static_cast<std::uint32_t>(savedViewport.Width + 0.5f) : 0;
+    const std::uint32_t viewportHeight =
+        viewportValid ? static_cast<std::uint32_t>(savedViewport.Height + 0.5f) : 0;
+    const bool usePostProcess =
+        scene.postProcess.enabled && savedRenderTarget && viewportWidth > 0 &&
+        viewportHeight > 0 &&
+        EnsurePostProcessTargets(viewportWidth, viewportHeight,
+                                 m_graphics->GetBoundSampleCount());
+    m_hdrOutput = usePostProcess;
+    if (usePostProcess) {
+        HdrTarget& hdrTarget = m_postTargetSets[m_activePostTargetSet].hdr;
+        // SRVとして使われているHDRテクスチャを外してから描画先にする。
+        ID3D11ShaderResourceView* nullViews[2] = {nullptr, nullptr};
+        context->PSSetShaderResources(0, 2, nullViews);
+        context->OMSetRenderTargets(1, hdrTarget.renderView.GetAddressOf(),
+                                    hdrTarget.depthView.Get());
+        // HDRターゲットは原点基準で描く（合成時に元のビューポートへ写す）。
+        D3D11_VIEWPORT hdrViewport{};
+        hdrViewport.Width = static_cast<float>(hdrTarget.width);
+        hdrViewport.Height = static_cast<float>(hdrTarget.height);
+        hdrViewport.MinDepth = 0.0f;
+        hdrViewport.MaxDepth = 1.0f;
+        context->RSSetViewports(1, &hdrViewport);
+        // 背景色は表示用（sRGB）のクリア色をリニアへ変換して使う
+        // （スカイ無効時の背景が従来と同じ色になる）。
+        const Core::Vec3 clearLinear =
+            SrgbToLinearVec3({clearColor.r, clearColor.g, clearColor.b});
+        const float clearValues[4] = {clearLinear.x, clearLinear.y, clearLinear.z, 1.0f};
+        context->ClearRenderTargetView(hdrTarget.renderView.Get(), clearValues);
+        context->ClearDepthStencilView(hdrTarget.depthView.Get(),
+                                       D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1.0f, 0);
+    }
+
+    // グリッドはエディタ表示のため、ポストプロセス有効時は合成後に描く
+    // （トーンマッピングで色が変わらないようにする）。
+    if (drawGrid && !usePostProcess) {
         DrawMesh(gridOnXY ? m_gridXYMesh : m_gridMesh, Core::Mat4Identity(), viewProjection,
                  m_whiteTexture, {0.35f, 0.40f, 0.50f, 1.0f}, 1.0f,
                  D3D11_PRIMITIVE_TOPOLOGY_LINELIST, false, false, nullptr, false);
@@ -2449,6 +2951,42 @@ void SceneRenderer::Render(const Scene& scene, const Core::Mat4& view,
     if (particles) {
         DrawParticles(scene, *particles, view, viewProjection);
     }
+
+    if (usePostProcess) {
+        // MSAAのHDR結果を解決し、ブルーム＋トーンマッピングで表示用
+        // ターゲットへ合成する。以降（グリッド・UI・選択輪郭）は表示用
+        // ターゲットへ描くため、トーンマッピングの影響を受けない。
+        HdrTarget& hdrTarget = m_postTargetSets[m_activePostTargetSet].hdr;
+        if (hdrTarget.samples > 1) {
+            context->ResolveSubresource(hdrTarget.resolvedTexture.Get(), 0,
+                                        hdrTarget.renderTexture.Get(), 0,
+                                        DXGI_FORMAT_R16G16B16A16_FLOAT);
+        }
+        m_hdrOutput = false;
+        ApplyPostProcess(scene.postProcess, savedRenderTarget.Get(), savedViewport);
+        // 合成で切り替えたシェーダ状態を本体描画用へ戻す
+        // （深度はHDR側の深度バッファが付いたままになっている）。
+        m_vertexShader.Bind(context);
+        m_pixelShader.Bind(context);
+        m_constantBuffer.BindVertexShader(context, 0);
+        m_constantBuffer.BindPixelShader(context, 0);
+        context->PSSetSamplers(0, 1, m_samplerState.GetAddressOf());
+        {
+            ID3D11ShaderResourceView* shadowView =
+                m_shadowEnabled ? m_shadowView.Get() : nullptr;
+            context->PSSetShaderResources(5, 1, &shadowView);
+            context->PSSetSamplers(1, 1, m_shadowSampler.GetAddressOf());
+        }
+        context->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
+        context->OMSetDepthStencilState(nullptr, 0);
+        context->RSSetState(m_defaultRasterizerState.Get());
+        if (drawGrid) {
+            DrawMesh(gridOnXY ? m_gridXYMesh : m_gridMesh, Core::Mat4Identity(),
+                     viewProjection, m_whiteTexture, {0.35f, 0.40f, 0.50f, 1.0f}, 1.0f,
+                     D3D11_PRIMITIVE_TOPOLOGY_LINELIST, false, false, nullptr, false);
+        }
+    }
+
     // 画面固定UIはシーン描画の後に画面空間で描く（UIが無いシーンでは何もしない）。
     DrawScreenUi(scene, screenUi, selectedIds);
 
@@ -2583,6 +3121,17 @@ void SceneRenderer::Render(const Scene& scene, const Core::Mat4& view,
             }
         }
     }
+
+    // ポストプロセス経路では出力先を元へ戻す（呼び出し側の解決処理などが
+    // 従来どおりのバインド状態を前提にできるようにする）。
+    if (usePostProcess) {
+        context->OMSetRenderTargets(1, savedRenderTarget.GetAddressOf(),
+                                    savedDepthStencil.Get());
+        if (savedViewportCount > 0) {
+            context->RSSetViewports(1, &savedViewport);
+        }
+    }
+    m_hdrOutput = false;
 
     // ドローコール計測を確定する（描画自体には影響しない）。
     // 数えない描画では前回の計測結果をそのまま残す。
@@ -3059,7 +3608,9 @@ bool SceneRenderer::RenderModelThumbnail(const std::string& relativePath,
 
     // モデルだけの小さなシーンを作る。Animatorを付けないため、
     // スキンモデルはバインドポーズで描かれる。影は使わない。
+    // サムネイルは従来の見た目を保つためポストプロセスを使わない。
     Scene thumbnailScene;
+    thumbnailScene.postProcess.enabled = false;
     {
         Entity& light = thumbnailScene.CreateEntity("Thumbnail Light");
         // カメラ側の右上から照らす向きにする。

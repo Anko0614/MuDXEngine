@@ -53,6 +53,8 @@ public:
     void RequestExit() { m_exitRequested = true; }
 
     Graphics::GraphicsDevice& GetGraphics() { return m_graphics; }
+    // フレーム開始時のクリア色（ポストプロセスの背景色に使う）。
+    Core::Color GetClearColor() const { return m_config.clearColor; }
     AudioSystem& GetAudio() { return m_audio; }
     Platform::Window& GetWindow() { return m_window; }
     Platform::Input& GetInput() { return m_input; }

@@ -26,7 +26,7 @@
           1.0
         ],
         "materialMetallic": -1.0,
-        "materialRoughness": -1.0,
+        "materialRoughness": 0.25,
         "model": "",
         "texture": "",
         "type": "Sphere",

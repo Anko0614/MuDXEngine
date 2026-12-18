@@ -4,6 +4,7 @@
 #include "BuildAssetScan.h"
 #include "EditorSettings.h"
 #include "InspectorFields.h"
+#include "PostProcessInspector.h"
 #include "SkyInspector.h"
 #include "UiInspector.h"
 #include "ViewportMath.h"
@@ -6021,6 +6022,9 @@ void EditorScene::DrawInspectorPanel() {
             return IsTexturePath(path);
         };
         DrawSkyInspectorFields(m_scene.sky, skyCallbacks);
+        ImGui::Separator();
+        ImGui::TextDisabled("Post Process (HDR)");
+        DrawPostProcessInspectorFields(m_scene.postProcess);
         ImGui::End();
         return;
     }
@@ -8709,16 +8713,18 @@ void EditorScene::Render() {
     const bool renderGame = m_gameViewVisible && hasMainCamera &&
                             m_gameTarget.renderTargetView != nullptr;
     const bool renderScene = m_sceneViewVisible && m_viewportTarget.renderTargetView != nullptr;
+    // 両ビューの背景色（ポストプロセス有効時のHDR背景にも使う）。
+    const Core::Color viewportClearColor{0.05f, 0.06f, 0.10f, 1.0f};
     if (renderScene) {
         const float aspect = static_cast<float>(m_viewportTarget.width) /
                              static_cast<float>(m_viewportTarget.height);
         graphics.BindRenderTarget(m_viewportTarget);
-        graphics.ClearRenderTarget(m_viewportTarget, {0.05f, 0.06f, 0.10f, 1.0f});
+        graphics.ClearRenderTarget(m_viewportTarget, viewportClearColor);
         // SceneビューはPlay中もエディタカメラで描き、選択輪郭とグリッドを出す。
         // 画面固定UIは編集プレビューとして通常色で描く（ボタン判定はGame側）。
         m_sceneRenderer.Render(m_scene, GetEditorView(), GetEditorProjection(aspect),
                                m_selectedIds, true, m_viewport2D, &m_particleSystem,
-                               &m_animationSystem, nullptr, !renderGame);
+                               &m_animationSystem, nullptr, !renderGame, viewportClearColor);
         // MSAA描画結果を表示用テクスチャへ解決してからパネルに表示する。
         graphics.ResolveRenderTarget(m_viewportTarget);
         graphics.BindBackBuffer();
@@ -8730,12 +8736,12 @@ void EditorScene::Render() {
         Core::Mat4 projection;
         if (GetGameViewProjection(aspect, view, projection)) {
             graphics.BindRenderTarget(m_gameTarget);
-            graphics.ClearRenderTarget(m_gameTarget, {0.05f, 0.06f, 0.10f, 1.0f});
+            graphics.ClearRenderTarget(m_gameTarget, viewportClearColor);
             // Gameビューはゲーム映像のみ（選択輪郭・グリッドなし）。
             // Play中は画面固定UIのボタン状態も反映する。
             m_sceneRenderer.Render(m_scene, view, projection, {}, false, false,
                                    &m_particleSystem, &m_animationSystem,
-                                   m_playing ? &m_screenUi : nullptr, true);
+                                   m_playing ? &m_screenUi : nullptr, true, viewportClearColor);
             graphics.ResolveRenderTarget(m_gameTarget);
             graphics.BindBackBuffer();
         }
