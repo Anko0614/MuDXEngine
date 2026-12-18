@@ -334,12 +334,9 @@ std::wstring ShowFileDialog(HWND owner, bool saveDialog, DialogKind kind,
 }
 
 bool WriteTextFile(const std::wstring& path, const std::string& text) {
-    std::ofstream stream(std::filesystem::path(path), std::ios::binary);
-    if (!stream) {
-        return false;
-    }
-    stream << text;
-    return stream.good();
+    // 一時ファイルへ書いてから置き換える（書き込み途中で落ちても
+    // 既存のシーンファイルや復旧ファイルが壊れないようにする）。
+    return WriteFileAtomically(std::filesystem::path(path), text);
 }
 
 bool ReadTextFile(const std::wstring& path, std::string& outText) {
@@ -558,11 +555,14 @@ void DrawKindBadge(ImDrawList* drawList, AssetKind kind, ImVec2 boxMin, float bo
 EditorScene::~EditorScene() {
     if (m_initialized) {
         // 正常終了時、未保存変更がなければ復旧ファイルを残さない。
-        // 未保存変更がある場合は、次回起動時の復旧のために残す
-        // （ウィンドウを閉じた場合も作業を失わないため）。
-        // Play中は Play開始時点のスナップショットで未保存判定する。
+        // 未保存変更がある場合は、現在の編集状態を復旧ファイルへ書き出してから
+        // 終わる（自動保存の間隔に達していない編集も、ウィンドウを閉じた
+        // 場合に失わないため。次回起動時に復旧を提案する）。
+        // Play中は Play開始時点のスナップショットで未保存判定し、その内容を書く。
         const bool unsaved = m_playing ? (m_playSnapshot != m_savedJson) : IsSceneDirty();
-        if (!unsaved) {
+        if (unsaved) {
+            WriteAutosaveJson(m_playing ? m_playSnapshot : m_scene.Serialize());
+        } else {
             DeleteCurrentSceneAutosave();
         }
         ImGui_ImplDX11_Shutdown();
@@ -650,14 +650,12 @@ void EditorScene::SaveEditorSettings() {
     const std::filesystem::path path = GetEditorSettingsFilePath();
     std::error_code error;
     std::filesystem::create_directories(path.parent_path(), error);
-    std::ofstream file(path);
-    if (!file) {
-        Core::LogWarning("Editor: could not save editor settings file");
-        return;
-    }
     EditorSettings settings;
     settings.multiViewport = m_multiViewportSetting;
-    file << SerializeEditorSettings(settings);
+    // 書き込み途中で落ちても既存設定が壊れないよう原子的に書き出す。
+    if (!WriteFileAtomically(path, SerializeEditorSettings(settings))) {
+        Core::LogWarning("Editor: could not save editor settings file");
+    }
 }
 
 bool EditorScene::IsMainWindowForeground() const {
@@ -721,12 +719,20 @@ void EditorScene::ForwardPlatformViewportInput() {
     // Play中、Viewportがプラットフォームウィンドウ内にあり、そちらへ
     // フォーカスがあるときだけ転送する。外部パネル（Inspector等）の操作は
     // Viewportフォーカスが無いためゲームへ漏れない。
-    if (!m_playing || !m_multiViewportEnabled || !m_viewportFocused ||
-        IsMainWindowForeground()) {
-        return;
-    }
+    const bool mainForeground = IsMainWindowForeground();
     const ImGuiIO& io = ImGui::GetIO();
-    if (io.WantTextInput) {
+    const bool active = m_playing && m_multiViewportEnabled && m_viewportFocused &&
+                        !mainForeground && !io.WantTextInput;
+    if (!active) {
+        // 転送が止まったら注入した押下状態を解放する（Inspectorへ移った後も
+        // ゲーム側でキーが入りっぱなしになるのを防ぐ）。
+        if (m_platformInputForwarded) {
+            m_engine->GetInput().ReleaseInjectedState();
+            m_platformInputForwarded = false;
+            m_forwardedMouseDown[0] = m_forwardedMouseDown[1] = m_forwardedMouseDown[2] =
+                false;
+        }
+        m_platformWasMainForeground = mainForeground;
         return;
     }
     Platform::Input& input = m_engine->GetInput();
@@ -749,15 +755,34 @@ void EditorScene::ForwardPlatformViewportInput() {
         }
     }
     // マウスはViewport上にあるときだけ転送する（別モニタへ動かした
-    // 移動量でカメラが回らないように）。
-    if (m_viewportHovered && IsMouseInViewport()) {
-        input.InjectMouseButtonState(Platform::MouseButton::Left,
-                                     ImGui::IsMouseDown(ImGuiMouseButton_Left));
-        input.InjectMouseButtonState(Platform::MouseButton::Right,
-                                     ImGui::IsMouseDown(ImGuiMouseButton_Right));
-        input.InjectMouseButtonState(Platform::MouseButton::Middle,
-                                     ImGui::IsMouseDown(ImGuiMouseButton_Middle));
-        input.InjectMouseDelta({io.MouseDelta.x, io.MouseDelta.y});
+    // 移動量でカメラが回らないように）。ただしボタンを押したまま
+    // Viewport外へドラッグした場合は、離上まで転送を続ける
+    // （メインウィンドウのマウスキャプチャと同じ扱い）。
+    const bool anyForwardedMouseDown =
+        m_forwardedMouseDown[0] || m_forwardedMouseDown[1] || m_forwardedMouseDown[2];
+    if ((m_viewportHovered && IsMouseInViewport()) || anyForwardedMouseDown) {
+        const bool leftDown = ImGui::IsMouseDown(ImGuiMouseButton_Left);
+        const bool rightDown = ImGui::IsMouseDown(ImGuiMouseButton_Right);
+        const bool middleDown = ImGui::IsMouseDown(ImGuiMouseButton_Middle);
+        input.InjectMouseButtonState(Platform::MouseButton::Left, leftDown);
+        input.InjectMouseButtonState(Platform::MouseButton::Right, rightDown);
+        input.InjectMouseButtonState(Platform::MouseButton::Middle, middleDown);
+        m_forwardedMouseDown[0] = leftDown;
+        m_forwardedMouseDown[1] = rightDown;
+        m_forwardedMouseDown[2] = middleDown;
+        // メインからフォーカスが移った直後のフレームは、メイン側で
+        // 確定済みの移動量と重なるため移動量を転送しない（二重計上防止）。
+        if (!m_platformWasMainForeground) {
+            input.InjectMouseDelta({io.MouseDelta.x, io.MouseDelta.y});
+        }
+    }
+    m_platformInputForwarded = true;
+    m_platformWasMainForeground = mainForeground;
+    // 一時停止中はステップ用エッジと移動量を捨てる。注入はエンジンの
+    // 破棄判定より後に行われるため、ここで捨てないと再開時に漏れる。
+    // フレーム単位のエッジ（ピッキング用）と押下状態は残す。
+    if (m_paused) {
+        input.ConsumeStepEdges();
     }
 }
 
@@ -1569,9 +1594,10 @@ void EditorScene::FrameUpdate(float deltaTime) {
         // Play中も選択（ピッキング）だけは受け付け、Inspectorとギズモで
         // 値を試せるようにする。構造変更・Undo・保存ショートカットは無効のまま。
         // 入力は消費しないため、スクリプト側のマウス入力には影響しない。
+        // 編集モードと同じくImGui側のクリックも見る（プラットフォーム
+        // ウィンドウへフォーカスが移った最初のクリックを取りこぼさないため）。
         if (m_viewportHovered && IsMouseInViewport() && !ImGuizmo::IsOver() &&
-            !ImGuizmo::IsUsing() &&
-            m_engine->GetInput().IsMouseButtonPressed(Platform::MouseButton::Left)) {
+            !ImGuizmo::IsUsing() && IsEditorMousePressed(Platform::MouseButton::Left)) {
             PickEntityAtMouse();
         }
         // Play制御ショートカット（割り当て表経由、文字入力中はImGui側を優先）。
@@ -1869,12 +1895,11 @@ void EditorScene::OpenSceneFile(const std::wstring& path) {
     RefreshCameraBookmarkScene();
     Core::LogInfo("Editor: scene loaded");
     // このシーンの復旧が未決定なら、復旧ダイアログを出し直す。
+    // 相対パスが空の場合（プロジェクト外のシーン）は未保存シーン分の
+    // 候補と誤って一致させない。
     const std::string relative = CurrentSceneRelativePath();
-    for (const RecoveryCandidate& candidate : m_recoveryCandidates) {
-        if (candidate.meta.scenePath == relative) {
-            m_recoveryPopupRequested = true;
-            break;
-        }
+    if (!relative.empty() && HasRecoveryCandidateForScene(m_recoveryCandidates, relative)) {
+        m_recoveryPopupRequested = true;
     }
 }
 
@@ -1938,6 +1963,10 @@ void EditorScene::OpenProject() {
     m_projectPath = path;
     m_projectSettings = settings;
     m_engine->GetGraphics().SetMsaaSamples(settings.msaaSamples);
+    // 前プロジェクトの復旧候補を開始シーンの判定へ持ち越さない
+    // （走査は開始シーンを開いた後に行うため、先に消しておく）。
+    m_recoveryCandidates.clear();
+    m_recoveryPopupRequested = false;
     RefreshAssetBaseDirectory();
     Core::LogInfo("Editor: project opened");
 
@@ -1971,16 +2000,21 @@ void EditorScene::SaveScene(bool saveAs) {
     // 通常保存が成功したら復旧ファイルは不要になる。
     // 別名保存では旧保存先の復旧ファイルも消す。未保存シーン分の復旧ファイルは、
     // このシーン自体が未保存だった場合だけ消す（別の未保存シーン分を消さない）。
+    // 別名保存で別のシーンファイルへ上書きした場合、そのシーンの未決定の
+    // 復旧ファイルは消さない（PlanAutosaveDeletionOnSave）。
     const bool wasUntitled = m_scenePath.empty();
     const std::string oldSceneRelative = CurrentSceneRelativePath();
     m_scenePath = path;
     m_savedJson = text;
-    if (wasUntitled) {
+    const AutosaveSaveDeletionPlan deletionPlan = PlanAutosaveDeletionOnSave(
+        wasUntitled, oldSceneRelative, CurrentSceneRelativePath());
+    if (deletionPlan.deleteUntitled) {
         DeleteAutosaveFile("");
-    } else if (!oldSceneRelative.empty()) {
+    }
+    if (deletionPlan.deleteOld) {
         DeleteAutosaveFile(oldSceneRelative);
     }
-    if (!CurrentSceneRelativePath().empty()) {
+    if (deletionPlan.deleteNew) {
         DeleteAutosaveFile(CurrentSceneRelativePath());
     }
     m_lastAutosavedJson.clear();
@@ -2027,13 +2061,8 @@ void EditorScene::UpdateAutosave(float deltaTime) {
                          ImGui::GetDragDropPayload() == nullptr;
     // 復旧が未決定のシーンでは、復旧ファイルを上書きしない。
     const std::string relative = CurrentSceneRelativePath();
-    bool blockedByRecovery = false;
-    for (const RecoveryCandidate& candidate : m_recoveryCandidates) {
-        if (candidate.meta.scenePath == relative) {
-            blockedByRecovery = true;
-            break;
-        }
-    }
+    const bool blockedByRecovery =
+        HasRecoveryCandidateForScene(m_recoveryCandidates, relative);
     AutosaveGateInput gate;
     gate.enabled = m_projectSettings.autosaveEnabled;
     gate.hasProject = !m_projectPath.empty();
@@ -2051,53 +2080,69 @@ void EditorScene::UpdateAutosave(float deltaTime) {
         return;
     }
     if (decision == AutosaveDecision::Write) {
-        WriteAutosaveNow();
-        m_autosaveTimerSeconds = 0.0;
+        // 書き込みに失敗した場合は全間隔を待たずに再試行する。
+        const AutosaveWriteResult result = WriteAutosaveJson(m_scene.Serialize());
+        m_autosaveTimerSeconds =
+            AutosaveTimerAfterWrite(result, m_projectSettings.autosaveIntervalMinutes);
     }
     // Wait の場合はタイマーを保持し、次フレームで再判定する。
 }
 
 bool EditorScene::WriteAutosaveNow() {
-    namespace fs = std::filesystem;
-    if (m_projectPath.empty() || m_playing || !m_projectSettings.autosaveEnabled) {
+    if (m_playing) {
         return false;
     }
-    const std::string json = m_scene.Serialize();
+    return WriteAutosaveJson(m_scene.Serialize()) == AutosaveWriteResult::Written;
+}
+
+AutosaveWriteResult EditorScene::WriteAutosaveJson(const std::string& json) {
+    namespace fs = std::filesystem;
+    if (m_projectPath.empty() || !m_projectSettings.autosaveEnabled) {
+        return AutosaveWriteResult::Blocked;
+    }
     if (json == m_lastAutosavedJson) {
-        return false; // 前回の自動保存から変わっていない
+        return AutosaveWriteResult::Unchanged; // 前回の自動保存から変わっていない
     }
     const std::string relative = CurrentSceneRelativePath();
     // 保存済みシーンがプロジェクト外にある場合は対象外（相対パスが取れない）。
     if (!m_scenePath.empty() && relative.empty()) {
-        return false;
+        return AutosaveWriteResult::Blocked;
     }
     // 復旧が未決定のシーンでは、復旧ファイルを上書きしない。
-    for (const RecoveryCandidate& candidate : m_recoveryCandidates) {
-        if (candidate.meta.scenePath == relative) {
-            return false;
-        }
+    if (HasRecoveryCandidateForScene(m_recoveryCandidates, relative)) {
+        return AutosaveWriteResult::Blocked;
     }
     AutosaveMeta meta;
     meta.scenePath = relative;
     meta.sceneName = m_scene.name;
+    // Play中のスナップショットを書く場合に備え、シーン名は書き出すJSON側から取る。
+    {
+        const nlohmann::json parsed = nlohmann::json::parse(json, nullptr, false);
+        if (parsed.is_object()) {
+            const auto nameIt = parsed.find("name");
+            if (nameIt != parsed.end() && nameIt->is_string()) {
+                meta.sceneName = nameIt->get<std::string>();
+            }
+        }
+    }
     meta.savedAtUnix = NowUnixSeconds();
     meta.sourceModifiedUnix =
         m_scenePath.empty() ? 0 : FileModifiedUnixSeconds(fs::path(m_scenePath));
     const std::string text = SerializeAutosaveFile(meta, json);
     if (text.empty()) {
-        return false;
+        return AutosaveWriteResult::Failed;
     }
     const fs::path filePath = AutosaveFilePathFor(fs::path(GetProjectDirectory()), relative);
     std::error_code error;
     fs::create_directories(filePath.parent_path(), error);
     if (!WriteTextFile(filePath.wstring(), text)) {
         Core::LogWarning("Editor: could not write autosave file");
-        return false;
+        return AutosaveWriteResult::Failed;
     }
     m_lastAutosavedJson = json;
     m_autosaveStatusText = "Autosaved " + FormatUnixClockTime(meta.savedAtUnix);
     Core::LogInfo("Editor: scene autosaved");
-    return true;
+    return AutosaveWriteResult::Written;
 }
 
 void EditorScene::DeleteAutosaveFile(const std::string& sceneRelativePath) {
@@ -2105,16 +2150,32 @@ void EditorScene::DeleteAutosaveFile(const std::string& sceneRelativePath) {
     if (m_projectPath.empty()) {
         return;
     }
-    const fs::path filePath =
-        AutosaveFilePathFor(fs::path(GetProjectDirectory()), sceneRelativePath);
+    const fs::path projectDir(GetProjectDirectory());
+    const fs::path filePath = AutosaveFilePathFor(projectDir, sceneRelativePath);
     std::error_code error;
     fs::remove(filePath, error);
+    // 旧形式の復旧ファイルも片付ける。ただし未保存シーン分の保存先と
+    // 同じ場所になる場合は、別のシーンの復旧ファイルを消さない。
+    const fs::path legacyPath = LegacyAutosaveFilePathFor(projectDir, sceneRelativePath);
+    if (legacyPath != filePath &&
+        (sceneRelativePath.empty() || legacyPath != AutosaveFilePathFor(projectDir, ""))) {
+        fs::remove(legacyPath, error);
+    }
+    // 消したファイルを指す候補が残ると自動保存が塞がれ続けるため、
+    // 対応する候補も取り除く。
+    RemoveRecoveryCandidatesForScene(m_recoveryCandidates, sceneRelativePath);
 }
 
 void EditorScene::DeleteCurrentSceneAutosave() {
     // プロジェクト外のシーンには復旧ファイルが無いため何もしない
     // （相対パスが空でも未保存シーン分を消さない）。
     if (!m_scenePath.empty() && CurrentSceneRelativePath().empty()) {
+        return;
+    }
+    // 復旧が未決定のシーンでは、決定前に復旧ファイルを消さない
+    // （正常終了や変更破棄で未決定の復旧データを失わないため。
+    // 通常保存は DeleteAutosaveFile を直接呼んで候補ごと片付ける）。
+    if (HasRecoveryCandidateForScene(m_recoveryCandidates, CurrentSceneRelativePath())) {
         return;
     }
     DeleteAutosaveFile(CurrentSceneRelativePath());
@@ -2128,26 +2189,19 @@ void EditorScene::ScanForRecovery() {
     }
     const fs::path autosaveDir = fs::path(GetProjectDirectory()) / L".mudx" / L"autosave";
     std::error_code error;
-    if (!fs::is_directory(autosaveDir, error)) {
-        return;
-    }
-    for (const fs::directory_entry& entry :
-         fs::recursive_directory_iterator(autosaveDir, error)) {
-        if (!entry.is_regular_file(error)) {
-            continue;
-        }
-        const std::string fileName = WideToUtf8(entry.path().filename().generic_wstring());
-        const std::string suffix = ".autosave.json";
-        if (fileName.size() <= suffix.size() ||
-            fileName.compare(fileName.size() - suffix.size(), suffix.size(), suffix) != 0) {
-            continue;
-        }
+    // 読み取れないフォルダがあっても例外にせず列挙する（ListAutosaveFiles）。
+    for (const fs::path& autosaveFile : ListAutosaveFiles(autosaveDir)) {
+        const std::string fileName = WideToUtf8(autosaveFile.filename().generic_wstring());
         std::string text;
+        if (!ReadTextFile(autosaveFile.wstring(), text)) {
+            // 一時的に読めないだけかもしれないため、ファイルは消さない。
+            Core::LogWarning("Editor: could not read autosave file: " + fileName);
+            continue;
+        }
         AutosaveMeta meta;
         std::string sceneJson;
-        const bool parseOk = ReadTextFile(entry.path().wstring(), text) &&
-                             ParseAutosaveFile(text, meta, sceneJson);
-        // シーンとして読めるかも確認する（読めない復旧ファイルは無視する）。
+        const bool parseOk = ParseAutosaveFile(text, meta, sceneJson);
+        // シーンとして読めるかも確認する（読めない復旧ファイルは提案しない）。
         Engine::Scene probe;
         const bool sceneParseOk = parseOk && probe.Deserialize(sceneJson);
         // 元シーンの内容と新旧を調べる。
@@ -2169,22 +2223,30 @@ void EditorScene::ScanForRecovery() {
         const RecoveryDecision decision =
             DecideRecovery(parseOk, sceneParseOk, sourceExists, sceneJson, sourceText);
         if (decision == RecoveryDecision::SkipInvalid) {
+            // 壊れたファイルや将来の形式は消さずに無視する
+            // （次回の自動保存で上書きされるまで残る）。
             Core::LogWarning("Editor: ignoring invalid autosave file: " + fileName);
-            fs::remove(entry.path(), error);
             continue;
         }
-        if (decision == RecoveryDecision::SkipIdentical) {
+        if (ShouldDeleteRecoveryFile(decision)) {
             // 元シーンと同じ内容なら復旧は不要（古い残骸として消す）。
-            fs::remove(entry.path(), error);
+            fs::remove(autosaveFile, error);
             continue;
         }
         RecoveryCandidate candidate;
         candidate.meta = meta;
-        candidate.autosaveFile = entry.path();
+        candidate.autosaveFile = autosaveFile;
         candidate.sceneJson = sceneJson;
         candidate.sourceExists = sourceExists;
         candidate.sourceNewer = sourceNewer;
         m_recoveryCandidates.push_back(std::move(candidate));
+    }
+    // 同じシーンの候補が複数ある場合は最も新しいものだけを残す。
+    std::vector<fs::path> removedFiles;
+    m_recoveryCandidates =
+        SelectNewestRecoveryCandidates(m_recoveryCandidates, removedFiles);
+    for (const fs::path& removedFile : removedFiles) {
+        fs::remove(removedFile, error);
     }
     if (!m_recoveryCandidates.empty()) {
         m_recoveryPopupRequested = true;
@@ -2200,9 +2262,10 @@ void EditorScene::DrawRecoveryPopup() {
     if (m_recoveryCandidates.empty()) {
         return;
     }
-    // 現在のシーンに未保存変更がある間は復旧できない（先に保存か破棄を促す）。
+    // 現在のシーンに未保存変更がある間とPlay中は復旧できない
+    // （IsSceneDirty はPlay中は常に false のため、Play中も明示的に除く）。
     const RecoveryActionResult result =
-        DrawSceneRecoveryPopup(m_recoveryCandidates, !IsSceneDirty());
+        DrawSceneRecoveryPopup(m_recoveryCandidates, !m_playing && !IsSceneDirty());
     switch (result.action) {
     case RecoveryAction::Recover:
         if (result.index >= 0) {
@@ -2543,12 +2606,23 @@ void EditorScene::StartPlay() {
     m_animationSystem.StartScene(m_scene);
     m_engine->GetAudio().PlaySceneSources(m_scene);
     // Playボタンを押すまでのマウス移動などが最初のステップへ混入しないよう破棄する。
+    // 前回のPlayで注入された押下状態が残っていた場合もここで解放する。
+    m_engine->GetInput().ReleaseInjectedState();
+    m_platformInputForwarded = false;
+    m_platformWasMainForeground = true;
+    m_forwardedMouseDown[0] = m_forwardedMouseDown[1] = m_forwardedMouseDown[2] = false;
     m_engine->GetInput().ClearStepState();
     m_scriptSystem.Start(m_scene, &m_engine->GetInput());
     Core::LogInfo("Editor: play started");
 }
 
 void EditorScene::StopPlay() {
+    // プラットフォームウィンドウから注入された押下状態を解放する
+    // （編集モードや次のPlayへ入りっぱなしのキーを残さない）。
+    m_engine->GetInput().ReleaseInjectedState();
+    m_platformInputForwarded = false;
+    m_platformWasMainForeground = true;
+    m_forwardedMouseDown[0] = m_forwardedMouseDown[1] = m_forwardedMouseDown[2] = false;
     m_scriptSystem.Stop();
     m_engine->GetAudio().StopAll();
     // StopAll は一時停止状態を保持するため、Play終了時は明示的に解除する
@@ -2640,6 +2714,9 @@ void EditorScene::CopySelectionToEditScene() {
     m_undoHistory.PushSnapshot(m_playSnapshot);
     m_playSnapshot = copiedJson;
     m_undoHistory.SetLastCommitted(m_playSnapshot);
+    // Play中に落ちてもコピーした値が残るよう、編集スナップショットを
+    // 復旧ファイルへ書き出す。
+    WriteAutosaveJson(m_playSnapshot);
     Core::LogInfo("Editor: copied " + std::to_string(result.copied) +
                   " entit(ies) to the edit scene");
 }

@@ -119,9 +119,16 @@ public:
     // ウィンドウ側で受けたキー・マウスをゲーム入力として扱うために使う。
     // BeginFrame の後（フレーム処理中）に呼ぶ前提で、今フレーム分と
     // ステップ用の両方へ即座に反映する。マウス抑止中はステップ側へ渡さない。
+    // 注入状態はメインウィンドウ側の物理状態とは別に保持し、どちらか一方が
+    // 押されていれば押下として扱う（片方の離上で誤って離上にならない）。
     void InjectKeyState(Key key, bool down);
     void InjectMouseButtonState(MouseButton button, bool down);
     void InjectMouseDelta(Core::Vec2 delta);
+    // 注入した押下状態をすべて解放する（転送先のフォーカス喪失時など）。
+    // 物理的に押されているキーは押下のまま残る。解放で離上になるものは
+    // 今フレーム分とステップ用の離上エッジを立てる（マウス抑止中は
+    // ステップ側へ渡さない）。
+    void ReleaseInjectedState();
 
 private:
     static int KeyToVirtualKey(Key key);
@@ -132,6 +139,9 @@ private:
 
     void SetKeyState(int vk, bool down);
     void SetMouseButtonState(MouseButton button, bool down);
+    // 物理状態と注入状態から実効の押下状態（m_down）を更新し、
+    // 左右共通の修飾キーコードも合わせる。
+    void UpdateGenericModifiers();
     void UpdateCapture();
     void UpdateMousePosition(LPARAM lParam);
     void HandleRawInput(LPARAM lParam);
@@ -140,7 +150,9 @@ private:
 
     HWND m_hwnd = nullptr;
 
-    bool m_down[256] = {};            // 現在押されているか
+    bool m_down[256] = {};            // 現在押されているか（物理と注入の実効状態）
+    bool m_physicalDown[256] = {};    // メインウィンドウ側の物理的な押下状態
+    bool m_injectedDown[256] = {};    // 外部から注入された押下状態
     bool m_pendingPressed[256] = {};  // 次の BeginFrame へ渡す押下エッジ
     bool m_pendingReleased[256] = {}; // 次の BeginFrame へ渡す離上エッジ
     bool m_framePressed[256] = {};    // 今フレームの押下エッジ

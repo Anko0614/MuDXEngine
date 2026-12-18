@@ -214,25 +214,35 @@ int Input::NormalizeVirtualKey(WPARAM wParam, LPARAM lParam) {
     return vk;
 }
 
+void Input::UpdateGenericModifiers() {
+    // 左右共通の修飾キーコード（VK_SHIFT など）は、左右いずれかの実効状態と
+    // 共通コード自体の物理・注入状態のどちらかが押されていれば押下とする
+    // （共通コードのまま届くメッセージの経路も落とさないため）。
+    m_down[VK_SHIFT] = m_physicalDown[VK_SHIFT] || m_injectedDown[VK_SHIFT] ||
+                       m_down[VK_LSHIFT] || m_down[VK_RSHIFT];
+    m_down[VK_CONTROL] = m_physicalDown[VK_CONTROL] || m_injectedDown[VK_CONTROL] ||
+                         m_down[VK_LCONTROL] || m_down[VK_RCONTROL];
+    m_down[VK_MENU] = m_physicalDown[VK_MENU] || m_injectedDown[VK_MENU] ||
+                      m_down[VK_LMENU] || m_down[VK_RMENU];
+}
+
 void Input::SetKeyState(int vk, bool down) {
     if (vk <= 0 || vk >= 256) {
         return;
     }
-    if (down && !m_down[vk]) {
-        m_down[vk] = true;
+    if (m_physicalDown[vk] == down) {
+        return;
+    }
+    const bool wasDown = m_down[vk];
+    m_physicalDown[vk] = down;
+    // 注入側で押されている間は物理側の離上でも離上にならない。
+    m_down[vk] = m_physicalDown[vk] || m_injectedDown[vk];
+    if (m_down[vk] && !wasDown) {
         m_pendingPressed[vk] = true;
-    } else if (!down && m_down[vk]) {
-        m_down[vk] = false;
+    } else if (!m_down[vk] && wasDown) {
         m_pendingReleased[vk] = true;
     }
-    // 左右共通の修飾キーコード（VK_SHIFT など）も合わせて更新する。
-    if (vk == VK_LSHIFT || vk == VK_RSHIFT) {
-        m_down[VK_SHIFT] = m_down[VK_LSHIFT] || m_down[VK_RSHIFT];
-    } else if (vk == VK_LCONTROL || vk == VK_RCONTROL) {
-        m_down[VK_CONTROL] = m_down[VK_LCONTROL] || m_down[VK_RCONTROL];
-    } else if (vk == VK_LMENU || vk == VK_RMENU) {
-        m_down[VK_MENU] = m_down[VK_LMENU] || m_down[VK_RMENU];
-    }
+    UpdateGenericModifiers();
 }
 
 void Input::SetMouseButtonState(MouseButton button, bool down) {
@@ -242,42 +252,40 @@ void Input::SetMouseButtonState(MouseButton button, bool down) {
 
 void Input::InjectKeyState(Key key, bool down) {
     const int vk = KeyToVirtualKey(key);
-    if (vk <= 0 || vk >= 256 || m_down[vk] == down) {
+    if (vk <= 0 || vk >= 256 || m_injectedDown[vk] == down) {
         return;
     }
-    m_down[vk] = down;
+    const bool wasDown = m_down[vk];
+    m_injectedDown[vk] = down;
+    // 物理側で押されている間は注入側の離上でも離上にならない。
+    m_down[vk] = m_physicalDown[vk] || m_injectedDown[vk];
     // BeginFrame の後から呼ばれるため、今フレーム分とステップ用の
     // 両方へ直接エッジを立てる（次フレームまで待たせない）。
-    if (down) {
+    if (m_down[vk] && !wasDown) {
         m_framePressed[vk] = true;
         m_stepPressed[vk] = true;
-    } else {
+    } else if (!m_down[vk] && wasDown) {
         m_frameReleased[vk] = true;
         m_stepReleased[vk] = true;
     }
-    // 左右共通の修飾キーコードも合わせて更新する（SetKeyState と同じ扱い）。
-    if (vk == VK_LSHIFT || vk == VK_RSHIFT) {
-        m_down[VK_SHIFT] = m_down[VK_LSHIFT] || m_down[VK_RSHIFT];
-    } else if (vk == VK_LCONTROL || vk == VK_RCONTROL) {
-        m_down[VK_CONTROL] = m_down[VK_LCONTROL] || m_down[VK_RCONTROL];
-    } else if (vk == VK_LMENU || vk == VK_RMENU) {
-        m_down[VK_MENU] = m_down[VK_LMENU] || m_down[VK_RMENU];
-    }
+    UpdateGenericModifiers();
 }
 
 void Input::InjectMouseButtonState(MouseButton button, bool down) {
     const int vk = MouseButtonToVirtualKey(button);
-    if (m_down[vk] == down) {
+    if (m_injectedDown[vk] == down) {
         return;
     }
-    m_down[vk] = down;
-    if (down) {
+    const bool wasDown = m_down[vk];
+    m_injectedDown[vk] = down;
+    m_down[vk] = m_physicalDown[vk] || m_injectedDown[vk];
+    if (m_down[vk] && !wasDown) {
         m_framePressed[vk] = true;
         // UI操作のクリック抑止中はスクリプト側へ押下を見せない。
         if (!m_mouseSuppressed) {
             m_stepPressed[vk] = true;
         }
-    } else {
+    } else if (!m_down[vk] && wasDown) {
         m_frameReleased[vk] = true;
         if (!m_mouseSuppressed) {
             m_stepReleased[vk] = true;
@@ -285,6 +293,28 @@ void Input::InjectMouseButtonState(MouseButton button, bool down) {
     }
     // マウスキャプチャはメインウィンドウのものなので触らない
     // （プラットフォームウィンドウ側のキャプチャはImGuiバックエンドが扱う）。
+}
+
+void Input::ReleaseInjectedState() {
+    for (int vk = 1; vk < 256; ++vk) {
+        if (!m_injectedDown[vk]) {
+            continue;
+        }
+        const bool wasDown = m_down[vk];
+        m_injectedDown[vk] = false;
+        m_down[vk] = m_physicalDown[vk];
+        if (wasDown && !m_down[vk]) {
+            m_frameReleased[vk] = true;
+            const bool isMouseButton =
+                vk == VK_LBUTTON || vk == VK_RBUTTON || vk == VK_MBUTTON;
+            // マウス抑止中はステップ側へ離上を見せない（注入の離上と同じ扱い）。
+            if (!isMouseButton || !m_mouseSuppressed) {
+                m_stepReleased[vk] = true;
+            }
+        }
+    }
+    UpdateGenericModifiers();
+    UpdateCapture();
 }
 
 void Input::InjectMouseDelta(Core::Vec2 delta) {
@@ -349,9 +379,11 @@ void Input::HandleRawInput(LPARAM lParam) {
 void Input::ClearAllState() {
     for (int vk = 0; vk < 256; ++vk) {
         if (m_down[vk]) {
-            m_down[vk] = false;
             m_pendingReleased[vk] = true;
         }
+        m_down[vk] = false;
+        m_physicalDown[vk] = false;
+        m_injectedDown[vk] = false;
     }
     // フォーカスを失う前に確定したステップ用エッジ・マウス移動量も捨てる。
     // 残すと、復帰後の最初のステップで古いフリックやキー押下が適用されてしまう。
@@ -370,9 +402,13 @@ void Input::ClearAllState() {
 
 void Input::ResyncHeldState() {
     // フォーカス取得時点の実際の押下状態に合わせる（エッジは作らない）。
+    // 注入状態はメイン側へ戻った時点で役目を終えるため、ここで捨てる。
     for (int vk = 0; vk < 256; ++vk) {
-        m_down[vk] = (GetAsyncKeyState(vk) & 0x8000) != 0;
+        m_physicalDown[vk] = (GetAsyncKeyState(vk) & 0x8000) != 0;
+        m_injectedDown[vk] = false;
+        m_down[vk] = m_physicalDown[vk];
     }
+    UpdateGenericModifiers();
     if (m_hwnd) {
         POINT point{};
         if (GetCursorPos(&point) && ScreenToClient(m_hwnd, &point)) {
