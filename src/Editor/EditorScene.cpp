@@ -7049,9 +7049,14 @@ void EditorScene::RefreshSceneStats() {
                                      Engine::MeshStatsInfo& out) {
         return m_sceneRenderer.GetMeshStatsInfo(entity, out);
     };
-    const auto textureResolver = [this](const std::string& path, bool modelTexture,
+    const auto textureResolver = [this](const std::string& path,
+                                        SceneStatsTextureKind kind,
                                         Engine::MeshTextureStatsRef& out) {
-        return m_sceneRenderer.GetTextureStatsInfo(path, modelTexture, out);
+        if (kind == SceneStatsTextureKind::Sky) {
+            return m_sceneRenderer.GetSkyTextureStatsInfo(path, out);
+        }
+        return m_sceneRenderer.GetTextureStatsInfo(
+            path, kind == SceneStatsTextureKind::Model, out);
     };
     const auto fontResolver = [this](const std::string& fontPath,
                                      Engine::MeshTextureStatsRef& out) {

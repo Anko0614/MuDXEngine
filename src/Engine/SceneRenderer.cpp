@@ -1985,12 +1985,12 @@ void SceneRenderer::DrawSky(const Scene& scene, const Core::Mat4& viewProjection
                           sunLinear.b * sunScale, 1.0f};
 
     // パノラマ画像が読めない場合はグラデーションへフォールバックする。
-    bool useTexture = sky.useTexture && !sky.texturePath.empty();
+    bool useTexture = false;
     Graphics::Texture* skyTexture = &m_whiteTexture;
-    if (useTexture) {
-        skyTexture = &GetModelTexture(sky.texturePath);
-        if (m_failedAssets.count(sky.texturePath) > 0) {
-            useTexture = false;
+    if (sky.useTexture && !sky.texturePath.empty()) {
+        if (Graphics::Texture* loaded = GetSkyTexture(sky.texturePath)) {
+            skyTexture = loaded;
+            useTexture = true;
         }
     }
     const float cosRadius = std::cos(
@@ -2618,6 +2618,20 @@ bool SceneRenderer::GetTextureStatsInfo(const std::string& relativePath, bool mo
     return true;
 }
 
+bool SceneRenderer::GetSkyTextureStatsInfo(const std::string& relativePath,
+                                           MeshTextureStatsRef& out) {
+    if (relativePath.empty()) {
+        return false;
+    }
+    // 統計のためにフル解像度で読み直さないよう、描画と同じ縮小読み込みを使う。
+    Graphics::Texture* texture = GetSkyTexture(relativePath);
+    out.key = "sky:" + relativePath;
+    out.resolved = texture != nullptr;
+    out.width = out.resolved ? texture->GetWidth() : 0;
+    out.height = out.resolved ? texture->GetHeight() : 0;
+    return true;
+}
+
 bool SceneRenderer::GetFontStatsInfo(const std::string& fontPath, MeshTextureStatsRef& out) {
     FontEntry& entry = GetFont(fontPath);
     out.key = "font:" + (fontPath.empty() ? std::string("<default>") : fontPath);
@@ -2788,6 +2802,34 @@ Graphics::Texture& SceneRenderer::GetModelTexture(const std::string& relativePat
     }
     Core::LogInfo("Model texture loaded: " + relativePath);
     return m_modelTextureCache.emplace(relativePath, std::move(texture)).first->second;
+}
+
+Graphics::Texture* SceneRenderer::GetSkyTexture(const std::string& relativePath) {
+    if (relativePath != m_skyTexturePath) {
+        m_skyTexturePath = relativePath;
+        m_skyTextureReady = false;
+        m_skyTextureFailed = false;
+        m_skyTexture = Graphics::Texture{};
+    }
+    if (m_skyTextureFailed) {
+        return nullptr;
+    }
+    if (!m_skyTextureReady) {
+        // パノラマ画像は数千〜1万ピクセル級が普通であり、フル解像度の
+        // 同期デコードはメインスレッドを数秒以上占有してフリーズに見える。
+        // 空の背景には長辺4096で十分なため、縮小読み込みで上限を設ける。
+        constexpr std::uint32_t kSkyTextureMaxDimension = 4096;
+        if (!m_skyTexture.LoadThumbnailFromFile(m_graphics->GetDevice(),
+                                                ResolveAssetPath(relativePath),
+                                                kSkyTextureMaxDimension, true)) {
+            Core::LogError("Sky texture load failed: " + relativePath);
+            m_skyTextureFailed = true;
+            return nullptr;
+        }
+        Core::LogInfo("Sky texture loaded: " + relativePath);
+        m_skyTextureReady = true;
+    }
+    return &m_skyTexture;
 }
 
 bool SceneRenderer::RenderModelThumbnail(const std::string& relativePath,
