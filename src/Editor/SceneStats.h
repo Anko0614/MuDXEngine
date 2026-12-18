@@ -12,6 +12,7 @@
 
 #include "imgui.h"
 
+#include "../Engine/IblMath.h"
 #include "../Engine/MeshStatsInfo.h"
 #include "../Engine/Scene.h"
 
@@ -164,7 +165,13 @@ inline SceneStats ComputeSceneStats(const Engine::Scene& scene,
 
     std::vector<SceneStatsHeavyEntity> heavy;
     // スカイボックスのパノラマ画像（縮小読み込みした実テクスチャで数える）。
-    if (scene.sky.enabled && scene.sky.useTexture) {
+    // 背景OFFでも環境光IBLの源として読み込まれるため、その場合も数える。
+    // 強さの判定は描画側と同じくクランプ後の値で行う（生の NaN は
+    // >0 が偽になるが、描画側は既定値 1.0 へ寄せて IBL を使う）。
+    Engine::IblSettings clampedIbl = scene.ibl;
+    Engine::ClampIblSettings(clampedIbl);
+    if (scene.sky.useTexture &&
+        (scene.sky.enabled || (clampedIbl.enabled && clampedIbl.intensity > 0.0f))) {
         addTexturePath(scene.sky.texturePath, SceneStatsTextureKind::Sky);
     }
     for (const Engine::Entity& entity : scene.GetEntities()) {
@@ -340,6 +347,13 @@ inline std::uint64_t SceneStatsFingerprint(const Engine::Scene& scene) {
     mix(scene.sky.enabled ? 1u : 0u);
     mix(scene.sky.useTexture ? 1u : 0u);
     mixString(scene.sky.texturePath);
+    // 環境光IBLの有効・強さ0かどうかもパノラマ読み込みの有無に効く。
+    // 強さは集計側と同じくクランプ後の値で判定する（NaN 強さでは
+    // 集計は数えるのに指紋が変わらず再計算が走らない、というずれを防ぐ）。
+    Engine::IblSettings clampedIbl = scene.ibl;
+    Engine::ClampIblSettings(clampedIbl);
+    mix(clampedIbl.enabled ? 1u : 0u);
+    mix(clampedIbl.intensity > 0.0f ? 1u : 0u);
     for (const Engine::Entity& entity : scene.GetEntities()) {
         mix(static_cast<std::uint64_t>(entity.id));
         mix(static_cast<std::uint64_t>(entity.parentId));

@@ -9,6 +9,9 @@
 #include <unordered_set>
 
 #include "../Core/Log.h"
+#include "FogMath.h"
+#include "IblMath.h"
+#include "PostProcessMath.h"
 #include "ShadingMath.h"
 #include "nlohmann/json.hpp"
 
@@ -17,6 +20,11 @@ namespace MuDX::Engine {
 namespace {
 
 using Json = nlohmann::json;
+
+// シーンJSONの現在の形式バージョン。保存時に書き、読み込み時に
+// これより新しい形式は失敗として扱う（未知キーを落として旧形式へ
+// 書き換えてしまう事故を防ぐため）。
+constexpr int kSceneFormatVersion = 23;
 
 // 非有限の成分は0として書き出す（NaN/InfをJSONへ混ぜない）。
 float FiniteOrZero(float value) {
@@ -54,12 +62,21 @@ Json Vec2ToJson(Core::Vec2 v) {
 }
 
 // 型が合わない値で例外にならないよう、型を確認してから読む（手書きJSON対策）。
+// double で読んでから float の範囲へ寄せる。float へ直接変換すると
+// 1e999 のような値が inf になって既定値へ戻り、100 が上限へ丸まるのに
+// 1e999 が既定値になる不連続が生じるため。
 float FloatFromJson(const Json& json, const char* key, float fallback) {
     if (!json.is_object() || !json.contains(key) || !json[key].is_number()) {
         return fallback;
     }
-    const float value = json[key].get<float>();
-    return std::isfinite(value) ? value : fallback;
+    const double value = json[key].get<double>();
+    if (!std::isfinite(value)) {
+        return fallback;
+    }
+    const double clamped = std::clamp(
+        value, static_cast<double>(std::numeric_limits<float>::lowest()),
+        static_cast<double>(std::numeric_limits<float>::max()));
+    return static_cast<float>(clamped);
 }
 
 // 整数値を型確認付きで読む（型違いの手書きJSONでシーン全体を落とさない）。
@@ -594,6 +611,14 @@ void Scene::DestroyEntity(std::uint32_t id) {
 void Scene::Clear() {
     m_entities.clear();
     m_nextId = 1;
+    // シーン共通設定も既定値へ戻す（New Scene で前シーンの空・
+    // ポストプロセス・IBL・フォグ設定を引き継がないため。Deserialize と揃える）。
+    sky = SkySettings{};
+    postProcess = PostProcessSettings{};
+    ibl = IblSettings{};
+    fog = FogSettings{};
+    uiReferenceWidth = 1280.0f;
+    uiReferenceHeight = 720.0f;
     // 接触状態も初期化する（残すと再Play時に接触開始イベントが発火しなくなる）。
     m_collisionEvents.clear();
     m_activePairs.clear();
@@ -2123,33 +2148,70 @@ Json EntityToJson(const Entity& entity) {
 } // namespace
 
 std::string Scene::Serialize() const {
+    // シーン共通設定は読み込み時と同じ範囲へ丸めて書く。生の値を書くと
+    // 範囲外・非有限値が往復で別の値に化ける（例: NaNのブルームしきい値が
+    // 0として書かれ、再読み込みで全面ブルームになる）。
+    PostProcessSettings clampedPost = postProcess;
+    ClampPostProcessSettings(clampedPost);
+    IblSettings clampedIbl = ibl;
+    ClampIblSettings(clampedIbl);
+    FogSettings clampedFog = fog;
+    ClampFogSettings(clampedFog);
+    const auto clampSkyColor = [](const Core::Color& color, const Core::Color& fallback) {
+        return Core::Color{SkyClampFinite(color.r, 0.0f, 4.0f, fallback.r),
+                           SkyClampFinite(color.g, 0.0f, 4.0f, fallback.g),
+                           SkyClampFinite(color.b, 0.0f, 4.0f, fallback.b),
+                           SkyClampFinite(color.a, 0.0f, 4.0f, fallback.a)};
+    };
+    const SkySettings skyDefaults;
+    // デザイン解像度も読み込みと同じ規則で丸める（16〜16384、どちらかが
+    // 非有限なら既定値の組 1280x720。読み込み側の Vec2FromJson が
+    // 非有限成分を含む組を丸ごと既定値へ落とすのに合わせる）。
+    // 生の値を書くと NaN が 0 として書かれ、再読み込みで 16 に化ける。
+    const bool uiReferenceFinite =
+        std::isfinite(uiReferenceWidth) && std::isfinite(uiReferenceHeight);
+    const Core::Vec2 clampedUiReference =
+        uiReferenceFinite
+            ? Core::Vec2{std::clamp(uiReferenceWidth, 16.0f, 16384.0f),
+                         std::clamp(uiReferenceHeight, 16.0f, 16384.0f)}
+            : Core::Vec2{1280.0f, 720.0f};
     Json root;
-    root["version"] = 22;
+    root["version"] = kSceneFormatVersion;
     root["name"] = name;
-    root["uiReference"] = Vec2ToJson({uiReferenceWidth, uiReferenceHeight});
+    root["uiReference"] = Vec2ToJson(clampedUiReference);
     root["sky"] = {
         {"enabled", sky.enabled},
         {"useTexture", sky.useTexture},
         {"texture", sky.texturePath},
-        {"zenithColor", ColorToJson(sky.zenithColor)},
-        {"horizonColor", ColorToJson(sky.horizonColor)},
-        {"groundColor", ColorToJson(sky.groundColor)},
-        {"gradientExponent", FiniteOrZero(sky.gradientExponent)},
+        {"zenithColor", ColorToJson(clampSkyColor(sky.zenithColor, skyDefaults.zenithColor))},
+        {"horizonColor",
+         ColorToJson(clampSkyColor(sky.horizonColor, skyDefaults.horizonColor))},
+        {"groundColor", ColorToJson(clampSkyColor(sky.groundColor, skyDefaults.groundColor))},
+        {"gradientExponent", SkyClampFinite(sky.gradientExponent, 0.05f, 8.0f, 0.6f)},
         {"sunEnabled", sky.sunEnabled},
-        {"sunSizeDegrees", FiniteOrZero(sky.sunSizeDegrees)},
-        {"sunIntensity", FiniteOrZero(sky.sunIntensity)},
+        {"sunSizeDegrees", SkyClampFinite(sky.sunSizeDegrees, 0.1f, 30.0f, 1.5f)},
+        {"sunIntensity", SkyClampFinite(sky.sunIntensity, 0.0f, 10.0f, 1.0f)},
     };
     root["postProcess"] = {
-        {"enabled", postProcess.enabled},
-        {"exposure", FiniteOrZero(postProcess.exposure)},
-        {"tonemapping", postProcess.tonemapping},
-        {"bloomEnabled", postProcess.bloomEnabled},
-        {"bloomThreshold", FiniteOrZero(postProcess.bloomThreshold)},
-        {"bloomIntensity", FiniteOrZero(postProcess.bloomIntensity)},
+        {"enabled", clampedPost.enabled},
+        {"exposure", clampedPost.exposure},
+        {"tonemapping", clampedPost.tonemapping},
+        {"bloomEnabled", clampedPost.bloomEnabled},
+        {"bloomThreshold", clampedPost.bloomThreshold},
+        {"bloomIntensity", clampedPost.bloomIntensity},
     };
     root["ibl"] = {
-        {"enabled", ibl.enabled},
-        {"intensity", FiniteOrZero(ibl.intensity)},
+        {"enabled", clampedIbl.enabled},
+        {"intensity", clampedIbl.intensity},
+    };
+    root["fog"] = {
+        {"enabled", clampedFog.enabled},
+        {"mode", static_cast<int>(clampedFog.mode)},
+        {"startDistance", clampedFog.startDistance},
+        {"endDistance", clampedFog.endDistance},
+        {"density", clampedFog.density},
+        {"followHorizonColor", clampedFog.followHorizonColor},
+        {"color", ColorToJson(clampedFog.color)},
     };
     root["entities"] = Json::array();
 
@@ -2564,6 +2626,18 @@ bool Scene::Deserialize(const std::string& jsonText) {
         Core::LogError("Scene deserialize failed: invalid JSON");
         return false;
     }
+    // 対応範囲外のバージョン（現行形式より新しいもの）は、誤って読んで
+    // 保存時に未知キーを落とすより失敗として扱う。version が無い旧形式は
+    // そのまま読む（キー有無で移行する従来方式）。
+    if (root.contains("version")) {
+        const Json& version = root["version"];
+        const double versionValue = version.is_number() ? version.get<double>() : 0.0;
+        if (!version.is_number() || !std::isfinite(versionValue) ||
+            versionValue > static_cast<double>(kSceneFormatVersion)) {
+            Core::LogError("Scene deserialize failed: unsupported version");
+            return false;
+        }
+    }
 
     // 読み込みに失敗しても現在のシーンを壊さないよう、まず一時領域へ組み立てる。
     // 型の合わない値などは json ライブラリが例外を投げるため、捕捉して失敗として扱う。
@@ -2753,6 +2827,21 @@ bool Scene::Deserialize(const std::string& jsonText) {
             const Json& iblJson = root["ibl"];
             ibl.enabled = BoolFromJson(iblJson, "enabled", true);
             ibl.intensity = std::clamp(FloatFromJson(iblJson, "intensity", 1.0f), 0.0f, 4.0f);
+        }
+        // 距離フォグ（v23以降。旧形式は無効＝従来の見た目を保つ）。
+        fog = FogSettings{};
+        if (root.contains("fog") && root["fog"].is_object()) {
+            const Json& fogJson = root["fog"];
+            fog.enabled = BoolFromJson(fogJson, "enabled", false);
+            fog.mode = IntFromJson(fogJson, "mode", 0) == 1 ? FogMode::Exponential
+                                                             : FogMode::Linear;
+            fog.startDistance = FloatFromJson(fogJson, "startDistance", fog.startDistance);
+            fog.endDistance = FloatFromJson(fogJson, "endDistance", fog.endDistance);
+            fog.density = FloatFromJson(fogJson, "density", fog.density);
+            fog.followHorizonColor = BoolFromJson(fogJson, "followHorizonColor", true);
+            fog.color = ColorFromJson(fogJson.value("color", Json()), fog.color);
+            // 開始>終了や範囲外の値でも壊れないよう、有限な範囲へ丸める。
+            ClampFogSettings(fog);
         }
         // 次のID候補は最大IDの次にする。最大値そのものがある場合は
         // 1へ戻し、AllocateId が使用中IDを飛ばして発行する。

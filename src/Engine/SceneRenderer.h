@@ -17,6 +17,7 @@
 #include "../Graphics/Texture.h"
 #include "AnimationSystem.h"
 #include "Camera.h"
+#include "FogMath.h"
 #include "Font.h"
 #include "IblMath.h"
 #include "MeshStatsInfo.h"
@@ -203,10 +204,17 @@ private:
         // 発光（emissive）。rgb: 発光色（リニア変換済み）×強さ、w: 発光テクスチャ有効
         Core::Color emissiveParams{0.0f, 0.0f, 0.0f, 0.0f};       // サブメッシュ側（モデル）
         Core::Color entityEmissiveParams{0.0f, 0.0f, 0.0f, 0.0f}; // エンティティ側
+        // 距離フォグ。rgb: フォグ色（リニア）、w: フォグ有効（1で有効）
+        Core::Color fogColor{0.0f, 0.0f, 0.0f, 0.0f};
+        // x: 開始距離、y: 終了距離、z: 密度、w: 方式（0: 線形、1: 指数）
+        Core::Color fogParams{0.0f, 0.0f, 0.0f, 0.0f};
     };
     // スキニング入力をシェーダへ渡す（定数とStructuredBufferのバインド）。
     void BindSkinning(const Mesh& mesh, const SkinningData* skinning,
                       SceneConstants& constants);
+    // 現在のフォグ設定をシェーダ定数へ写す。apply が false の場合は
+    // 有効フラグを落とす（グリッド・枠などのエディタ表示用）。
+    void FillFogConstants(Core::Color& fogColor, Core::Color& fogParams, bool apply) const;
 
     // ドローコールの分類（統計表示用）。
     enum class DrawCallKind {
@@ -282,11 +290,16 @@ private:
     // 用意する。指紋が前回と同じなら作り直さない。生成・アップロードに
     // 失敗した指紋では再試行せず false を返す（従来の半球環境光で描く）。
     bool EnsureEnvironmentMaps(const Scene& scene);
-    // CPUで生成したキューブマップをGPUテクスチャへ送る。
-    // テクスチャが未作成なら作る。失敗時は false。
-    bool UploadCubeMap(const CubeMapData& cube,
-                       Microsoft::WRL::ComPtr<ID3D11Texture2D>& texture,
-                       Microsoft::WRL::ComPtr<ID3D11ShaderResourceView>& view);
+    // 環境キューブマップ用テクスチャとビューを用意する（未作成なら作る）。
+    // アップロード前に両マップ分を確保し終えるために分離してある。
+    // 失敗時は false。
+    bool EnsureCubeTexture(std::uint32_t baseSize, std::uint32_t mipLevels,
+                           Microsoft::WRL::ComPtr<ID3D11Texture2D>& texture,
+                           Microsoft::WRL::ComPtr<ID3D11ShaderResourceView>& view);
+    // 準備済みの half データをGPUテクスチャへ送る。確保を伴わないため
+    // 失敗経路を持たない（両マップ分の確保が済んだ後に呼ぶこと）。
+    void UploadPreparedCubeMap(const CubeHalfUploadData& data,
+                               ID3D11Texture2D* texture, std::uint32_t mipLevels);
     // ポストプロセス用のHDRターゲットとブルーム段を指定条件で用意する。
     // 条件が前回と同じなら作り直さない。作成に失敗した条件では再試行せず
     // false を返す（呼び出し側は従来経路で描く）。
@@ -451,10 +464,17 @@ private:
     Microsoft::WRL::ComPtr<ID3D11SamplerState> m_iblSamplerState; // リニア・クランプ
     IblFingerprint m_envFingerprint;        // 生成済み環境マップの指紋
     IblFingerprint m_envFailedFingerprint;  // 生成に失敗した指紋（再試行防止）
+    IblRegenerationGate m_envRegenerationGate; // ドラッグ中の再生成先送り
+    RetryCooldown m_envRetryCooldown;       // 生成失敗後の再試行間隔
     bool m_envMapsReady = false;            // 環境マップが使えるか
     bool m_envFailed = false;               // 失敗指紋が記録されているか
     bool m_iblActive = false;               // 今フレームIBLの環境光を使うか
     float m_iblIntensity = 1.0f;            // 今フレームのIBLの強さ（丸め済み）
+
+    // 距離フォグ用（Render() がシーン設定から解決する現在値）。
+    FogSettings m_fogSettings;          // 丸め済みのフォグ設定
+    Core::Vec3 m_fogColorLinear{};      // 解決済みのフォグ色（リニア）
+    bool m_fogActive = false;           // 今フレームフォグを掛けるか
 
     // ポストプロセス用（HDR描画先・解決先・深度と、ブルームの縮小段）。
     // サイズとサンプル数が変わったときだけ作り直す。
@@ -495,9 +515,11 @@ private:
     PostTargetSet m_postTargetSets[2];
     int m_activePostTargetSet = 0; // 現在の描画で使う組
     // 作成に失敗した条件の記録（同じ条件では再試行とログ連発を防ぐ）。
+    // クールダウン経過後は再試行する（一時的な確保失敗で恒久無効化しない）。
     std::uint32_t m_postFailedWidth = 0;
     std::uint32_t m_postFailedHeight = 0;
     int m_postFailedSamples = 0;
+    RetryCooldown m_postRetryCooldown;
 };
 
 } // namespace MuDX::Engine
