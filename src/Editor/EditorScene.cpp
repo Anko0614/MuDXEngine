@@ -562,6 +562,30 @@ void DrawKindBadge(ImDrawList* drawList, AssetKind kind, ImVec2 boxMin, float bo
     drawList->AddRect(boxMin, boxMax, IM_COL32(90, 95, 110, 255), 3.0f);
 }
 
+// フォルダアイコンを正方形の枠へ描く（外部画像は使わず描画リストで描く）。
+void DrawFolderIcon(ImDrawList* drawList, ImVec2 boxMin, float boxSize) {
+    const ImVec2 boxMax{boxMin.x + boxSize, boxMin.y + boxSize};
+    drawList->AddRectFilled(boxMin, boxMax, IM_COL32(24, 26, 32, 255), 3.0f);
+
+    const float width = boxSize * 0.84f;
+    const float height = boxSize * 0.60f;
+    const float x = boxMin.x + (boxSize - width) * 0.5f;
+    const float y = boxMin.y + boxSize * 0.24f;
+    const ImU32 backColor = IM_COL32(196, 144, 52, 255);
+    const ImU32 frontColor = IM_COL32(232, 178, 84, 255);
+    const ImU32 outlineColor = IM_COL32(120, 86, 30, 255);
+    // 背面のタブ（左上の出っ張り）。
+    drawList->AddRectFilled({x, y - height * 0.16f}, {x + width * 0.44f, y + height * 0.12f},
+                            backColor, 3.0f);
+    // 前面の本体。
+    drawList->AddRectFilled({x, y}, {x + width, y + height}, frontColor, 4.0f);
+    drawList->AddRect({x, y}, {x + width, y + height}, outlineColor, 4.0f);
+    // 前面の上部に薄い線を入れて、開口部らしく見せる。
+    drawList->AddLine({x + 3.0f, y + height * 0.22f}, {x + width - 3.0f, y + height * 0.22f},
+                      outlineColor, 1.0f);
+    drawList->AddRect(boxMin, boxMax, IM_COL32(90, 95, 110, 255), 3.0f);
+}
+
 } // namespace
 
 EditorScene::~EditorScene() {
@@ -2139,6 +2163,7 @@ void EditorScene::NewProject() {
     m_engine->GetGraphics().SetMsaaSamples(settings.msaaSamples);
     // 新しいプロジェクトに前プロジェクトの復旧候補を持ち越さない。
     m_recoveryCandidates.clear();
+    m_assetGridFolder = "assets"; // グリッド表示は assets ルートから始める
 
     // 開始シーンとして既定シーンを作って保存する。
     NewScene();
@@ -2186,6 +2211,7 @@ void EditorScene::OpenProjectFile(const std::wstring& path) {
     // （走査は開始シーンを開いた後に行うため、先に消しておく）。
     m_recoveryCandidates.clear();
     m_recoveryPopupRequested = false;
+    m_assetGridFolder = "assets"; // グリッド表示は assets ルートから始める
     RefreshAssetBaseDirectory();
     Core::LogInfo("Editor: project opened");
     // 開くことに成功したプロジェクトを最近使った一覧へ記録する
@@ -5024,24 +5050,34 @@ void EditorScene::DrawProjectPanel() {
     } else {
         ImGui::TextDisabled("Assets (%d / %d)", shownCount, totalCount);
     }
-    if (totalCount == 0 && m_assetTree.children.empty()) {
-        ImGui::TextDisabled("No assets yet. Import a texture or OBJ model.");
-    } else if (shownCount == 0 && filteredTree.children.empty()) {
+    if (!searchText.empty() && shownCount == 0 && filteredTree.children.empty()) {
         ImGui::TextDisabled("No assets match the search.");
     } else if (m_assetViewMode == AssetViewMode::Grid) {
-        DrawAssetGridNode(filteredTree);
+        DrawAssetGridBrowser(!searchText.empty());
+    } else if (totalCount == 0 && m_assetTree.children.empty()) {
+        ImGui::TextDisabled("No assets yet. Import a texture or OBJ model.");
     } else {
         for (const AssetTreeNode& child : filteredTree.children) {
             DrawAssetTreeNode(child, !searchText.empty());
         }
     }
 
-    // パネル背景: assets ルートへのドロップ先と新規フォルダ作成の受け皿。
+    // パネル背景: ドロップ先と新規フォルダ作成の受け皿。
+    // グリッド表示では現在フォルダ、リスト表示では assets ルートが対象になる。
+    if (m_assetViewMode == AssetViewMode::Grid) {
+        // 検索で一致が無い等、ブラウザを描かなかった場合でも現在フォルダを
+        // 実在するフォルダへ寄せておく。
+        m_assetGridFolder = ResolveAssetGridFolder(m_assetTree, m_assetGridFolder);
+    }
     {
         const ImVec2 avail = ImGui::GetContentRegionAvail();
         ImGui::InvisibleButton("##AssetPanelBackground",
                                {avail.x, std::max(avail.y - 2.0f, 24.0f)});
-        HandleAssetsRootInteraction("AssetPanelBackground");
+        if (m_assetViewMode == AssetViewMode::Grid) {
+            HandleAssetGridBackgroundInteraction(m_assetGridFolder);
+        } else {
+            HandleAssetsRootInteraction("AssetPanelBackground");
+        }
     }
 
     // 描画中に集めた適用要求を、描画後に実行する。
@@ -5408,6 +5444,12 @@ void EditorScene::ApplyAssetOperationResult(const AssetOperationResult& result) 
             RemapAssetPath(mapping, remapped);
             m_selectedAssetPath = remapped;
         }
+        // グリッド表示の現在フォルダも追随させる（改名・移動先へ入り直す）。
+        if (AssetPathMatchesMapping(mapping, m_assetGridFolder)) {
+            std::string remapped = m_assetGridFolder;
+            RemapAssetPath(mapping, remapped);
+            m_assetGridFolder = remapped;
+        }
     }
 
     if (mapping.isDelete) {
@@ -5489,12 +5531,10 @@ void EditorScene::DrawAssetRowThumbnail(const AssetTreeNode& node, float size) {
     ImGui::Dummy({size, size});
 }
 
-void EditorScene::DrawAssetGridNode(const AssetTreeNode& node) {
-    // フォルダごとの節（見出し＋その直下のファイル）に分けて描く。
-    // ツリー順（フォルダ優先）のまま再帰描画すると、親フォルダ直下の
-    // ファイルが最後のサブフォルダ見出しの下に出てしまうため。
-    std::vector<AssetGridSection> sections;
-    CollectAssetGridSections(node, sections);
+void EditorScene::DrawAssetGridBrowser(bool searching) {
+    // 現在フォルダを実在するフォルダへ解決する（削除・改名・外部変更への追随）。
+    m_assetGridFolder = ResolveAssetGridFolder(m_assetTree, m_assetGridFolder);
+    DrawAssetBreadcrumb();
 
     const float imageBoxSize = m_thumbnailSize;
     const float tileWidth = imageBoxSize + 12.0f;
@@ -5503,70 +5543,169 @@ void EditorScene::DrawAssetGridNode(const AssetTreeNode& node) {
     const int columns =
         Core::ComputeThumbnailGridColumns(ImGui::GetContentRegionAvail().x, tileWidth, spacing);
 
-    for (const AssetGridSection& section : sections) {
-        // フォルダ見出し（パス）。見出し文が重なってもIDが衝突しないよう節ごとに分ける。
-        // SeparatorText はIDを持たないため、直後に BeginDragDropSource を呼ぶと
-        // Debugビルドで IM_ASSERT(0) に当たる。ID付きの不可視ボタンで見出し行を
-        // 作り、SeparatorText と同じ見た目を描画リストで描く。
-        ImGui::PushID(section.folderPath.c_str());
-        {
-            const ImGuiStyle& style = ImGui::GetStyle();
-            const ImVec2 padding = style.SeparatorTextPadding;
-            const float headerHeight =
-                std::max(ImGui::GetTextLineHeight() + padding.y * 2.0f,
-                         style.SeparatorTextBorderSize);
-            ImGui::InvisibleButton("##AssetFolderHeader",
-                                   {ImGui::GetContentRegionAvail().x, headerHeight});
-            const ImVec2 headerMin = ImGui::GetItemRectMin();
-            const ImVec2 headerMax = ImGui::GetItemRectMax();
-            ImDrawList* drawList = ImGui::GetWindowDrawList();
-            if (ImGui::IsItemHovered()) {
-                drawList->AddRectFilled(headerMin, headerMax,
-                                        ImGui::GetColorU32(ImGuiCol_HeaderHovered), 2.0f);
-            }
-            const std::string label = TruncateTextToWidth(
-                section.folderPath, headerMax.x - headerMin.x - padding.x * 2.0f);
-            const ImVec2 labelSize = ImGui::CalcTextSize(label.c_str());
-            const ImVec2 labelPos{headerMin.x + padding.x,
-                                  headerMin.y + (headerHeight - labelSize.y) * 0.5f};
-            const float lineY = std::trunc((headerMin.y + headerMax.y) * 0.5f) + 1.0f;
-            const ImU32 lineColor = ImGui::GetColorU32(ImGuiCol_Separator);
-            const float lineLeftEnd = labelPos.x - style.ItemSpacing.x;
-            const float lineRightStart = labelPos.x + labelSize.x + style.ItemSpacing.x;
-            if (lineLeftEnd > headerMin.x) {
-                drawList->AddLineH(headerMin.x, lineLeftEnd, lineY, lineColor,
-                                   style.SeparatorTextBorderSize,
-                                   ImDrawFlags_StrokeCenterBiased);
-            }
-            if (headerMax.x > lineRightStart) {
-                drawList->AddLineH(lineRightStart, headerMax.x, lineY, lineColor,
-                                   style.SeparatorTextBorderSize,
-                                   ImDrawFlags_StrokeCenterBiased);
-            }
-            drawList->AddText(labelPos, ImGui::GetColorU32(ImGuiCol_Text), label.c_str());
+    // 検索中は現在フォルダに限らず全体の一致一覧、通常は現在フォルダの中身。
+    AssetFolderEntries entries;
+    if (searching) {
+        entries = CollectAssetSearchEntries(m_assetTree, std::string(m_assetSearchBuffer));
+        ImGui::TextDisabled("Search results (%d)",
+                            static_cast<int>(entries.folders.size() + entries.files.size()));
+    } else {
+        entries = CollectAssetFolderEntries(m_assetTree, m_assetGridFolder);
+    }
+    if (entries.folders.empty() && entries.files.empty()) {
+        ImGui::TextDisabled(searching ? "No assets match the search."
+                                      : "This folder is empty.");
+        return;
+    }
+
+    // フォルダを先に、次にファイルを並べる。
+    int column = 0;
+    const auto placeTile = [&column, columns, spacing](auto&& drawTile) {
+        if (column > 0) {
+            ImGui::SameLine(0.0f, spacing);
         }
-        if (section.folder != nullptr) {
-            HandleAssetFolderInteraction(*section.folder);
-        } else {
-            HandleAssetsRootInteraction("AssetGridRootHeader");
+        drawTile();
+        ++column;
+        if (column >= columns) {
+            column = 0;
         }
-        ImGui::PopID();
-        int column = 0;
-        for (const AssetTreeNode* file : section.files) {
-            if (column > 0) {
-                ImGui::SameLine(0.0f, spacing);
-            }
-            DrawAssetTile(*file, tileWidth, tileHeight, imageBoxSize);
-            ++column;
-            if (column >= columns) {
-                column = 0;
-            }
-        }
+    };
+    for (const AssetTreeNode* folder : entries.folders) {
+        placeTile([this, folder, tileWidth, tileHeight, imageBoxSize]() {
+            DrawAssetFolderTile(*folder, tileWidth, tileHeight, imageBoxSize);
+        });
+    }
+    for (const AssetTreeNode* file : entries.files) {
+        placeTile([this, file, tileWidth, tileHeight, imageBoxSize, searching]() {
+            DrawAssetTile(*file, tileWidth, tileHeight, imageBoxSize, searching);
+        });
     }
 }
 
+void EditorScene::DrawAssetBreadcrumb() {
+    const std::vector<AssetBreadcrumbSegment> segments =
+        AssetBreadcrumbSegments(m_assetGridFolder);
+    for (std::size_t i = 0; i < segments.size(); ++i) {
+        if (i > 0) {
+            ImGui::SameLine();
+            ImGui::TextDisabled(">");
+            ImGui::SameLine();
+        }
+        ImGui::PushID(segments[i].path.c_str());
+        const bool isCurrent = i + 1 == segments.size();
+        if (isCurrent) {
+            // 現在のフォルダは押された状態の色で示す（無効化すると
+            // ドロップ先として使えなくなるため色だけ変える）。
+            ImGui::PushStyleColor(ImGuiCol_Button,
+                                  ImGui::GetStyleColorVec4(ImGuiCol_ButtonActive));
+        }
+        if (ImGui::SmallButton(segments[i].name.c_str())) {
+            m_assetGridFolder = segments[i].path;
+        }
+        if (isCurrent) {
+            ImGui::PopStyleColor();
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("%s", segments[i].path.c_str());
+        }
+        // 区間へのドロップで、そのフォルダへ移動できる（上位への移動手段）。
+        if (!m_playing && ImGui::BeginDragDropTarget()) {
+            if (const ImGuiPayload* payload = ImGui::AcceptDragDropPayload("MUDX_ASSET")) {
+                RequestAssetMove(m_assetOpUi, static_cast<const char*>(payload->Data), false,
+                                 segments[i].path);
+            }
+            if (const ImGuiPayload* payload =
+                    ImGui::AcceptDragDropPayload("MUDX_ASSET_FOLDER")) {
+                RequestAssetMove(m_assetOpUi, static_cast<const char*>(payload->Data), true,
+                                 segments[i].path);
+            }
+            ImGui::EndDragDropTarget();
+        }
+        if (ImGui::BeginPopupContextItem("BreadcrumbContext")) {
+            if (IsSamePrefabPath(segments[i].path, "assets")) {
+                if (ImGui::MenuItem("New Folder", nullptr, false, !m_playing)) {
+                    RequestCreateFolder(m_assetOpUi, "assets");
+                }
+            } else {
+                DrawAssetOperationMenuItems(segments[i].path, true);
+            }
+            ImGui::EndPopup();
+        }
+        ImGui::PopID();
+    }
+    ImGui::Separator();
+}
+
+void EditorScene::DrawAssetFolderTile(const AssetTreeNode& node, float tileWidth,
+                                      float tileHeight, float imageBoxSize) {
+    ImGui::PushID(node.path.c_str());
+    const bool selected = node.path == m_selectedAssetPath;
+    if (ImGui::InvisibleButton("##AssetFolderTile", {tileWidth, tileHeight})) {
+        m_selectedAssetPath = node.path;
+    }
+    const ImVec2 tileMin = ImGui::GetItemRectMin();
+    const ImVec2 tileMax = ImGui::GetItemRectMax();
+    const bool hovered = ImGui::IsItemHovered();
+    if (hovered) {
+        ImGui::SetTooltip("%s\nFolder", node.path.c_str());
+        if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+            // フォルダへ入る。検索中に入った場合はフォルダ表示へ戻す。
+            m_assetGridFolder = node.path;
+            m_assetSearchBuffer[0] = '\0';
+        }
+    }
+
+    ImDrawList* drawList = ImGui::GetWindowDrawList();
+    const ImU32 background = selected ? IM_COL32(38, 74, 120, 255)
+                                      : (hovered ? IM_COL32(48, 52, 62, 255)
+                                                 : IM_COL32(32, 35, 42, 255));
+    drawList->AddRectFilled(tileMin, tileMax, background, 4.0f);
+    drawList->AddRect(tileMin, tileMax, IM_COL32(80, 86, 100, 255), 4.0f);
+
+    const ImVec2 imageMin{tileMin.x + (tileWidth - imageBoxSize) * 0.5f, tileMin.y + 6.0f};
+    DrawFolderIcon(drawList, imageMin, imageBoxSize);
+
+    const float textY = imageMin.y + imageBoxSize + 4.0f;
+    const std::string displayName = TruncateTextToWidth(node.name, tileWidth - 8.0f);
+    const ImVec2 nameSize = ImGui::CalcTextSize(displayName.c_str());
+    drawList->AddText({tileMin.x + (tileWidth - nameSize.x) * 0.5f, textY},
+                      IM_COL32(230, 233, 240, 255), displayName.c_str());
+    const std::string countText =
+        std::to_string(CountAssetFiles(node)) + " file(s)";
+    const ImVec2 countSize = ImGui::CalcTextSize(countText.c_str());
+    drawList->AddText({tileMin.x + (tileWidth - countSize.x) * 0.5f,
+                       textY + ImGui::GetTextLineHeight()},
+                      IM_COL32(160, 165, 180, 255), countText.c_str());
+
+    HandleAssetFolderInteraction(node);
+    ImGui::PopID();
+}
+
+void EditorScene::HandleAssetGridBackgroundInteraction(const std::string& folderPath) {
+    // 現在フォルダへのドロップ受け付け（このフォルダへ移動する）。
+    if (!m_playing && ImGui::BeginDragDropTarget()) {
+        if (const ImGuiPayload* payload = ImGui::AcceptDragDropPayload("MUDX_ASSET")) {
+            RequestAssetMove(m_assetOpUi, static_cast<const char*>(payload->Data), false,
+                             folderPath);
+        }
+        if (const ImGuiPayload* payload = ImGui::AcceptDragDropPayload("MUDX_ASSET_FOLDER")) {
+            RequestAssetMove(m_assetOpUi, static_cast<const char*>(payload->Data), true,
+                             folderPath);
+        }
+        ImGui::EndDragDropTarget();
+    }
+    ImGui::PushID("AssetGridBackground");
+    if (ImGui::BeginPopupContextItem("AssetGridBackgroundContext")) {
+        if (ImGui::MenuItem("New Folder", nullptr, false, !m_playing)) {
+            RequestCreateFolder(m_assetOpUi, folderPath);
+        }
+        ImGui::EndPopup();
+    }
+    ImGui::PopID();
+}
+
 void EditorScene::DrawAssetTile(const AssetTreeNode& node, float tileWidth, float tileHeight,
-                                float imageBoxSize) {
+                                float imageBoxSize, bool showPath) {
     ImGui::PushID(node.path.c_str());
     const bool selected = node.path == m_selectedAssetPath;
     if (ImGui::InvisibleButton("##AssetTile", {tileWidth, tileHeight})) {
@@ -5604,11 +5743,21 @@ void EditorScene::DrawAssetTile(const AssetTreeNode& node, float tileWidth, floa
     const ImVec2 nameSize = ImGui::CalcTextSize(displayName.c_str());
     drawList->AddText({tileMin.x + (tileWidth - nameSize.x) * 0.5f, textY},
                       IM_COL32(230, 233, 240, 255), displayName.c_str());
-    const char* kindLabel = AssetKindLabel(node.kind);
-    const ImVec2 kindSize = ImGui::CalcTextSize(kindLabel);
-    drawList->AddText({tileMin.x + (tileWidth - kindSize.x) * 0.5f,
-                       textY + ImGui::GetTextLineHeight()},
-                      ImGui::GetColorU32(AssetKindColor(node.kind)), kindLabel);
+    if (showPath) {
+        // 検索中は、どのフォルダのアセットか分かるよう親フォルダのパスを出す。
+        const std::string parentPath =
+            TruncateTextToWidth(AssetParentPath(node.path), tileWidth - 8.0f);
+        const ImVec2 pathSize = ImGui::CalcTextSize(parentPath.c_str());
+        drawList->AddText({tileMin.x + (tileWidth - pathSize.x) * 0.5f,
+                           textY + ImGui::GetTextLineHeight()},
+                          IM_COL32(160, 165, 180, 255), parentPath.c_str());
+    } else {
+        const char* kindLabel = AssetKindLabel(node.kind);
+        const ImVec2 kindSize = ImGui::CalcTextSize(kindLabel);
+        drawList->AddText({tileMin.x + (tileWidth - kindSize.x) * 0.5f,
+                           textY + ImGui::GetTextLineHeight()},
+                          ImGui::GetColorU32(AssetKindColor(node.kind)), kindLabel);
+    }
 
     HandleAssetItemInteraction(node);
     ImGui::PopID();

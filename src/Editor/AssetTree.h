@@ -482,6 +482,140 @@ inline void CollectAssetGridSections(const AssetTreeNode& node,
     }
 }
 
+// フォルダパスでツリー内のフォルダノードを探す（大文字小文字・区切りの
+// 違いを吸収する）。見つからなければ nullptr。
+inline const AssetTreeNode* FindAssetFolderNode(const AssetTreeNode& tree,
+                                                const std::string& folderPath) {
+    for (const AssetTreeNode& child : tree.children) {
+        if (!child.isFolder) {
+            continue;
+        }
+        if (IsSamePrefabPath(child.path, folderPath)) {
+            return &child;
+        }
+        if (const AssetTreeNode* found = FindAssetFolderNode(child, folderPath)) {
+            return found;
+        }
+    }
+    return nullptr;
+}
+
+// グリッド表示の現在フォルダを、実在するフォルダへ解決する。
+// 消えた・改名されたフォルダは存在する上位フォルダへ戻し、
+// 最終的には assets ルートにする（壊れた表示にしないため）。
+// assets ルート自体は、ツリーにノードが無くても（空の assets フォルダ）
+// 有効な現在フォルダとして扱う。
+inline std::string ResolveAssetGridFolder(const AssetTreeNode& tree,
+                                          const std::string& folderPath) {
+    std::string current;
+    if (!NormalizeProjectRelativePath(folderPath, current)) {
+        return "assets";
+    }
+    while (true) {
+        if (IsSamePrefabPath(current, "assets")) {
+            return "assets";
+        }
+        if (const AssetTreeNode* node = FindAssetFolderNode(tree, current)) {
+            return node->path; // 実在する表記へ寄せる
+        }
+        const std::size_t separator = current.find_last_of('/');
+        if (separator == std::string::npos) {
+            return "assets";
+        }
+        current = current.substr(0, separator);
+    }
+}
+
+// フォルダ1件分の中身（フォルダ優先の表示順）。
+struct AssetFolderEntries {
+    std::vector<const AssetTreeNode*> folders;
+    std::vector<const AssetTreeNode*> files;
+};
+
+// 指定フォルダ直下のフォルダとファイルを集める（ツリーの表示順を保つ）。
+inline AssetFolderEntries CollectAssetFolderEntries(const AssetTreeNode& tree,
+                                                    const std::string& folderPath) {
+    AssetFolderEntries entries;
+    const AssetTreeNode* folder = FindAssetFolderNode(tree, folderPath);
+    if (folder == nullptr) {
+        return entries;
+    }
+    for (const AssetTreeNode& child : folder->children) {
+        if (child.isFolder) {
+            entries.folders.push_back(&child);
+        } else {
+            entries.files.push_back(&child);
+        }
+    }
+    return entries;
+}
+
+// 検索中の一覧を集める（現在のフォルダに限らずツリー全体から）。
+// フォルダは自身のパスが一致するものだけを含み（assets ルートは除く）、
+// ファイルはパスが一致するものを含む。
+inline void CollectAssetSearchEntriesRecursive(const AssetTreeNode& node,
+                                               const std::string& filter,
+                                               AssetFolderEntries& entries) {
+    for (const AssetTreeNode& child : node.children) {
+        if (child.isFolder) {
+            if (!IsSamePrefabPath(child.path, "assets") &&
+                MatchesAssetFilter(child.path, filter)) {
+                entries.folders.push_back(&child);
+            }
+            CollectAssetSearchEntriesRecursive(child, filter, entries);
+        } else if (MatchesAssetFilter(child.path, filter)) {
+            entries.files.push_back(&child);
+        }
+    }
+}
+
+inline AssetFolderEntries CollectAssetSearchEntries(const AssetTreeNode& tree,
+                                                    const std::string& filter) {
+    AssetFolderEntries entries;
+    if (!filter.empty()) {
+        CollectAssetSearchEntriesRecursive(tree, filter, entries);
+    }
+    return entries;
+}
+
+// パンくずの1区間（表示名と、そのフォルダのパス）。
+struct AssetBreadcrumbSegment {
+    std::string name;
+    std::string path;
+};
+
+// フォルダパスからパンくずの区間を作る（assets > models > ...）。
+inline std::vector<AssetBreadcrumbSegment> AssetBreadcrumbSegments(
+    const std::string& folderPath) {
+    std::string normalized;
+    if (!NormalizeProjectRelativePath(folderPath, normalized)) {
+        normalized = "assets";
+    }
+    std::vector<AssetBreadcrumbSegment> segments;
+    std::string accumulated;
+    std::size_t start = 0;
+    while (start <= normalized.size()) {
+        const std::size_t separator = normalized.find('/', start);
+        const std::string part = normalized.substr(
+            start, separator == std::string::npos ? std::string::npos : separator - start);
+        if (!part.empty()) {
+            if (!accumulated.empty()) {
+                accumulated.push_back('/');
+            }
+            accumulated += part;
+            segments.push_back({part, accumulated});
+        }
+        if (separator == std::string::npos) {
+            break;
+        }
+        start = separator + 1;
+    }
+    if (segments.empty()) {
+        segments.push_back({"assets", "assets"});
+    }
+    return segments;
+}
+
 // ツリー内のファイル数を数える。
 inline std::size_t CountAssetFiles(const AssetTreeNode& node) {
     std::size_t count = 0;

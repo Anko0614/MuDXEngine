@@ -125,11 +125,23 @@ private:
     void DrawProjectPanel();
     // アセットツリーのノードを描く（forceOpen は検索中などにフォルダを強制展開する）。
     void DrawAssetTreeNode(const AssetTreeNode& node, bool forceOpen);
-    // グリッド表示: フォルダごとにタイルを並べる。
-    void DrawAssetGridNode(const AssetTreeNode& node);
+    // グリッド表示: 現在フォルダの中身を、フォルダアイコンとファイルの
+    // タイルで並べる（検索中は全体の一致一覧）。パンくずもここで描く。
+    void DrawAssetGridBrowser(bool searching);
+    // グリッド表示のパンくず（assets > models 等）を描く。
+    // クリックで移動し、区間へのドロップでそのフォルダへ移動できる。
+    void DrawAssetBreadcrumb();
+    // グリッド表示のフォルダタイル1件（フォルダアイコン＋フォルダ名）を描く。
+    // ダブルクリックでそのフォルダへ入る。
+    void DrawAssetFolderTile(const AssetTreeNode& node, float tileWidth, float tileHeight,
+                             float imageBoxSize);
     // グリッド表示のタイル1件（サムネイル＋ファイル名）を描く。
+    // showPath の場合は種類ラベルの代わりに親フォルダのパスを表示する（検索中用）。
     void DrawAssetTile(const AssetTreeNode& node, float tileWidth, float tileHeight,
-                       float imageBoxSize);
+                       float imageBoxSize, bool showPath);
+    // グリッド表示のパネル背景への操作（現在フォルダへのドロップ受け付けと
+    // 新規フォルダ作成）。呼び出し直前に描いたアイテムに対して行う。
+    void HandleAssetGridBackgroundInteraction(const std::string& folderPath);
     // ファイル行の左端に小さなサムネイル（または種類バッジ）を描く。
     void DrawAssetRowThumbnail(const AssetTreeNode& node, float size);
     // アセット1件分の共通操作（選択・ダブルクリック・ドラッグ・右クリック）を処理する。
@@ -660,6 +672,8 @@ private:
     };
     AssetViewMode m_assetViewMode = AssetViewMode::Grid;
     float m_thumbnailSize = 72.0f; // グリッドの画像表示枠（ピクセル）
+    // グリッド表示で開いているフォルダ（プロジェクト基準の相対パス）。
+    std::string m_assetGridFolder = "assets";
     ThumbnailWorkQueue m_thumbnailQueue;
     // テクスチャサムネイルの非同期デコード（大きな画像で固まらないため）。
     Graphics::AsyncImageDecoder m_thumbnailDecoder;
