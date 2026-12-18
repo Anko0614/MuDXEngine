@@ -168,6 +168,7 @@
     <ClInclude Include="src\Editor\Autosave.h" />
     <ClInclude Include="src\Editor\SceneStats.h" />
     <ClInclude Include="src\Editor\UiInspector.h" />
+    <ClInclude Include="src\Editor\SkyInspector.h" />
     <ClInclude Include="src\Editor\EditorSettings.h" />
     <ClInclude Include="src\Editor\ViewportMath.h" />
     <ClInclude Include="src\Editor\ConsoleLog.h" />

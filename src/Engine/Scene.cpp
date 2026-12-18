@@ -1862,9 +1862,21 @@ Json EntityToJson(const Entity& entity) {
 
 std::string Scene::Serialize() const {
     Json root;
-    root["version"] = 18;
+    root["version"] = 19;
     root["name"] = name;
     root["uiReference"] = Vec2ToJson({uiReferenceWidth, uiReferenceHeight});
+    root["sky"] = {
+        {"enabled", sky.enabled},
+        {"useTexture", sky.useTexture},
+        {"texture", sky.texturePath},
+        {"zenithColor", ColorToJson(sky.zenithColor)},
+        {"horizonColor", ColorToJson(sky.horizonColor)},
+        {"groundColor", ColorToJson(sky.groundColor)},
+        {"gradientExponent", FiniteOrZero(sky.gradientExponent)},
+        {"sunEnabled", sky.sunEnabled},
+        {"sunSizeDegrees", FiniteOrZero(sky.sunSizeDegrees)},
+        {"sunIntensity", FiniteOrZero(sky.sunIntensity)},
+    };
     root["entities"] = Json::array();
 
     for (const Entity& entity : m_entities) {
@@ -2339,6 +2351,28 @@ bool Scene::Deserialize(const std::string& jsonText) {
             Vec2FromJson(root.value("uiReference", Json()), {1280.0f, 720.0f});
         uiReferenceWidth = std::clamp(uiReference.x, 16.0f, 16384.0f);
         uiReferenceHeight = std::clamp(uiReference.y, 16.0f, 16384.0f);
+        // スカイボックス（v19以降。旧形式は無効＝従来のクリア色表示）。
+        // 前のシーンの設定を引き継がないよう、既定値から読み直す。
+        sky = SkySettings{};
+        if (root.contains("sky") && root["sky"].is_object()) {
+            const Json& skyJson = root["sky"];
+            sky.enabled = BoolFromJson(skyJson, "enabled", false);
+            sky.useTexture = BoolFromJson(skyJson, "useTexture", false);
+            sky.texturePath = StringFromJson(skyJson, "texture", std::string{});
+            sky.zenithColor =
+                ColorFromJson(skyJson.value("zenithColor", Json()), sky.zenithColor);
+            sky.horizonColor =
+                ColorFromJson(skyJson.value("horizonColor", Json()), sky.horizonColor);
+            sky.groundColor =
+                ColorFromJson(skyJson.value("groundColor", Json()), sky.groundColor);
+            sky.gradientExponent =
+                std::clamp(FloatFromJson(skyJson, "gradientExponent", 0.6f), 0.05f, 8.0f);
+            sky.sunEnabled = BoolFromJson(skyJson, "sunEnabled", true);
+            sky.sunSizeDegrees =
+                std::clamp(FloatFromJson(skyJson, "sunSizeDegrees", 1.5f), 0.1f, 30.0f);
+            sky.sunIntensity =
+                std::clamp(FloatFromJson(skyJson, "sunIntensity", 1.0f), 0.0f, 10.0f);
+        }
         // 次のID候補は最大IDの次にする。最大値そのものがある場合は
         // 1へ戻し、AllocateId が使用中IDを飛ばして発行する。
         std::uint32_t maxId = 0;

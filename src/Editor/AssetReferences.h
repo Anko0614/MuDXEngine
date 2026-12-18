@@ -54,6 +54,7 @@ enum class AssetReferenceKind {
     Script,          // Script の .cs
     PrefabLink,      // プレハブインスタンスのリンク先
     StartScene,      // project.json の開始シーン
+    SkyTexture,      // スカイボックスのパノラマ画像（シーン共通設定）
 };
 
 // プレハブインスタンス経由の参照の経路1段分（外側から内側へ並ぶ）。
@@ -177,6 +178,18 @@ inline std::vector<AssetReferenceRecord> CollectSceneReferences(const Engine::Sc
     }
 
     std::vector<AssetReferenceRecord> records;
+    // スカイボックスのパノラマ画像はシーン共通設定からの参照（エンティティ無し）。
+    // クリック時はシーンを開くだけで選択はしない（ID 0 は選択対象外）。
+    if (!scene.sky.texturePath.empty()) {
+        AssetReferenceRecord record;
+        record.assetPath = scene.sky.texturePath;
+        record.kind = AssetReferenceKind::SkyTexture;
+        record.componentLabel = "Sky";
+        record.detailLabel = "Panorama";
+        record.entityName = "Scene";
+        record.entityId = 0;
+        records.push_back(std::move(record));
+    }
     for (const Engine::Entity& entity : scene.GetEntities()) {
         const std::vector<AssetReferenceInstanceStep> chain =
             assetref_detail::BuildInstanceChain(entity, byId, true);

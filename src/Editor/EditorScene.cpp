@@ -3,6 +3,7 @@
 #include "BuildAssetScan.h"
 #include "EditorSettings.h"
 #include "InspectorFields.h"
+#include "SkyInspector.h"
 #include "UiInspector.h"
 #include "ViewportMath.h"
 
@@ -5358,6 +5359,21 @@ void EditorScene::DrawInspectorPanel() {
     if (!entity) {
         ImGui::TextDisabled("No entity selected");
         ImGui::TextDisabled("Click an entity in the viewport or hierarchy.");
+        // シーン全体の設定（スカイボックス）。選択が無いときだけ出す。
+        // Play中も編集でき、変更はStopで破棄される（他の値編集と同じ扱い）。
+        ImGui::Separator();
+        ImGui::Text("Scene");
+        ImGui::TextDisabled("Sky (background)");
+        SkyInspectorCallbacks skyCallbacks;
+        skyCallbacks.pickTexture = [this]() {
+            const std::wstring path = ShowFileDialog(m_engine->GetWindow().GetHandle(),
+                                                     false, DialogKind::Texture, L"");
+            return path.empty() ? std::string{} : ImportAssetFile(path);
+        };
+        skyCallbacks.isTexturePath = [](const std::string& path) {
+            return IsTexturePath(path);
+        };
+        DrawSkyInspectorFields(m_scene.sky, skyCallbacks);
         ImGui::End();
         return;
     }

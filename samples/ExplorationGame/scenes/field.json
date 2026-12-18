@@ -2450,9 +2450,36 @@
     }
   ],
   "name": "Field",
+  "sky": {
+    "enabled": true,
+    "gradientExponent": 0.6,
+    "groundColor": [
+      0.36,
+      0.33,
+      0.3,
+      1.0
+    ],
+    "horizonColor": [
+      0.74,
+      0.83,
+      0.92,
+      1.0
+    ],
+    "sunEnabled": true,
+    "sunIntensity": 1.0,
+    "sunSizeDegrees": 1.5,
+    "texture": "",
+    "useTexture": false,
+    "zenithColor": [
+      0.22,
+      0.43,
+      0.85,
+      1.0
+    ]
+  },
   "uiReference": [
     1280.0,
     720.0
   ],
-  "version": 18
+  "version": 19
 }

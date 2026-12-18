@@ -22,6 +22,7 @@
 #include "ParticleSystem.h"
 #include "Scene.h"
 #include "ScreenUi.h"
+#include "SkyMath.h"
 #include "ShadowMapMath.h"
 
 namespace MuDX::Engine {
@@ -229,6 +230,9 @@ private:
     // パーティクル（ビルボード）を描く。スプライトの後に呼ぶ。
     void DrawParticles(const Scene& scene, const ParticleSystem& particles,
                        const Core::Mat4& view, const Core::Mat4& viewProjection);
+    // スカイボックス（空の背景）を最遠深度で描く。不透明メッシュの後、
+    // 半透明描画の前に呼ぶ。スカイ無効時は何もしない。
+    void DrawSky(const Scene& scene, const Core::Mat4& viewProjection);
     // 画面固定UIを画面空間で描く。シーン描画の後に呼ぶ。
     // screenUi が nullptr の場合はボタンの通常色で描く（編集プレビュー）。
     // selectedIds に含まれるUI要素には選択枠を重ねる。
@@ -268,6 +272,10 @@ private:
     Graphics::VertexShader m_spriteVertexShader;
     Graphics::PixelShader m_spritePixelShader;
     Graphics::ConstantBuffer m_spriteConstantBuffer;
+    // スカイボックス用（全画面三角形を最遠深度で描く）。
+    Graphics::VertexShader m_skyVertexShader;
+    Graphics::PixelShader m_skyPixelShader;
+    Graphics::ConstantBuffer m_skyConstantBuffer;
     Microsoft::WRL::ComPtr<ID3D11BlendState> m_spriteBlendState;
     Microsoft::WRL::ComPtr<ID3D11BlendState> m_additiveBlendState;
     Graphics::VertexBuffer m_particleVertexBuffer;
