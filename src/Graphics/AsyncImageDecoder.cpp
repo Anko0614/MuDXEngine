@@ -1,5 +1,6 @@
 #include "Texture.h"
 
+#include <algorithm>
 #include <utility>
 
 namespace MuDX::Graphics {
@@ -31,8 +32,11 @@ void AsyncImageDecoder::Request(const std::string& key, const std::wstring& path
         if (m_entries.find(key) != m_entries.end()) {
             return; // 依頼済み・完了済み・失敗済みは再依頼しない
         }
-        m_entries.emplace(key, Entry{});
-        m_jobs.push_back(Job{key, path, maxDimension});
+        const std::uint64_t jobId = m_nextJobId++;
+        Entry entry;
+        entry.jobId = jobId;
+        m_entries.emplace(key, std::move(entry));
+        m_jobs.push_back(Job{key, path, maxDimension, jobId});
         EnsureWorkerStarted();
     }
     m_condition.notify_all();
@@ -58,6 +62,10 @@ bool AsyncImageDecoder::Take(const std::string& key, DecodedImage& out) {
 void AsyncImageDecoder::Forget(const std::string& key) {
     std::lock_guard<std::mutex> lock(m_mutex);
     m_entries.erase(key);
+    // 未実行のジョブも取り除く（実行中の分は通し番号で弾く）。
+    m_jobs.erase(std::remove_if(m_jobs.begin(), m_jobs.end(),
+                                [&key](const Job& job) { return job.key == key; }),
+                 m_jobs.end());
 }
 
 std::uint64_t AsyncImageDecoder::GetGeneration() const {
@@ -82,7 +90,9 @@ void AsyncImageDecoder::WorkerMain() {
         {
             std::lock_guard<std::mutex> lock(m_mutex);
             const auto it = m_entries.find(job.key);
-            if (it != m_entries.end()) {
+            // Forget 後に同じキーで再依頼された場合は、古いジョブの
+            // 結果を新しい依頼へ適用しない（通し番号で区別する）。
+            if (it != m_entries.end() && it->second.jobId == job.id) {
                 if (succeeded) {
                     it->second.image = std::move(image);
                     it->second.state = State::Ready;

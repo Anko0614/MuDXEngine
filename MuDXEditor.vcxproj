@@ -156,6 +156,7 @@
     </ClCompile>
   </ItemGroup>
   <ItemGroup>
+    <ClInclude Include="src\Editor\AssetOperations.h" />
     <ClInclude Include="src\Editor\AssetReferences.h" />
     <ClInclude Include="src\Editor\AssetTree.h" />
     <ClInclude Include="src\Editor\HierarchySearch.h" />

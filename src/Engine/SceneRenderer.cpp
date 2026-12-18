@@ -2941,6 +2941,67 @@ Graphics::Texture& SceneRenderer::GetModelTexture(const std::string& relativePat
     return loaded != m_modelTextureCache.end() ? loaded->second : m_whiteTexture;
 }
 
+void SceneRenderer::ForgetAsset(const std::string& relativePath) {
+    if (relativePath.empty()) {
+        return;
+    }
+    m_textureCache.erase(relativePath);
+    m_modelTextureCache.erase(relativePath);
+    m_fontCache.erase(relativePath);
+    m_failedAssets.erase(relativePath);
+    // 非同期デコードの状態と完了反映の走査対象も忘れる。
+    const std::string linearKey = TextureLoadKey(relativePath, false);
+    const std::string modelKey = TextureLoadKey(relativePath, true);
+    m_textureDecoder.Forget(linearKey);
+    m_textureDecoder.Forget(modelKey);
+    m_textureDecoder.Forget("sky:" + relativePath);
+    m_pendingTextureKeys.erase(
+        std::remove_if(m_pendingTextureKeys.begin(), m_pendingTextureKeys.end(),
+                       [&linearKey, &modelKey](const std::string& key) {
+                           return key == linearKey || key == modelKey;
+                       }),
+        m_pendingTextureKeys.end());
+    // モデル自体と、そのパスを外部テクスチャとして参照するモデルを作り直させる。
+    // 比較は区切りとASCII大小文字の違いを吸収する（パス表記の揺れ対策）。
+    const auto normalizeForCompare = [](const std::string& path) {
+        std::string normalized;
+        normalized.reserve(path.size());
+        for (char c : path) {
+            if (c >= 'A' && c <= 'Z') {
+                c = static_cast<char>(c - 'A' + 'a');
+            }
+            normalized.push_back(c == '\\' ? '/' : c);
+        }
+        return normalized;
+    };
+    const std::string normalizedTarget = normalizeForCompare(relativePath);
+    for (auto it = m_modelCache.begin(); it != m_modelCache.end();) {
+        bool references = normalizeForCompare(it->first) == normalizedTarget;
+        if (!references) {
+            for (const Mesh::SubMesh& subMesh : it->second.subMeshes) {
+                if (normalizeForCompare(subMesh.texturePath) == normalizedTarget ||
+                    normalizeForCompare(subMesh.normalTexturePath) == normalizedTarget ||
+                    normalizeForCompare(subMesh.roughnessTexturePath) == normalizedTarget ||
+                    normalizeForCompare(subMesh.metallicTexturePath) == normalizedTarget) {
+                    references = true;
+                    break;
+                }
+            }
+        }
+        if (references) {
+            it = m_modelCache.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    if (normalizeForCompare(m_skyTexturePath) == normalizedTarget) {
+        m_skyTexturePath.clear();
+        m_skyTextureReady = false;
+        m_skyTextureFailed = false;
+        m_skyTexture = Graphics::Texture{};
+    }
+}
+
 Graphics::Texture* SceneRenderer::GetSkyTexture(const std::string& relativePath) {
     if (relativePath != m_skyTexturePath) {
         // 旧パスの読み込み結果（デコード済みピクセル）を保持し続けない。
