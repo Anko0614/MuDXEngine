@@ -443,6 +443,45 @@ inline DropPosition ComputeViewportDropPosition(DropPosition origin, DropPositio
     return result;
 }
 
+// グリッド表示の1節（フォルダ見出し＋その直下のファイル）。
+// folder は見出しの操作対象フォルダで、仮想ルート直下の節では nullptr。
+struct AssetGridSection {
+    std::string folderPath; // 見出しに表示するパス（仮想ルート直下は "assets"）
+    const AssetTreeNode* folder = nullptr;
+    std::vector<const AssetTreeNode*> files;
+};
+
+// グリッド表示用に、フォルダごとの節を表示順で集める。
+// 各フォルダの節は「そのフォルダ直下のファイル」だけを持ち、
+// サブフォルダの節が後に続く。空フォルダも節として残る。
+// （フォルダ優先のツリー順のまま再帰描画すると、親フォルダ直下の
+// ファイルが最後のサブフォルダ見出しの下に出てしまうため、節で分ける。）
+inline void CollectAssetGridSections(const AssetTreeNode& node,
+                                     std::vector<AssetGridSection>& out) {
+    AssetGridSection section;
+    section.folderPath = node.path.empty() ? "assets" : node.path;
+    section.folder = node.path.empty() ? nullptr : &node;
+    for (const AssetTreeNode& child : node.children) {
+        if (!child.isFolder) {
+            section.files.push_back(&child);
+        }
+    }
+    // 仮想ルートは直下ファイルがある場合だけ節にする。
+    // 実フォルダは空でも見出し（ドロップ先・右クリック先）を残す。
+    if (node.path.empty()) {
+        if (!section.files.empty()) {
+            out.push_back(std::move(section));
+        }
+    } else {
+        out.push_back(std::move(section));
+    }
+    for (const AssetTreeNode& child : node.children) {
+        if (child.isFolder) {
+            CollectAssetGridSections(child, out);
+        }
+    }
+}
+
 // ツリー内のファイル数を数える。
 inline std::size_t CountAssetFiles(const AssetTreeNode& node) {
     std::size_t count = 0;

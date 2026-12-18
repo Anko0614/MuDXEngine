@@ -5490,11 +5490,12 @@ void EditorScene::DrawAssetRowThumbnail(const AssetTreeNode& node, float size) {
 }
 
 void EditorScene::DrawAssetGridNode(const AssetTreeNode& node) {
-    if (!node.path.empty()) {
-        // フォルダ見出し（パスと配下ファイル数）。
-        ImGui::SeparatorText(node.path.c_str());
-        HandleAssetFolderInteraction(node);
-    }
+    // フォルダごとの節（見出し＋その直下のファイル）に分けて描く。
+    // ツリー順（フォルダ優先）のまま再帰描画すると、親フォルダ直下の
+    // ファイルが最後のサブフォルダ見出しの下に出てしまうため。
+    std::vector<AssetGridSection> sections;
+    CollectAssetGridSections(node, sections);
+
     const float imageBoxSize = m_thumbnailSize;
     const float tileWidth = imageBoxSize + 12.0f;
     const float tileHeight = imageBoxSize + ImGui::GetTextLineHeight() * 2.0f + 14.0f;
@@ -5502,30 +5503,26 @@ void EditorScene::DrawAssetGridNode(const AssetTreeNode& node) {
     const int columns =
         Core::ComputeThumbnailGridColumns(ImGui::GetContentRegionAvail().x, tileWidth, spacing);
 
-    int column = 0;
-    bool drewFolder = false;
-    bool drewRootHeader = false;
-    for (const AssetTreeNode& child : node.children) {
-        if (child.isFolder) {
-            column = 0;
-            drewFolder = true;
-            DrawAssetGridNode(child);
-            continue;
-        }
-        if (node.path.empty() && drewFolder && !drewRootHeader) {
-            // ルート直下のファイルにも見出しを付けて区切る。
-            ImGui::SeparatorText("assets");
+    for (const AssetGridSection& section : sections) {
+        // フォルダ見出し（パス）。見出し文が重なってもIDが衝突しないよう節ごとに分ける。
+        ImGui::PushID(section.folderPath.c_str());
+        ImGui::SeparatorText(section.folderPath.c_str());
+        ImGui::PopID();
+        if (section.folder != nullptr) {
+            HandleAssetFolderInteraction(*section.folder);
+        } else {
             HandleAssetsRootInteraction("AssetGridRootHeader");
-            drewRootHeader = true;
-            column = 0;
         }
-        if (column > 0) {
-            ImGui::SameLine(0.0f, spacing);
-        }
-        DrawAssetTile(child, tileWidth, tileHeight, imageBoxSize);
-        ++column;
-        if (column >= columns) {
-            column = 0;
+        int column = 0;
+        for (const AssetTreeNode* file : section.files) {
+            if (column > 0) {
+                ImGui::SameLine(0.0f, spacing);
+            }
+            DrawAssetTile(*file, tileWidth, tileHeight, imageBoxSize);
+            ++column;
+            if (column >= columns) {
+                column = 0;
+            }
         }
     }
 }
