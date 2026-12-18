@@ -8,6 +8,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "AssetReferences.h"
 #include "AssetTree.h"
 #include "Autosave.h"
 #include "AxisViews.h"
@@ -137,6 +138,22 @@ private:
     void DrawSceneStatsPanel();
     // 統計を再計算する（SceneRenderer経由でメッシュ・テクスチャ情報を解決する）。
     void RefreshSceneStats();
+    // アセットの参照先表示（Asset Referencesパネル）。選択中アセットが
+    // どのシーン・プレハブ・エンティティで使われているかを表示する。
+    void DrawAssetReferencesPanel();
+    // プロジェクト内のシーン・プレハブファイルを走査し、参照インデックスを
+    // 作り直す（現在のシーンのファイルは除く。メモリ上の内容で置き換える）。
+    void RefreshAssetReferenceIndex();
+    // 走査結果の有効性判定用の指紋（アセット一覧・ファイル更新情報・
+    // 開始シーン・現在のシーンから作る）。
+    std::string ComputeAssetReferenceFingerprint() const;
+    // 参照先表示で「現在のシーン」とみなす相対パス（Play中は遷移先を含む）。
+    std::string ReferenceCurrentScenePath() const;
+    // 参照先へジャンプする（現在のシーン内は選択、他シーンは開いて選択、
+    // 開始シーンはプロジェクト設定を開く）。
+    void JumpToAssetReference(const AssetReferenceHit& hit);
+    // シーンを開いた後に保留中の参照先選択を適用する。
+    void ApplyPendingReferenceSelection(const std::wstring& openedPath);
     // ログの発生源ファイルを開く（VS Codeがあれば行ジャンプ、無ければ通常の開き方）。
     void OpenLogSource(const Core::LogEntry& entry);
     void DrawResultPopup();
@@ -383,6 +400,18 @@ private:
     // シーンの統計表示（Scene Statsパネル）。
     bool m_showSceneStats = false;
     SceneStats m_sceneStats;
+    // アセットの参照先表示（Asset Referencesパネル）。
+    bool m_showAssetReferences = false;
+    bool m_assetRefFocusRequested = false; // 次の描画でパネルへフォーカスを移す
+    AssetReferenceIndex m_assetRefIndex;   // ファイル走査のキャッシュ
+    bool m_assetRefCacheValid = false;
+    std::string m_assetRefFingerprint;     // 前回走査時の指紋
+    std::vector<std::string> m_sceneFileStamps; // シーンファイルの更新情報（指紋用）
+    // 参照ジャンプの保留（シーンを開いた後に選択するエンティティ）。
+    bool m_pendingRefSelect = false;
+    std::wstring m_pendingRefScenePath;
+    std::uint32_t m_pendingRefEntityId = 0;
+    std::string m_pendingRefEntityName;
     std::uint64_t m_sceneStatsFingerprint = 0; // 前回集計時の指紋
     bool m_sceneStatsValid = false;
     FrameStatsAccumulator m_frameStats; // フレーム時間の実測（統計表示用）

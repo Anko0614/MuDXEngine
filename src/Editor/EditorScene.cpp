@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -1862,6 +1863,8 @@ void EditorScene::NewScene() {
     ClearSelection();
     m_scenePath.clear();
     m_savedJson = m_scene.Serialize();
+    // 現在のシーンが変わったため、参照先表示の走査キャッシュを作り直す。
+    m_assetRefCacheValid = false;
     ResetUndoHistory();
     ResetAutosaveState();
     RefreshAssetBaseDirectory();
@@ -1881,12 +1884,18 @@ void EditorScene::OpenScene() {
 void EditorScene::OpenSceneFile(const std::wstring& path) {
     std::string text;
     if (!ReadTextFile(path, text) || !m_scene.Deserialize(text)) {
+        // 開けなかった場合は参照ジャンプの保留も捨てる。
+        m_pendingRefSelect = false;
         ShowResult("Open Failed", "Could not load the scene file.");
         return;
     }
     m_scenePath = path;
     m_savedJson = m_scene.Serialize();
     ClearSelection();
+    // 参照ジャンプで開いた場合は、対象エンティティを選択する。
+    ApplyPendingReferenceSelection(path);
+    // 現在のシーンが変わったため、参照先表示の走査キャッシュを作り直す。
+    m_assetRefCacheValid = false;
     m_particleSystem.Reset(); // 前のシーンの粒子状態を持ち越さない。
     m_animationSystem.Reset();
     ResetUndoHistory();
@@ -2031,6 +2040,8 @@ void EditorScene::SaveScene(bool saveAs) {
         }
     }
     RefreshCameraBookmarkScene(); // 保存先が決まったらブックマークのキーを合わせる
+    // 保存したシーンの内容が変わったため、参照先表示の走査キャッシュを作り直す。
+    m_assetRefCacheValid = false;
     Core::LogInfo("Editor: scene saved");
 }
 
@@ -2929,6 +2940,8 @@ EditorScene::PrefabWriteResult EditorScene::WritePrefabAndUpdateFollowers(
         return result;
     }
     result.written = true;
+    // プレハブファイルの内容が変わったため、参照先表示の走査キャッシュを作り直す。
+    m_assetRefCacheValid = false;
 
     // 他のインスタンスを追随させる（外側から処理し、内側は外側の置換で作り直される）。
     // 比較は正規化パスで行い、大文字小文字・区切り違いを取りこぼさない。
@@ -3422,6 +3435,7 @@ void EditorScene::BuildDefaultDockLayout(unsigned int dockspaceId) {
     ImGui::DockBuilderDockWindow("Project", projectId);
     ImGui::DockBuilderDockWindow("Console", consoleId);
     ImGui::DockBuilderDockWindow("Scene Stats", consoleId);
+    ImGui::DockBuilderDockWindow("Asset References", consoleId);
     ImGui::DockBuilderFinish(dockspaceId);
 }
 
@@ -3740,6 +3754,9 @@ void EditorScene::DrawMenuBar() {
             ImGui::Separator();
             if (ImGui::MenuItem("Scene Stats", nullptr, m_showSceneStats)) {
                 m_showSceneStats = !m_showSceneStats;
+            }
+            if (ImGui::MenuItem("Asset References", nullptr, m_showAssetReferences)) {
+                m_showAssetReferences = !m_showAssetReferences;
             }
             // マルチビューポート（パネルをメインウィンドウ外へ出せる）。
             // ImGui初期化時に決まるため、切替は次回起動から反映される。
@@ -4466,6 +4483,8 @@ void EditorScene::DrawProjectPanel() {
     ImGui::Separator();
 
     // プロジェクトのシーン一覧（ダブルクリックで開く。開始シーンには印を付ける）。
+    // あわせて、参照先表示の走査キャッシュ判定用に更新情報を集める。
+    m_sceneFileStamps.clear();
     if (!m_projectPath.empty()) {
         ImGui::TextDisabled("Scenes");
         const fs::path scenesDir = sceneDir / L"scenes";
@@ -4488,10 +4507,20 @@ void EditorScene::DrawProjectPanel() {
             sceneEntry.relative =
                 WideToUtf8(fs::relative(entry.path(), sceneDir).generic_wstring());
             sceneEntry.fullPath = entry.path().wstring();
+            // 更新情報（サイズ＋更新時刻）。外部編集でも走査し直せるようにする。
+            std::error_code stampError;
+            const std::uintmax_t fileSize = entry.file_size(stampError);
+            const auto writeTime = entry.last_write_time(stampError);
+            m_sceneFileStamps.push_back(
+                sceneEntry.relative + "|" +
+                (stampError ? std::string("?") : std::to_string(fileSize)) + "|" +
+                (stampError ? std::string("?")
+                            : std::to_string(writeTime.time_since_epoch().count())));
             if (MatchesAssetFilter(sceneEntry.relative, searchText)) {
                 scenes.push_back(std::move(sceneEntry));
             }
         }
+        std::sort(m_sceneFileStamps.begin(), m_sceneFileStamps.end());
         std::sort(scenes.begin(), scenes.end(),
                   [](const SceneEntry& a, const SceneEntry& b) {
                       return CompareAssetNames(a.name, b.name) < 0;
@@ -4508,12 +4537,27 @@ void EditorScene::DrawProjectPanel() {
             const std::string label = sceneEntry.relative == m_projectSettings.startScene
                                           ? sceneEntry.name + "  (start)"
                                           : sceneEntry.name;
-            ImGui::Selectable(label.c_str());
+            // クリックで参照先表示の対象にし、ダブルクリックで開く。
+            if (ImGui::Selectable(label.c_str(),
+                                  sceneEntry.relative == m_selectedAssetPath)) {
+                m_selectedAssetPath = sceneEntry.relative;
+            }
             if (ImGui::IsItemHovered()) {
                 ImGui::SetTooltip("%s", sceneEntry.relative.c_str());
                 if (!m_playing && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
                     RequestAction(PendingAction::OpenSceneFile, sceneEntry.fullPath);
                 }
+            }
+            if (ImGui::BeginPopupContextItem("SceneContext")) {
+                m_selectedAssetPath = sceneEntry.relative;
+                if (ImGui::MenuItem("Open", nullptr, false, !m_playing)) {
+                    RequestAction(PendingAction::OpenSceneFile, sceneEntry.fullPath);
+                }
+                if (ImGui::MenuItem("Show References")) {
+                    m_showAssetReferences = true;
+                    m_assetRefFocusRequested = true;
+                }
+                ImGui::EndPopup();
             }
             ImGui::PopID();
         }
@@ -4639,11 +4683,23 @@ void EditorScene::HandleAssetItemInteraction(const AssetTreeNode& node) {
         const auto stampIt = m_assetStamps.find(node.path);
         const bool pending = stampIt != m_assetStamps.end() &&
                              m_thumbnailQueue.IsPending(node.path, stampIt->second);
+        // 走査済みであれば参照件数も添える（現在のシーン分を含む）。
+        std::string usageText;
+        if (m_assetRefCacheValid) {
+            const std::size_t usageCount =
+                CountAssetReferences(m_assetRefIndex, node.path) +
+                CurrentSceneReferenceHits(m_scene, ReferenceCurrentScenePath(), node.path)
+                    .size();
+            usageText = usageCount == 0
+                            ? "\nNot used anywhere"
+                            : "\nUsed in " + std::to_string(usageCount) + " place(s)";
+        }
         if (pending) {
-            ImGui::SetTooltip("%s\n%s\nGenerating thumbnail...", node.path.c_str(),
-                              AssetKindName(node.kind));
+            ImGui::SetTooltip("%s\n%s%s\nGenerating thumbnail...", node.path.c_str(),
+                              AssetKindName(node.kind), usageText.c_str());
         } else {
-            ImGui::SetTooltip("%s\n%s", node.path.c_str(), AssetKindName(node.kind));
+            ImGui::SetTooltip("%s\n%s%s", node.path.c_str(), AssetKindName(node.kind),
+                              usageText.c_str());
         }
         if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
             m_pendingAssetPath = node.path;
@@ -4683,6 +4739,11 @@ void EditorScene::HandleAssetItemInteraction(const AssetTreeNode& node) {
                 m_pendingAssetPath = node.path;
                 m_pendingAssetCreate = true;
             }
+        }
+        ImGui::Separator();
+        if (ImGui::MenuItem("Show References")) {
+            m_showAssetReferences = true;
+            m_assetRefFocusRequested = true;
         }
         ImGui::EndPopup();
     }
@@ -6690,6 +6751,211 @@ void EditorScene::DrawSceneStatsPanel() {
     ImGui::End();
 }
 
+std::string EditorScene::ReferenceCurrentScenePath() const {
+    // Play中は遷移先シーンがメモリ上の現在のシーンになる。
+    if (m_playing) {
+        return m_playScenePath;
+    }
+    return CurrentSceneRelativePath();
+}
+
+void EditorScene::DrawAssetReferencesPanel() {
+    if (!m_showAssetReferences) {
+        return;
+    }
+    if (m_assetRefFocusRequested) {
+        // 右クリックメニューから開いた場合はタブを前面に出す。
+        ImGui::SetNextWindowFocus();
+        m_assetRefFocusRequested = false;
+    }
+    if (!ImGui::Begin("Asset References", &m_showAssetReferences)) {
+        ImGui::End();
+        return;
+    }
+    // 走査は必要時に行い、結果をキャッシュする（指紋が変わったときだけ走査し直す）。
+    const std::string fingerprint = ComputeAssetReferenceFingerprint();
+    if (!m_assetRefCacheValid || fingerprint != m_assetRefFingerprint) {
+        m_assetRefFingerprint = fingerprint;
+        RefreshAssetReferenceIndex();
+    }
+
+    AssetReferencesPanelData data;
+    data.targetPath = m_selectedAssetPath;
+    data.targetKindLabel = AssetKindName(ClassifyAssetPath(m_selectedAssetPath));
+    const std::string currentRelative = ReferenceCurrentScenePath();
+    data.currentSceneLabel =
+        currentRelative.empty() ? "(unsaved scene)" : currentRelative;
+    data.failedFiles = m_assetRefIndex.failedFiles;
+    data.playing = m_playing;
+    if (!data.targetPath.empty()) {
+        // 現在のシーン分は未保存の変更も反映されるよう、毎回メモリから集める。
+        data.hits = CurrentSceneReferenceHits(m_scene, currentRelative, data.targetPath);
+        std::vector<AssetReferenceHit> fileHits =
+            FindAssetReferences(m_assetRefIndex, data.targetPath);
+        data.hits.insert(data.hits.end(), fileHits.begin(), fileHits.end());
+    }
+
+    const AssetReferencesPanelResult result = DrawAssetReferencesPanelContent(data);
+    if (result.refreshClicked) {
+        m_assetRefCacheValid = false;
+    }
+    if (result.clickedHitIndex >= 0 &&
+        static_cast<std::size_t>(result.clickedHitIndex) < data.hits.size()) {
+        JumpToAssetReference(data.hits[static_cast<std::size_t>(result.clickedHitIndex)]);
+    }
+    ImGui::End();
+}
+
+void EditorScene::RefreshAssetReferenceIndex() {
+    namespace fs = std::filesystem;
+    const fs::path baseDir(GetProjectDirectory());
+    const std::string currentRelative = ReferenceCurrentScenePath();
+
+    std::vector<AssetReferenceFileInput> inputs;
+    // Deserialize したシーンは走査が終わるまで保持する（入力はポインタで参照する）。
+    // 要素のアドレスが再配置で変わらないよう deque に保持する。
+    std::deque<Engine::Scene> parsedScenes;
+    std::deque<Engine::Scene> parsedPrefabs;
+    const auto addFile = [&baseDir, &inputs](const fs::path& fullPath, bool isPrefab,
+                                             std::deque<Engine::Scene>& storage) {
+        std::string relativeUtf8;
+        if (!TryMakeProjectRelativePath(fullPath, baseDir, relativeUtf8)) {
+            return;
+        }
+        std::string text;
+        Engine::Scene parsed;
+        AssetReferenceFileInput input;
+        input.relativePath = relativeUtf8;
+        input.isPrefab = isPrefab;
+        if (ReadTextFile(fullPath.wstring(), text) && parsed.Deserialize(text)) {
+            storage.push_back(std::move(parsed));
+            input.scene = &storage.back();
+        }
+        inputs.push_back(std::move(input));
+    };
+
+    // シーンは scenes/ 配下（Projectパネルと BuildGame と同じ範囲）。
+    // 現在開いているシーンのファイルは除く（メモリ上の内容で置き換える）。
+    std::error_code error;
+    const fs::path scenesDir = baseDir / L"scenes";
+    for (const fs::directory_entry& entry : fs::directory_iterator(scenesDir, error)) {
+        if (!entry.is_regular_file() ||
+            ClassifyAssetPath(WideToUtf8(entry.path().filename().generic_wstring())) !=
+                AssetKind::Scene) {
+            continue;
+        }
+        std::string relativeUtf8;
+        if (TryMakeProjectRelativePath(entry.path(), baseDir, relativeUtf8) &&
+            !currentRelative.empty() &&
+            IsSameAssetReferencePath(relativeUtf8, currentRelative)) {
+            continue;
+        }
+        addFile(entry.path(), false, parsedScenes);
+    }
+
+    // プレハブはプロジェクト配下を再帰走査する（.mudx 配下の作業ファイルは除く）。
+    // プロジェクト未オープン時はシーンフォルダ配下を広く歩かないよう assets/ に限る。
+    const fs::path prefabScanRoot =
+        m_projectPath.empty() ? baseDir / L"assets" : baseDir;
+    for (auto it = fs::recursive_directory_iterator(prefabScanRoot, error);
+         !error && it != fs::recursive_directory_iterator(); it.increment(error)) {
+        if (it->is_directory()) {
+            if (it->path().filename() == L".mudx") {
+                it.disable_recursion_pending();
+            }
+            continue;
+        }
+        if (!it->is_regular_file() ||
+            ClassifyAssetPath(WideToUtf8(it->path().filename().generic_wstring())) !=
+                AssetKind::Prefab) {
+            continue;
+        }
+        addFile(it->path(), true, parsedPrefabs);
+    }
+
+    const std::string startScene = m_projectPath.empty() ? std::string{}
+                                                         : m_projectSettings.startScene;
+    m_assetRefIndex = BuildAssetReferenceIndex(inputs, startScene);
+    m_assetRefCacheValid = true;
+    Core::LogInfo("Editor: asset references scanned");
+}
+
+std::string EditorScene::ComputeAssetReferenceFingerprint() const {
+    namespace fs = std::filesystem;
+    std::string fingerprint;
+    fingerprint += m_projectPath.empty() ? std::string{} : m_projectSettings.startScene;
+    fingerprint += '\n';
+    fingerprint += ReferenceCurrentScenePath();
+    fingerprint += '\n';
+    for (const std::string& stamp : m_sceneFileStamps) {
+        fingerprint += stamp;
+        fingerprint += '\n';
+    }
+    // アセット一覧の変化と、プレハブファイルの更新を指紋に含める。
+    const fs::path baseDir(GetProjectDirectory());
+    for (const std::string& assetPath : m_cachedAssetPaths) {
+        fingerprint += assetPath;
+        if (ClassifyAssetPath(assetPath) == AssetKind::Prefab) {
+            std::error_code error;
+            const fs::path fullPath =
+                baseDir / fs::path(std::u8string(assetPath.begin(), assetPath.end()));
+            const std::uintmax_t fileSize = fs::file_size(fullPath, error);
+            const auto writeTime = fs::last_write_time(fullPath, error);
+            fingerprint += "|";
+            fingerprint += error ? "?" : std::to_string(fileSize);
+            fingerprint += "|";
+            fingerprint += error ? "?" : std::to_string(writeTime.time_since_epoch().count());
+        }
+        fingerprint += '\n';
+    }
+    return fingerprint;
+}
+
+void EditorScene::JumpToAssetReference(const AssetReferenceHit& hit) {
+    if (hit.sourceIsProjectSettings) {
+        m_projectSettingsRequested = true;
+        return;
+    }
+    if (hit.isCurrentScene) {
+        if (m_scene.FindEntity(hit.record.entityId)) {
+            SetSingleSelection(hit.record.entityId);
+            m_selectionAnchorId = hit.record.entityId;
+        }
+        return;
+    }
+    if (hit.sourceIsPrefab || m_playing) {
+        return; // プレハブファイル内は開くシーンが無く、Play中はシーンを切り替えない
+    }
+    // 他シーンの参照は、シーンを開いた後に選択する（未保存確認は通常フローに従う）。
+    namespace fs = std::filesystem;
+    const fs::path fullPath = fs::path(GetProjectDirectory()) /
+                              fs::path(std::u8string(hit.sourceFile.begin(),
+                                                     hit.sourceFile.end()));
+    m_pendingRefSelect = true;
+    m_pendingRefScenePath = fullPath.wstring();
+    m_pendingRefEntityId = hit.record.entityId;
+    m_pendingRefEntityName = hit.record.entityName;
+    RequestAction(PendingAction::OpenSceneFile, m_pendingRefScenePath);
+}
+
+void EditorScene::ApplyPendingReferenceSelection(const std::wstring& openedPath) {
+    if (!m_pendingRefSelect || openedPath != m_pendingRefScenePath) {
+        m_pendingRefSelect = false;
+        return;
+    }
+    m_pendingRefSelect = false;
+    // IDで引き、無ければ名前で引く（開き直しでIDが振り直された場合の保険）。
+    std::uint32_t entityId = m_pendingRefEntityId;
+    if (!m_scene.FindEntity(entityId)) {
+        const Engine::Entity* byName = m_scene.FindEntityByName(m_pendingRefEntityName);
+        entityId = byName ? byName->id : 0;
+    }
+    if (entityId != 0) {
+        SetSingleSelection(entityId);
+        m_selectionAnchorId = entityId;
+    }
+}
+
 void EditorScene::OpenLogSource(const Core::LogEntry& entry) {
     namespace fs = std::filesystem;
     if (!entry.HasSource()) {
@@ -6926,6 +7192,10 @@ void EditorScene::ExecutePendingAction() {
     const std::wstring scenePath = m_pendingScenePath;
     m_pendingAction = PendingAction::None;
     m_pendingScenePath.clear();
+    if (action != PendingAction::OpenSceneFile) {
+        // シーンを開く以外の操作では参照ジャンプの保留を持ち越さない。
+        m_pendingRefSelect = false;
+    }
     switch (action) {
     case PendingAction::NewScene:
         NewScene();
@@ -6974,6 +7244,8 @@ void EditorScene::DrawUnsavedChangesPopup() {
         if (ImGui::Button("Cancel", {100.0f, 0.0f})) {
             m_pendingAction = PendingAction::None;
             m_pendingScenePath.clear();
+            // 取り消された場合は参照ジャンプの保留も捨てる。
+            m_pendingRefSelect = false;
             ImGui::CloseCurrentPopup();
         }
         ImGui::EndPopup();
@@ -7055,6 +7327,8 @@ void EditorScene::DrawProjectSettingsPopup() {
             candidate.autosaveIntervalMinutes = m_settingsAutosaveIntervalMinutes;
             if (Engine::SaveProjectSettings(fs::path(m_projectPath), candidate)) {
                 m_projectSettings = candidate;
+                // 開始シーン参照が変わるため、参照先表示の走査キャッシュを作り直す。
+                m_assetRefCacheValid = false;
                 Core::LogInfo("Editor: project settings saved");
                 // MSAA倍率を即座に反映する（Viewportは次の描画で作り直される）。
                 m_engine->GetGraphics().SetMsaaSamples(m_projectSettings.msaaSamples);
@@ -7370,6 +7644,7 @@ void EditorScene::Render() {
     DrawViewportPanel();
     DrawConsolePanel();
     DrawSceneStatsPanel();
+    DrawAssetReferencesPanel();
     if (m_showShortcuts &&
         DrawShortcutsWindow(m_shortcuts, m_shortcutWindowState, m_showShortcuts)) {
         SaveShortcuts();
