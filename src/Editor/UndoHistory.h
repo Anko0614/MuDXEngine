@@ -51,6 +51,20 @@ public:
     void SetLastCommitted(std::string json) { m_lastCommitted = std::move(json); }
     const std::string& LastCommitted() const { return m_lastCommitted; }
 
+    // 全スナップショットへ変換を適用する（アセット操作の参照追随用）。
+    // ファイル操作自体は Undo 対象にせず、過去の状態へ戻っても
+    // 新しいパスを指し続けるようにする。
+    template <typename Transform>
+    void TransformSnapshots(Transform&& transform) {
+        for (std::string& json : m_undoStack) {
+            transform(json);
+        }
+        for (std::string& json : m_redoStack) {
+            transform(json);
+        }
+        transform(m_lastCommitted);
+    }
+
     bool CanUndo() const { return !m_undoStack.empty(); }
     bool CanRedo() const { return !m_redoStack.empty(); }
     std::size_t UndoCount() const { return m_undoStack.size(); }

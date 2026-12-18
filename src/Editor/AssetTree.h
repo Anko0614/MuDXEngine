@@ -191,11 +191,15 @@ inline void SortAssetTree(AssetTreeNode& node) {
 // 相対パス一覧からフォルダツリーを構築する。
 // ルートは表示しない仮想フォルダで、その子が最上位のフォルダ/ファイルになる。
 // 区切りは '/' と '\\' の両方を受け付け、重複パスは1件にまとめる。
+// 末尾が区切り文字のパスはフォルダとして扱う（空フォルダの表示用）。
 inline AssetTreeNode BuildAssetTree(const std::vector<std::string>& relativePaths) {
     AssetTreeNode root;
     root.isFolder = true;
 
     for (const std::string& relativePath : relativePaths) {
+        const bool explicitFolder =
+            !relativePath.empty() &&
+            (relativePath.back() == '/' || relativePath.back() == '\\');
         // パスを要素に分解する（空要素と "." は読み飛ばす）。
         std::vector<std::string> parts;
         std::string current;
@@ -236,11 +240,12 @@ inline AssetTreeNode BuildAssetTree(const std::vector<std::string>& relativePath
                 AssetTreeNode created;
                 created.name = parts[depth];
                 created.path = accumulated;
-                created.isFolder = !last;
-                created.kind = last ? ClassifyAssetPath(accumulated) : AssetKind::Other;
+                created.isFolder = !last || explicitFolder;
+                created.kind = created.isFolder ? AssetKind::Other
+                                                : ClassifyAssetPath(accumulated);
                 node->children.push_back(std::move(created));
                 found = &node->children.back();
-            } else if (!last && !found->isFolder) {
+            } else if ((!last || explicitFolder) && !found->isFolder) {
                 // 同名ファイルがあった場所にフォルダが必要になった場合はフォルダ化する。
                 found->isFolder = true;
                 found->kind = AssetKind::Other;
@@ -278,7 +283,8 @@ inline AssetTreeNode FilterAssetTree(const AssetTreeNode& tree, const std::strin
     for (const AssetTreeNode& child : tree.children) {
         if (child.isFolder) {
             AssetTreeNode filtered = FilterAssetTree(child, filter);
-            if (!filtered.children.empty()) {
+            // フォルダ名自体が一致する場合は空フォルダでも残す。
+            if (!filtered.children.empty() || MatchesAssetFilter(child.path, filter)) {
                 result.children.push_back(std::move(filtered));
             }
         } else if (MatchesAssetFilter(child.path, filter)) {

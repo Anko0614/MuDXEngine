@@ -9,6 +9,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "AssetOperations.h"
 #include "AssetReferences.h"
 #include "AssetTree.h"
 #include "Autosave.h"
@@ -134,6 +135,22 @@ private:
     // アセット1件分の共通操作（選択・ダブルクリック・ドラッグ・右クリック）を処理する。
     // 呼び出し直前に描いたアイテムに対して行う。
     void HandleAssetItemInteraction(const AssetTreeNode& node);
+    // フォルダ1件分の操作（右クリックメニュー・ドラッグ移動・ドロップ受け付け）。
+    // 呼び出し直前に描いたアイテムに対して行う。
+    void HandleAssetFolderInteraction(const AssetTreeNode& node);
+    // assets ルートへの操作（ドロップ受け付けと新規フォルダ作成）。
+    // 呼び出し直前に描いたアイテムに対して行う。idScope はポップアップIDの分離用。
+    void HandleAssetsRootInteraction(const char* idScope);
+    // アセット操作のメニュー項目（Rename / Delete / New Folder）を描く。
+    void DrawAssetOperationMenuItems(const std::string& path, bool isFolder);
+    // アセット操作の実行文脈を組み立てる。
+    AssetOperationContext MakeAssetOperationContext() const;
+    // 改名・削除ダイアログを描き、実行要求があれば処理する。
+    void DrawAssetOperationPopups();
+    // ダイアログやドロップで要求されたアセット操作を実行する。
+    void ExecutePendingAssetOperation();
+    // アセット操作の結果をエディタ状態へ反映する（参照追随・キャッシュ整合）。
+    void ApplyAssetOperationResult(const AssetOperationResult& result);
     // サムネイル生成待ちを少しずつ処理する（1フレームあたり最大2件、モデルは1件まで）。
     void ProcessThumbnailQueue();
     // サムネイル1件を生成する（失敗時は false）。
@@ -634,6 +651,7 @@ private:
     std::string m_selectedAssetPath;
     std::string m_pendingAssetPath; // 描画後に適用するアセット（空ならなし）
     bool m_pendingAssetCreate = false; // true: エンティティ作成、false: 選択中へ適用
+    AssetOperationUiState m_assetOpUi; // アセット操作ダイアログと実行要求
 
     // Projectパネルのサムネイル表示。
     enum class AssetViewMode {

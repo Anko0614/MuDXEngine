@@ -48,6 +48,11 @@ public:
     void RestartSceneSource(const Scene& scene, std::uint32_t entityId);
     // 終了したボイスを回収する（フレームごとに呼ぶ）。
     void Update();
+    // 指定パスの読み込み失敗記録を忘れる（エディタのアセット操作用）。
+    // ファイルの移動・改名・削除後に再試行できるようにする。
+    void ForgetFailedPath(const std::string& relativePath) {
+        m_failedPaths.erase(relativePath);
+    }
 
 private:
     // entityId が0でない場合はシーン音源としてボイスへ紐付ける（Play中の値反映用）。

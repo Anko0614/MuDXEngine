@@ -121,10 +121,12 @@ private:
         std::string key;
         std::wstring path;
         std::uint32_t maxDimension = 0;
+        std::uint64_t id = 0; // 依頼の通し番号（Forget後の再依頼と区別する）
     };
     struct Entry {
         State state = State::Pending;
         DecodedImage image; // Ready のときのみ有効
+        std::uint64_t jobId = 0;
     };
 
     void EnsureWorkerStarted();
@@ -136,6 +138,7 @@ private:
     std::deque<Job> m_jobs;
     std::map<std::string, Entry> m_entries;
     std::uint64_t m_generation = 0;
+    std::uint64_t m_nextJobId = 1;
     bool m_stopRequested = false;
     std::thread m_worker;
 };

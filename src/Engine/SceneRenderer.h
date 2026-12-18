@@ -99,6 +99,12 @@ public:
     // 参照を返せた場合は true（読み込み失敗でも resolved=false の参照を返す）。
     bool GetFontStatsInfo(const std::string& fontPath, MeshTextureStatsRef& out);
 
+    // 指定パスの読み込みキャッシュを忘れる（エディタのアセット操作用）。
+    // テクスチャ・モデル・フォント・失敗キャッシュと非同期デコードの
+    // 状態を消し、そのパスを参照するモデルのキャッシュも作り直させる。
+    // ファイルの移動・改名・削除後に古い内容が表示されないようにする。
+    void ForgetAsset(const std::string& relativePath);
+
 private:
     struct Mesh {
         // マテリアルごとの描画範囲とテクスチャ（FBXのサブメッシュ）。

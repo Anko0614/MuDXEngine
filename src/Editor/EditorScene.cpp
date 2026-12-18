@@ -4943,6 +4943,14 @@ void EditorScene::DrawProjectPanel() {
                     m_showAssetReferences = true;
                     m_assetRefFocusRequested = true;
                 }
+                ImGui::Separator();
+                if (ImGui::MenuItem("Rename", nullptr, false, !m_playing)) {
+                    RequestAssetRename(m_assetOpUi, sceneEntry.relative, false);
+                }
+                if (ImGui::MenuItem("Delete", nullptr, false, !m_playing)) {
+                    RequestAssetDelete(m_assetOpUi, MakeAssetOperationContext(),
+                                       sceneEntry.relative, false);
+                }
                 ImGui::EndPopup();
             }
             ImGui::PopID();
@@ -4952,6 +4960,11 @@ void EditorScene::DrawProjectPanel() {
 
     if (!fs::exists(assetsDir)) {
         ImGui::TextDisabled("No assets folder yet. Import a texture or OBJ model.");
+        ImGui::BeginDisabled(m_playing);
+        if (ImGui::Button("New Folder")) {
+            RequestCreateFolder(m_assetOpUi, "assets");
+        }
+        ImGui::EndDisabled();
         ImGui::End();
         return;
     }
@@ -4963,6 +4976,13 @@ void EditorScene::DrawProjectPanel() {
     std::error_code error;
     for (auto it = fs::recursive_directory_iterator(assetsDir, error);
          !error && it != fs::recursive_directory_iterator(); it.increment(error)) {
+        std::error_code entryError;
+        if (it->is_directory(entryError)) {
+            // 空フォルダも表示できるよう、フォルダ自体も収集する（末尾 '/' 付き）。
+            assetPaths.push_back(
+                WideToUtf8(fs::relative(it->path(), sceneDir).generic_wstring()) + "/");
+            continue;
+        }
         if (!it->is_regular_file()) {
             continue;
         }
@@ -5004,9 +5024,9 @@ void EditorScene::DrawProjectPanel() {
     } else {
         ImGui::TextDisabled("Assets (%d / %d)", shownCount, totalCount);
     }
-    if (totalCount == 0) {
+    if (totalCount == 0 && m_assetTree.children.empty()) {
         ImGui::TextDisabled("No assets yet. Import a texture or OBJ model.");
-    } else if (shownCount == 0) {
+    } else if (shownCount == 0 && filteredTree.children.empty()) {
         ImGui::TextDisabled("No assets match the search.");
     } else if (m_assetViewMode == AssetViewMode::Grid) {
         DrawAssetGridNode(filteredTree);
@@ -5014,6 +5034,14 @@ void EditorScene::DrawProjectPanel() {
         for (const AssetTreeNode& child : filteredTree.children) {
             DrawAssetTreeNode(child, !searchText.empty());
         }
+    }
+
+    // パネル背景: assets ルートへのドロップ先と新規フォルダ作成の受け皿。
+    {
+        const ImVec2 avail = ImGui::GetContentRegionAvail();
+        ImGui::InvisibleButton("##AssetPanelBackground",
+                               {avail.x, std::max(avail.y - 2.0f, 24.0f)});
+        HandleAssetsRootInteraction("AssetPanelBackground");
     }
 
     // 描画中に集めた適用要求を、描画後に実行する。
@@ -5039,6 +5067,7 @@ void EditorScene::DrawAssetTreeNode(const AssetTreeNode& node, bool forceOpen) {
         if (ImGui::IsItemHovered()) {
             ImGui::SetTooltip("%s", node.path.c_str());
         }
+        HandleAssetFolderInteraction(node);
         if (open) {
             for (const AssetTreeNode& child : node.children) {
                 DrawAssetTreeNode(child, forceOpen);
@@ -5131,7 +5160,313 @@ void EditorScene::HandleAssetItemInteraction(const AssetTreeNode& node) {
             m_showAssetReferences = true;
             m_assetRefFocusRequested = true;
         }
+        ImGui::Separator();
+        DrawAssetOperationMenuItems(node.path, false);
         ImGui::EndPopup();
+    }
+}
+
+void EditorScene::DrawAssetOperationMenuItems(const std::string& path, bool isFolder) {
+    if (ImGui::MenuItem("Rename", nullptr, false, !m_playing)) {
+        RequestAssetRename(m_assetOpUi, path, isFolder);
+    }
+    if (ImGui::MenuItem("Delete", nullptr, false, !m_playing)) {
+        RequestAssetDelete(m_assetOpUi, MakeAssetOperationContext(), path, isFolder);
+    }
+    if (ImGui::MenuItem("New Folder", nullptr, false, !m_playing)) {
+        RequestCreateFolder(m_assetOpUi, isFolder ? path : AssetParentPath(path));
+    }
+}
+
+void EditorScene::HandleAssetFolderInteraction(const AssetTreeNode& node) {
+    const bool isAssetsRoot = IsSamePrefabPath(node.path, "assets");
+    // フォルダ自体のドラッグ（assets ルートは動かせない）。
+    if (!m_playing && !isAssetsRoot && ImGui::BeginDragDropSource()) {
+        ImGui::SetDragDropPayload("MUDX_ASSET_FOLDER", node.path.c_str(),
+                                  node.path.size() + 1);
+        ImGui::TextUnformatted(node.path.c_str());
+        ImGui::EndDragDropSource();
+    }
+    // ファイル/フォルダのドロップ受け付け（このフォルダへ移動する）。
+    if (!m_playing && ImGui::BeginDragDropTarget()) {
+        if (const ImGuiPayload* payload = ImGui::AcceptDragDropPayload("MUDX_ASSET")) {
+            RequestAssetMove(m_assetOpUi, static_cast<const char*>(payload->Data), false,
+                             node.path);
+        }
+        if (const ImGuiPayload* payload = ImGui::AcceptDragDropPayload("MUDX_ASSET_FOLDER")) {
+            RequestAssetMove(m_assetOpUi, static_cast<const char*>(payload->Data), true,
+                             node.path);
+        }
+        ImGui::EndDragDropTarget();
+    }
+    // グリッド見出しではIDスタックが共通のため、フォルダごとにIDを分ける
+    // （同じポップアップIDだと複数フォルダ分のメニューが重なって出る）。
+    ImGui::PushID(node.path.c_str());
+    if (ImGui::BeginPopupContextItem("FolderContext")) {
+        if (isAssetsRoot) {
+            if (ImGui::MenuItem("New Folder", nullptr, false, !m_playing)) {
+                RequestCreateFolder(m_assetOpUi, "assets");
+            }
+        } else {
+            DrawAssetOperationMenuItems(node.path, true);
+        }
+        ImGui::EndPopup();
+    }
+    ImGui::PopID();
+}
+
+void EditorScene::HandleAssetsRootInteraction(const char* idScope) {
+    if (!m_playing && ImGui::BeginDragDropTarget()) {
+        if (const ImGuiPayload* payload = ImGui::AcceptDragDropPayload("MUDX_ASSET")) {
+            RequestAssetMove(m_assetOpUi, static_cast<const char*>(payload->Data), false,
+                             "assets");
+        }
+        if (const ImGuiPayload* payload = ImGui::AcceptDragDropPayload("MUDX_ASSET_FOLDER")) {
+            RequestAssetMove(m_assetOpUi, static_cast<const char*>(payload->Data), true,
+                             "assets");
+        }
+        ImGui::EndDragDropTarget();
+    }
+    ImGui::PushID(idScope);
+    if (ImGui::BeginPopupContextItem("AssetsRootContext")) {
+        if (ImGui::MenuItem("New Folder", nullptr, false, !m_playing)) {
+            RequestCreateFolder(m_assetOpUi, "assets");
+        }
+        ImGui::EndPopup();
+    }
+    ImGui::PopID();
+}
+
+AssetOperationContext EditorScene::MakeAssetOperationContext() const {
+    AssetOperationContext ctx;
+    ctx.baseDir = std::filesystem::path(GetProjectDirectory());
+    ctx.projectOpen = !m_projectPath.empty();
+    if (!m_scenePath.empty()) {
+        std::string relativeUtf8;
+        if (TryMakeProjectRelativePath(std::filesystem::path(m_scenePath), ctx.baseDir,
+                                       relativeUtf8)) {
+            ctx.currentSceneRelative = relativeUtf8;
+        }
+    }
+    ctx.currentScene = &m_scene;
+    return ctx;
+}
+
+void EditorScene::DrawAssetOperationPopups() {
+    DrawAssetOperationDialogs(m_assetOpUi, !m_playing);
+    if (m_assetOpUi.executeRequested) {
+        ExecutePendingAssetOperation();
+    }
+}
+
+void EditorScene::ExecutePendingAssetOperation() {
+    const AssetOperationKind kind = m_assetOpUi.executeKind;
+    const std::string target = m_assetOpUi.executeTarget;
+    const bool isFolder = m_assetOpUi.executeIsFolder;
+    const std::string argument = m_assetOpUi.executeArgument;
+    m_assetOpUi.executeRequested = false;
+    if (m_playing) {
+        ShowResult("Asset Operation", "Asset operations are not available during Play.");
+        return;
+    }
+    const AssetOperationContext ctx = MakeAssetOperationContext();
+    AssetOperationResult result;
+    switch (kind) {
+    case AssetOperationKind::Rename:
+        result = ExecuteAssetRename(ctx, target, isFolder, argument);
+        break;
+    case AssetOperationKind::Move:
+        result = ExecuteAssetMove(ctx, target, isFolder, argument);
+        break;
+    case AssetOperationKind::Delete:
+        result = ExecuteAssetDelete(ctx, target, isFolder);
+        break;
+    case AssetOperationKind::CreateFolder: {
+        std::string created;
+        result = ExecuteCreateFolder(ctx, argument, created);
+        if (result.success) {
+            // 作成直後に名前を付けられるよう改名ダイアログを開く。
+            RequestAssetRename(m_assetOpUi, created, true);
+        }
+        break;
+    }
+    }
+    ApplyAssetOperationResult(result);
+    std::string message = result.message;
+    for (const std::string& warning : result.warnings) {
+        message += "\n\nWarning: " + warning;
+    }
+    if (result.success) {
+        Core::LogInfo("Editor: asset operation completed: " + result.mapping.oldPath);
+        if (kind != AssetOperationKind::CreateFolder) {
+            ShowResult("Asset Operation", message);
+        }
+    } else {
+        Core::LogError("Editor: asset operation failed: " + result.message);
+        ShowResult("Asset Operation Failed", message);
+    }
+}
+
+void EditorScene::ApplyAssetOperationResult(const AssetOperationResult& result) {
+    namespace fs = std::filesystem;
+    if (!result.success && !result.partialFailure) {
+        return; // ロールバック済みで何も変わっていない
+    }
+    const AssetPathMapping& mapping = result.mapping;
+    const fs::path baseDir(GetProjectDirectory());
+    const auto fullPathOf = [&baseDir](const std::string& relativePath) {
+        return baseDir / fs::path(std::u8string(relativePath.begin(), relativePath.end()));
+    };
+
+    if (!mapping.isDelete && result.targetAtNewLocation) {
+        // メモリ上の現在のシーンの参照を追随させる（未保存変更にも効く）。
+        // 参照書き換えで変わった分は未保存状態になる（勝手に保存しない）。
+        RemapSceneAssetPaths(m_scene, mapping);
+        if (result.startSceneChanged) {
+            RemapAssetPath(mapping, m_projectSettings.startScene);
+        }
+        // Undo履歴のスナップショットも追随させ、ファイル操作自体は
+        // Undo対象にしない（戻っても新しいパスを指し続ける）。
+        m_undoHistory.TransformSnapshots([&mapping](std::string& json) {
+            std::string rewritten;
+            int count = 0;
+            if (RewriteSceneJsonText(json, mapping, rewritten, count) && count > 0) {
+                Engine::Scene snapshotScene;
+                json = snapshotScene.Deserialize(rewritten) ? snapshotScene.Serialize()
+                                                             : rewritten;
+            }
+        });
+        if (result.currentSceneFileRewritten) {
+            // 保存済み基準は書き換え後のディスク内容に合わせる。
+            Engine::Scene diskScene;
+            if (diskScene.Deserialize(result.currentSceneDiskText)) {
+                m_savedJson = diskScene.Serialize();
+            }
+        }
+        if (result.currentSceneMoved) {
+            const std::string oldBookmarkKey = m_bookmarkSceneKey;
+            // フォルダ移動の場合は配下のシーンパスを付け替える。
+            std::string remappedSceneRelative;
+            if (TryMakeProjectRelativePath(fs::path(m_scenePath), baseDir,
+                                           remappedSceneRelative) &&
+                RemapAssetPath(mapping, remappedSceneRelative)) {
+                m_scenePath = fullPathOf(remappedSceneRelative).wstring();
+            }
+            const std::string newBookmarkKey = CurrentBookmarkSceneKey();
+            if (oldBookmarkKey != newBookmarkKey) {
+                const auto bookmarkIt = m_cameraBookmarks.find(oldBookmarkKey);
+                if (bookmarkIt != m_cameraBookmarks.end()) {
+                    m_cameraBookmarks[newBookmarkKey] = bookmarkIt->second;
+                    m_cameraBookmarks.erase(bookmarkIt);
+                }
+            }
+            RefreshCameraBookmarkScene();
+            SaveCameraBookmarks();
+        }
+        // 最近使ったシーンのパスを追随させる。
+        bool recentChanged = false;
+        for (RecentItem& item : m_recentItems.scenes) {
+            std::string relativeUtf8;
+            if (!TryMakeProjectRelativePath(fs::path(Utf8ToWide(item.path)), baseDir,
+                                            relativeUtf8)) {
+                continue;
+            }
+            std::string remapped = relativeUtf8;
+            if (RemapAssetPath(mapping, remapped)) {
+                item.path = WideToUtf8(fullPathOf(remapped).generic_wstring());
+                recentChanged = true;
+            }
+        }
+        if (recentChanged) {
+            SaveEditorSettings();
+        }
+        // 復旧候補のパスと内容を追随させる。
+        for (RecoveryCandidate& candidate : m_recoveryCandidates) {
+            std::string rewrittenJson;
+            int rewrittenCount = 0;
+            if (RewriteSceneJsonText(candidate.sceneJson, mapping, rewrittenJson,
+                                     rewrittenCount) &&
+                rewrittenCount > 0) {
+                candidate.sceneJson = rewrittenJson;
+            }
+            std::string remappedScenePath = candidate.meta.scenePath;
+            if (RemapAssetPath(mapping, remappedScenePath)) {
+                candidate.meta.scenePath = remappedScenePath;
+                // 自動保存ファイルの書き換えに失敗した場合は旧パスを保持する。
+                const fs::path newAutosaveFile =
+                    AutosaveFilePathFor(baseDir, remappedScenePath);
+                std::error_code existsError;
+                if (fs::exists(newAutosaveFile, existsError) && !existsError) {
+                    candidate.autosaveFile = newAutosaveFile;
+                }
+            }
+        }
+        // 次回の自動保存でメモリ上の内容を書き直させる。
+        m_lastAutosavedJson.clear();
+        if (AssetPathMatchesMapping(mapping, m_selectedAssetPath)) {
+            std::string remapped = m_selectedAssetPath;
+            RemapAssetPath(mapping, remapped);
+            m_selectedAssetPath = remapped;
+        }
+    }
+
+    if (mapping.isDelete) {
+        if (AssetPathMatchesMapping(mapping, m_selectedAssetPath)) {
+            m_selectedAssetPath.clear();
+        }
+        // 削除されたシーンの復旧候補・最近使った一覧・ブックマークを片付ける。
+        m_recoveryCandidates.erase(
+            std::remove_if(m_recoveryCandidates.begin(), m_recoveryCandidates.end(),
+                           [&mapping](const RecoveryCandidate& candidate) {
+                               return AssetPathMatchesMapping(mapping,
+                                                              candidate.meta.scenePath);
+                           }),
+            m_recoveryCandidates.end());
+        const std::size_t recentBefore = m_recentItems.scenes.size();
+        m_recentItems.scenes.erase(
+            std::remove_if(m_recentItems.scenes.begin(), m_recentItems.scenes.end(),
+                           [&mapping, &baseDir](const RecentItem& item) {
+                               std::string relativeUtf8;
+                               return TryMakeProjectRelativePath(
+                                          std::filesystem::path(Utf8ToWide(item.path)), baseDir,
+                                          relativeUtf8) &&
+                                      AssetPathMatchesMapping(mapping, relativeUtf8);
+                           }),
+            m_recentItems.scenes.end());
+        if (m_recentItems.scenes.size() != recentBefore) {
+            SaveEditorSettings();
+        }
+        bool bookmarksChanged = false;
+        for (auto it = m_cameraBookmarks.begin(); it != m_cameraBookmarks.end();) {
+            if (AssetPathMatchesMapping(mapping, it->first)) {
+                it = m_cameraBookmarks.erase(it);
+                bookmarksChanged = true;
+            } else {
+                ++it;
+            }
+        }
+        if (bookmarksChanged) {
+            SaveCameraBookmarks();
+        }
+    }
+
+    // キャッシュ整合: 参照走査・ツリー・サムネイル・描画/アニメーション/音声。
+    m_assetRefCacheValid = false;
+    m_cachedAssetPaths.clear();
+    m_sceneStatsValid = false; // テクスチャ情報が変わるため統計も作り直す
+    const auto forgetPath = [this](const std::string& path) {
+        m_thumbnails.erase(path);
+        m_thumbnailQueue.Invalidate(path);
+        m_thumbnailDecoder.Forget("thumb:" + path);
+        m_sceneRenderer.ForgetAsset(path);
+        m_animationSystem.ForgetMotion(path);
+        m_engine->GetAudio().ForgetFailedPath(path);
+    };
+    for (const std::string& path : result.affectedOldPaths) {
+        forgetPath(path);
+    }
+    for (const std::string& path : result.affectedNewPaths) {
+        forgetPath(path);
     }
 }
 
@@ -5158,6 +5493,7 @@ void EditorScene::DrawAssetGridNode(const AssetTreeNode& node) {
     if (!node.path.empty()) {
         // フォルダ見出し（パスと配下ファイル数）。
         ImGui::SeparatorText(node.path.c_str());
+        HandleAssetFolderInteraction(node);
     }
     const float imageBoxSize = m_thumbnailSize;
     const float tileWidth = imageBoxSize + 12.0f;
@@ -5179,6 +5515,7 @@ void EditorScene::DrawAssetGridNode(const AssetTreeNode& node) {
         if (node.path.empty() && drewFolder && !drewRootHeader) {
             // ルート直下のファイルにも見出しを付けて区切る。
             ImGui::SeparatorText("assets");
+            HandleAssetsRootInteraction("AssetGridRootHeader");
             drewRootHeader = true;
             column = 0;
         }
@@ -8245,6 +8582,7 @@ void EditorScene::Render() {
         DrawShortcutsWindow(m_shortcuts, m_shortcutWindowState, m_showShortcuts)) {
         SaveShortcuts();
     }
+    DrawAssetOperationPopups();
     DrawResultPopup();
     DrawUnsavedChangesPopup();
     DrawProjectSettingsPopup();

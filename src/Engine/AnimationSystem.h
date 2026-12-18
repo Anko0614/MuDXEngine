@@ -52,6 +52,12 @@ public:
     bool IsAnimationPlaying(std::uint32_t entityId) const;
     // エディタ用: モーションFBXのクリップ名一覧（読み込み失敗時は空）。
     std::vector<std::string> GetMotionClipNames(const std::string& motionPath);
+    // 指定パスのモーションキャッシュを忘れる（エディタのアセット操作用）。
+    // ファイルの移動・改名・削除後に古い内容が再生されないようにする。
+    void ForgetMotion(const std::string& motionPath) {
+        m_motionCache.erase(motionPath);
+        m_failedMotions.erase(motionPath);
+    }
 
     // ステートマシンのパラメータ操作（C# Entity.SetAnimatorFloat 等から呼ばれる）。
     void SetAnimatorFloat(std::uint32_t entityId, const std::string& name, float value);
