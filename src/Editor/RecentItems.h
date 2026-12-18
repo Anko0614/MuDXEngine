@@ -93,9 +93,23 @@ inline std::string NormalizeRecentPathForStorage(const std::string& path) {
             c = '/';
         }
     }
-    // UNC（//server/share）は先頭の2つの区切りを保つ。
-    const bool unc = converted.size() > 2 && converted[0] == '/' && converted[1] == '/' &&
-                     converted[2] != '/';
+    // 拡張パス接頭辞（//?/C:/...）は通常のドライブ表記へ寄せる
+    // （同じファイルが別項目として重複しないようにする）。
+    if (converted.size() > 4 && converted.compare(0, 4, "//?/") == 0 &&
+        ((converted[4] >= 'A' && converted[4] <= 'Z') ||
+         (converted[4] >= 'a' && converted[4] <= 'z')) &&
+        converted.size() > 5 && converted[5] == ':') {
+        converted = converted.substr(4);
+    } else if (converted.size() > 8 && converted.compare(0, 8, "//?/UNC/") == 0) {
+        converted = "//" + converted.substr(8);
+    }
+    // UNC（//server/share）は先頭の2つの区切りを保つ。区切りが3つ以上
+    // 重なった表記（///server/share）もUNCとして扱う。
+    std::size_t leadingSlashes = 0;
+    while (leadingSlashes < converted.size() && converted[leadingSlashes] == '/') {
+        ++leadingSlashes;
+    }
+    const bool unc = leadingSlashes >= 2 && leadingSlashes < converted.size();
     const bool absolute = converted[0] == '/';
 
     std::vector<std::string> rawParts = recent_detail::RecentSplitPath(converted);

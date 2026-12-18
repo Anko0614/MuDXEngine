@@ -1478,7 +1478,8 @@ void SceneRenderer::DrawSelectionOutline(const std::vector<RenderItem*>& items,
     D3D11_VIEWPORT viewport{};
     UINT viewportCount = 1;
     context->RSGetViewports(&viewportCount, &viewport);
-    if (viewport.Width <= 0.0f || viewport.Height <= 0.0f) {
+    if (!std::isfinite(viewport.Width) || !std::isfinite(viewport.Height) ||
+        viewport.Width <= 0.0f || viewport.Height <= 0.0f) {
         return;
     }
 
@@ -1733,7 +1734,7 @@ void SceneRenderer::DrawSprites(const Scene& scene, const Core::Mat4& view,
         if (!entity.spriteRenderer && !entity.textRenderer) {
             continue;
         }
-        const Core::Mat4 world = scene.GetWorldMatrix(entity);
+        const Core::Mat4 world = WorldMatrixOf(scene, entity);
         const Core::Vec3 worldPosition{world.m[3][0], world.m[3][1], world.m[3][2]};
         const Core::Vec3 viewPosition = Core::Mat4TransformPoint(view, worldPosition);
         if (entity.spriteRenderer) {
@@ -1900,7 +1901,7 @@ void SceneRenderer::DrawParticles(const Scene& scene, const ParticleSystem& part
     std::vector<Vertex> vertices;
     for (const EmitterDraw& draw : draws) {
         const ParticleEmitterComponent& emitter = *draw.entity->particleEmitter;
-        const Core::Mat4 world = scene.GetWorldMatrix(*draw.entity);
+        const Core::Mat4 world = WorldMatrixOf(scene, *draw.entity);
         const float worldScale =
             Core::Mat4TransformDirection(world, {1.0f, 0.0f, 0.0f}).Length();
 
@@ -1976,8 +1977,10 @@ void SceneRenderer::DrawSky(const Scene& scene, const Core::Mat4& viewProjection
     constants.sunDirection = {sunDirection.x, sunDirection.y, sunDirection.z,
                               sky.sunEnabled ? 1.0f : 0.0f};
     const Core::Color sunLinear = SkyColorToLinear(m_lightColor);
+    // 非有限のライト強さ・太陽倍率で定数が NaN にならないようにする。
+    const float lightIntensity = SkyClampFinite(m_lightDirection.a, 0.0f, 10000.0f, 0.0f);
     const float sunScale =
-        std::max(m_lightDirection.a, 0.0f) * std::clamp(sky.sunIntensity, 0.0f, 10.0f);
+        lightIntensity * SkyClampFinite(sky.sunIntensity, 0.0f, 10.0f, 1.0f);
     constants.sunColor = {sunLinear.r * sunScale, sunLinear.g * sunScale,
                           sunLinear.b * sunScale, 1.0f};
 
@@ -1990,10 +1993,10 @@ void SceneRenderer::DrawSky(const Scene& scene, const Core::Mat4& viewProjection
             useTexture = false;
         }
     }
-    const float cosRadius =
-        std::cos(std::clamp(sky.sunSizeDegrees, 0.1f, 30.0f) * kSkyPi / 180.0f);
-    constants.skyParams = {std::clamp(sky.gradientExponent, 0.05f, 8.0f), cosRadius,
-                           useTexture ? 1.0f : 0.0f, 0.0f};
+    const float cosRadius = std::cos(
+        SkyClampFinite(sky.sunSizeDegrees, 0.1f, 30.0f, 1.5f) * kSkyPi / 180.0f);
+    constants.skyParams = {SkyClampFinite(sky.gradientExponent, 0.05f, 8.0f, 0.6f),
+                           cosRadius, useTexture ? 1.0f : 0.0f, 0.0f};
 
     m_skyVertexShader.Bind(context);
     m_skyPixelShader.Bind(context);
@@ -2036,7 +2039,8 @@ void SceneRenderer::DrawScreenUi(const Scene& scene, const ScreenUiSystem* scree
     D3D11_VIEWPORT viewport{};
     UINT viewportCount = 1;
     context->RSGetViewports(&viewportCount, &viewport);
-    if (viewport.Width <= 0.0f || viewport.Height <= 0.0f) {
+    if (!std::isfinite(viewport.Width) || !std::isfinite(viewport.Height) ||
+        viewport.Width <= 0.0f || viewport.Height <= 0.0f) {
         return;
     }
     const float screenWidth = viewport.Width;
@@ -2069,7 +2073,10 @@ void SceneRenderer::DrawScreenUi(const Scene& scene, const ScreenUiSystem* scree
                                 const Core::Color& tint, float uvScaleX, float uvScaleY,
                                 float uvOffsetX, float uvOffsetY,
                                 ID3D11ShaderResourceView* view) {
-        if (quadWidth <= 0.0f || quadHeight <= 0.0f) {
+        // 非有限の座標・大きさは描かない（NaN は <= 比較を通り抜けるため）。
+        if (!std::isfinite(centerX) || !std::isfinite(centerY) ||
+            !std::isfinite(quadWidth) || !std::isfinite(quadHeight) ||
+            quadWidth <= 0.0f || quadHeight <= 0.0f) {
             return;
         }
         SpriteConstants constants;
@@ -2210,6 +2217,55 @@ void SceneRenderer::DrawScreenUi(const Scene& scene, const ScreenUiSystem* scree
     m_constantBuffer.BindPixelShader(context, 0);
 }
 
+Core::Mat4 SceneRenderer::WorldMatrixOf(const Scene& scene, const Entity& entity) {
+    if (m_worldCacheScene != &scene) {
+        m_worldCacheScene = &scene;
+        m_worldCacheById.clear();
+        m_worldCache.clear();
+        m_worldCacheById.reserve(scene.GetEntities().size());
+        for (const Entity& candidate : scene.GetEntities()) {
+            m_worldCacheById.emplace(candidate.id, &candidate);
+        }
+    }
+    const auto cached = m_worldCache.find(entity.id);
+    if (cached != m_worldCache.end()) {
+        return cached->second;
+    }
+    // 祖先を辿って未計算分を集め、ルート側から合成してメモ化する。
+    // 循環した親子関係では GetWorldMatrix の打ち切り結果に合わせ、その都度計算する。
+    std::vector<const Entity*> path;
+    std::unordered_set<std::uint32_t> pathSet;
+    const Entity* cursor = &entity;
+    bool cyclic = false;
+    while (cursor && m_worldCache.find(cursor->id) == m_worldCache.end()) {
+        if (!pathSet.insert(cursor->id).second) {
+            cyclic = true;
+            break;
+        }
+        path.push_back(cursor);
+        if (cursor->parentId == 0) {
+            break;
+        }
+        const auto it = m_worldCacheById.find(cursor->parentId);
+        cursor = it != m_worldCacheById.end() ? it->second : nullptr;
+    }
+    if (cyclic) {
+        return scene.GetWorldMatrix(entity);
+    }
+    for (auto it = path.rbegin(); it != path.rend(); ++it) {
+        const Entity* current = *it;
+        Core::Mat4 world = Core::Mat4ComposeTRS(current->transform.position,
+                                                current->transform.rotation,
+                                                current->transform.scale);
+        const auto parentIt = m_worldCache.find(current->parentId);
+        if (current->parentId != 0 && parentIt != m_worldCache.end()) {
+            world = Core::Mat4Multiply(world, parentIt->second);
+        }
+        m_worldCache[current->id] = world;
+    }
+    return m_worldCache[entity.id];
+}
+
 void SceneRenderer::Render(const Scene& scene, const Core::Mat4& view,
                            const Core::Mat4& projection,
                            const std::vector<std::uint32_t>& selectedIds, bool drawGrid,
@@ -2217,6 +2273,11 @@ void SceneRenderer::Render(const Scene& scene, const Core::Mat4& view,
                            const AnimationSystem* animation,
                            const ScreenUiSystem* screenUi) {
     ID3D11DeviceContext* context = m_graphics->GetContext();
+
+    // ワールド行列キャッシュはフレームごとに作り直す（変換は毎フレーム変わる）。
+    m_worldCacheScene = nullptr;
+    m_worldCache.clear();
+    m_worldCacheById.clear();
 
     // ドローコール計測を始める（サムネイル描画など Render 外の描画は数えない）。
     m_currentDrawCallStats = DrawCallStats{};
@@ -2231,7 +2292,7 @@ void SceneRenderer::Render(const Scene& scene, const Core::Mat4& view,
     const Entity* shadowLight = scene.FindShadowLight();
     const Entity* light = shadowLight ? shadowLight : scene.FindLight();
     if (light) {
-        const Core::Mat4 world = scene.GetWorldMatrix(*light);
+        const Core::Mat4 world = WorldMatrixOf(scene, *light);
         Core::Vec3 forward =
             Core::Mat4TransformDirection(world, {0.0f, 0.0f, 1.0f}).Normalized();
         if (forward.Length() <= 0.0f) {
@@ -2277,7 +2338,7 @@ void SceneRenderer::Render(const Scene& scene, const Core::Mat4& view,
             item.useSubMeshTextures = true;
         }
         item.hasTransparentSubMesh = item.useSubMeshTextures && !item.mesh->subMeshes.empty();
-        item.world = scene.GetWorldMatrix(entity);
+        item.world = WorldMatrixOf(scene, entity);
         item.tint = entity.meshRenderer->color;
         item.uvRepeat = entity.meshRenderer->uvRepeat;
         item.materialRoughness = entity.meshRenderer->materialRoughness;
@@ -2358,8 +2419,9 @@ void SceneRenderer::Render(const Scene& scene, const Core::Mat4& view,
                                         inverseView.m[3][2]};
         std::sort(transparentItems.begin(), transparentItems.end(),
                   [&](const RenderItem* a, const RenderItem* b) {
-                      const Core::Vec3 pa = scene.GetWorldPosition(*a->entity);
-                      const Core::Vec3 pb = scene.GetWorldPosition(*b->entity);
+                      // 位置は計算済みのワールド行列から取る（比較のたびに再計算しない）。
+                      const Core::Vec3 pa{a->world.m[3][0], a->world.m[3][1], a->world.m[3][2]};
+                      const Core::Vec3 pb{b->world.m[3][0], b->world.m[3][1], b->world.m[3][2]};
                       const float da = Core::Vec3Dot(pa - cameraPosition, pa - cameraPosition);
                       const float db = Core::Vec3Dot(pb - cameraPosition, pb - cameraPosition);
                       return da > db;
@@ -2393,17 +2455,26 @@ void SceneRenderer::Render(const Scene& scene, const Core::Mat4& view,
         // ステンシルで本体の場所を避けてシルエットに沿った輪郭を描く。
         std::vector<RenderItem*> outlineItems;
         std::unordered_set<std::uint32_t> outlinedEntityIds;
+        // 親の対応表で辿る（FindEntity の線形探索が連鎖しないようにする）。
+        std::unordered_map<std::uint32_t, std::uint32_t> parentById;
+        parentById.reserve(scene.GetEntities().size());
+        for (const Entity& entity : scene.GetEntities()) {
+            parentById.emplace(entity.id, entity.parentId);
+        }
         for (RenderItem& item : renderItems) {
             // 選択エンティティ自身か、その子孫か（親をたどって判定する）。
             bool inSelection = false;
-            const Entity* cursor = item.entity;
-            for (std::size_t depth = 0; cursor && depth <= scene.GetEntities().size();
-                 ++depth) {
-                if (selectedSet.find(cursor->id) != selectedSet.end()) {
+            std::uint32_t cursorId = item.entity->id;
+            for (std::size_t depth = 0; depth <= scene.GetEntities().size(); ++depth) {
+                if (selectedSet.find(cursorId) != selectedSet.end()) {
                     inSelection = true;
                     break;
                 }
-                cursor = cursor->parentId != 0 ? scene.FindEntity(cursor->parentId) : nullptr;
+                const auto it = parentById.find(cursorId);
+                if (it == parentById.end() || it->second == 0) {
+                    break;
+                }
+                cursorId = it->second;
             }
             if (inSelection) {
                 outlineItems.push_back(&item);
@@ -2431,7 +2502,7 @@ void SceneRenderer::Render(const Scene& scene, const Core::Mat4& view,
             }
             // UI要素の選択枠は DrawScreenUi 側で画面空間に描くため、ここでは出さない。
             if (!hasOutline && !selected->uiElement) {
-                Core::Mat4 world = scene.GetWorldMatrix(*selected);
+                Core::Mat4 world = WorldMatrixOf(scene, *selected);
                 if (selected->spriteRenderer) {
                     // スプライトは四角形の大きさに合わせた薄い枠にする。
                     world = Core::Mat4Multiply(
@@ -2450,7 +2521,7 @@ void SceneRenderer::Render(const Scene& scene, const Core::Mat4& view,
             // 物理判定（Scene側）と一致させるため、回転を除いた軸平行の形状で描く。
             if (selected->collider) {
                 const ColliderComponent& collider = *selected->collider;
-                const Core::Mat4 entityWorld = scene.GetWorldMatrix(*selected);
+                const Core::Mat4 entityWorld = WorldMatrixOf(scene, *selected);
                 const Core::Vec3 worldScale{
                     Core::Vec3{entityWorld.m[0][0], entityWorld.m[0][1], entityWorld.m[0][2]}
                         .Length(),
@@ -2464,8 +2535,10 @@ void SceneRenderer::Render(const Scene& scene, const Core::Mat4& view,
                 // メッシュ表面と深度が一致して線が消えないよう、わずかに大きく描く。
                 constexpr float kColliderFrameScale = 1.02f;
                 // Boxは物理側と同じ真のAABB（|回転×スケール| × 半幅 × 2）で描く。
-                const Core::Vec3 half{collider.size.x * 0.5f, collider.size.y * 0.5f,
-                                      collider.size.z * 0.5f};
+                // 負の大きさは物理側と同じく0として扱う。
+                const Core::Vec3 half{std::max(collider.size.x, 0.0f) * 0.5f,
+                                      std::max(collider.size.y, 0.0f) * 0.5f,
+                                      std::max(collider.size.z, 0.0f) * 0.5f};
                 const Core::Vec3 aabbSize{
                     (half.x * std::abs(entityWorld.m[0][0]) +
                      half.y * std::abs(entityWorld.m[1][0]) +

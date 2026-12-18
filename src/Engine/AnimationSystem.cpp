@@ -1109,6 +1109,10 @@ float AnimationSystem::GetBlinkWeight(std::uint32_t entityId) const {
 
 void AnimationSystem::SetBlendShape(std::uint32_t entityId, const std::string& name,
                                     float weight) {
+    // 非有限のウェイトは頂点へNaNを伝播させるため受け付けない。
+    if (!std::isfinite(weight)) {
+        return;
+    }
     m_states[entityId].weights[name] = weight;
 }
 
@@ -1213,6 +1217,10 @@ bool AnimationSystem::IsAnimationPlaying(std::uint32_t entityId) const {
 
 void AnimationSystem::SetAnimatorFloat(std::uint32_t entityId, const std::string& name,
                                        float value) {
+    // 非有限値は遷移条件の比較を常に偽にしてしまうため受け付けない。
+    if (!std::isfinite(value)) {
+        return;
+    }
     m_states[entityId].floatParameters[name] = value;
 }
 

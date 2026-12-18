@@ -90,10 +90,12 @@ public:
     void SuppressMouseUntilRelease();
 
     // 画面固定UIがマウス入力を消費しているかを設定する（Play / Player中）。
-    // 消費中はステップ用マウス移動量とマウスボタン押下がゲーム側へ
+    // 消費中はステップ用マウス移動量と左ボタン押下がゲーム側へ
     // 渡らない（UIボタン上のクリックでカメラ等が反応しないように）。
-    // フレーム単位の判定（IsMouseButtonPressed 等、エディタ自身の操作用）は
-    // 消費しない。毎フレーム、ステップ実行前に設定すること。
+    // 右・中ボタンの押下と、そのドラッグ中の移動量は渡る（UIは左クリック
+    // だけを扱うため）。フレーム単位の判定（IsMouseButtonPressed 等、
+    // エディタ自身の操作用）は消費しない。毎フレーム、ステップ実行前に
+    // 設定すること。
     void SetUiMouseConsumed(bool consumed);
     bool IsUiMouseConsumed() const { return m_uiMouseConsumed; }
 

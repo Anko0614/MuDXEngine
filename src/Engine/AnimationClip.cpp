@@ -314,7 +314,11 @@ bool LoadMotionFbx(const std::wstring& path, MotionData& out) {
     for (std::size_t s = 0; s < scene->anim_stacks.count; ++s) {
         const ufbx_anim_stack* stack = scene->anim_stacks.data[s];
         const double duration = stack->time_end - stack->time_begin;
-        if (duration <= 0.0) {
+        // 異常な時間範囲（非有限・巨大）では確保が破綻するためクリップごと飛ばす。
+        const int frameCount =
+            ComputeClipFrameCount(duration, kSampleRate, boneNodes.size());
+        if (frameCount <= 0) {
+            Core::LogError("LoadMotionFbx: clip skipped (invalid or too long duration)");
             continue;
         }
         AnimationClipData clip;
@@ -324,8 +328,6 @@ bool LoadMotionFbx(const std::wstring& path, MotionData& out) {
         }
         clip.duration = static_cast<float>(duration);
         clip.sampleRate = kSampleRate;
-        const int frameCount =
-            std::max(2, static_cast<int>(std::ceil(duration * kSampleRate)) + 1);
         clip.tracks.resize(boneNodes.size());
         for (std::size_t b = 0; b < boneNodes.size(); ++b) {
             clip.tracks[b].bone = static_cast<int>(b);

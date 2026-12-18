@@ -1,6 +1,7 @@
 #include "AudioSystem.h"
 
 #include <algorithm>
+#include <cmath>
 #include <filesystem>
 #include <vector>
 
@@ -177,8 +178,11 @@ void AudioSystem::PlayInternal(const std::string& relativePath, float volume, bo
     if (FAILED(freeVoice->voice->SubmitSourceBuffer(&buffer))) {
         return;
     }
-    freeVoice->voice->SetVolume(std::clamp(volume, 0.0f, 4.0f));
-    freeVoice->voice->SetFrequencyRatio(std::clamp(pitch, 0.25f, 4.0f));
+    // std::clamp はNaNをそのまま通すため、非有限値は既定値へ落とす。
+    freeVoice->voice->SetVolume(
+        std::isfinite(volume) ? std::clamp(volume, 0.0f, 4.0f) : 1.0f);
+    freeVoice->voice->SetFrequencyRatio(
+        std::isfinite(pitch) ? std::clamp(pitch, 0.25f, 4.0f) : 1.0f);
     // 一時停止中は開始せず、再開時に先頭から鳴らす。
     freeVoice->paused = m_paused;
     if (!m_paused) {
@@ -240,7 +244,8 @@ void AudioSystem::ResumeAll() {
 void AudioSystem::SetMasterVolume(float volume) {
 #if defined(_WIN32)
     if (m_impl->masteringVoice) {
-        m_impl->masteringVoice->SetVolume(std::clamp(volume, 0.0f, 4.0f));
+        m_impl->masteringVoice->SetVolume(
+            std::isfinite(volume) ? std::clamp(volume, 0.0f, 4.0f) : 1.0f);
     }
 #else
     (void)volume;

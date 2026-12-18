@@ -19,8 +19,16 @@ namespace MuDX::Engine {
 
 inline constexpr float kSkyPi = 3.14159265f;
 
+// 非有限値を既定値へ落としてから範囲へ丸める（std::clamp は NaN を
+// そのまま通すため、壊れた設定値が NaN の空にならないようにする）。
+inline float SkyClampFinite(float value, float low, float high, float fallback) {
+    return std::isfinite(value) ? std::clamp(value, low, high) : fallback;
+}
+
 // sRGB（表示用）の1成分をリニアへ変換する（シェーダの SrgbToLinear と同じ式）。
+// 非有限値と範囲外の値は有限な範囲へ丸める（pow の溢れで inf を作らない）。
 inline float SkySrgbToLinear(float c) {
+    c = SkyClampFinite(c, 0.0f, 4.0f, 0.0f);
     const float lo = c / 12.92f;
     const float hi = std::pow(std::max((c + 0.055f) / 1.055f, 0.0f), 2.4f);
     return c <= 0.04045f ? lo : hi;
@@ -28,7 +36,7 @@ inline float SkySrgbToLinear(float c) {
 
 // リニアの1成分をsRGB（表示用）へ変換する（シェーダの LinearToSrgb と同じ式）。
 inline float SkyLinearToSrgb(float c) {
-    c = std::clamp(c, 0.0f, 1.0f);
+    c = SkyClampFinite(c, 0.0f, 1.0f, 0.0f);
     const float lo = c * 12.92f;
     const float hi = 1.055f * std::pow(c, 1.0f / 2.4f) - 0.055f;
     return c <= 0.0031308f ? lo : hi;
@@ -54,6 +62,10 @@ inline Core::Color SkyLerpColor(const Core::Color& a, const Core::Color& b, floa
 // 太陽ディスクの被覆率（0〜1）。cosAngle は視線と太陽方向の内積、
 // cosRadius はディスク半径の余弦。境界はわずかにぼかす。
 inline float SkySunDiscFactor(float cosAngle, float cosRadius) {
+    if (!std::isfinite(cosAngle) || !std::isfinite(cosRadius)) {
+        return 0.0f;
+    }
+    cosRadius = std::clamp(cosRadius, -1.0f, 1.0f);
     // ぼかし幅は半径が小さいほど狭くする（境界の段差を目立たせない程度）。
     const float soft = std::max((1.0f - cosRadius) * 0.25f, 0.0002f);
     const float t = std::clamp((cosAngle - (cosRadius - soft)) / (2.0f * soft), 0.0f, 1.0f);
@@ -62,8 +74,17 @@ inline float SkySunDiscFactor(float cosAngle, float cosRadius) {
 
 // 太陽周辺の明るさ（グロー）。内積が正の範囲でなだらかに増える。
 inline float SkySunGlowFactor(float cosAngle) {
-    const float c = std::max(cosAngle, 0.0f);
+    if (!std::isfinite(cosAngle)) {
+        return 0.0f;
+    }
+    const float c = std::clamp(cosAngle, 0.0f, 1.0f);
     return std::pow(c, 350.0f) * 0.6f + std::pow(c, 8.0f) * 0.12f;
+}
+
+// 方向ベクトルを安全に正規化する（非有限・零ベクトルは前方へ落とす）。
+inline Core::Vec3 SkySafeDirection(Core::Vec3 direction) {
+    const Core::Vec3 normalized = direction.Normalized();
+    return normalized.Length() > 0.0f ? normalized : Core::Vec3{0.0f, 0.0f, 1.0f};
 }
 
 // 視線方向から空の色を求める（グラデーション＋太陽、リニア空間）。
@@ -75,7 +96,9 @@ inline Core::Color EvaluateSkyGradientLinear(const SkySettings& sky, Core::Vec3 
     const Core::Color zenith = SkyColorToLinear(sky.zenithColor);
     const Core::Color horizon = SkyColorToLinear(sky.horizonColor);
     const Core::Color ground = SkyColorToLinear(sky.groundColor);
-    const float exponent = std::clamp(sky.gradientExponent, 0.05f, 8.0f);
+    const float exponent = SkyClampFinite(sky.gradientExponent, 0.05f, 8.0f, 0.6f);
+    direction = SkySafeDirection(direction);
+    sunDirection = SkySafeDirection(sunDirection);
 
     Core::Color color;
     if (direction.y >= 0.0f) {
@@ -90,14 +113,15 @@ inline Core::Color EvaluateSkyGradientLinear(const SkySettings& sky, Core::Vec3 
 
     if (sky.sunEnabled) {
         const float cosAngle = Core::Vec3Dot(direction, sunDirection);
-        const float cosRadius =
-            std::cos(std::clamp(sky.sunSizeDegrees, 0.1f, 30.0f) * kSkyPi / 180.0f);
+        const float cosRadius = std::cos(
+            SkyClampFinite(sky.sunSizeDegrees, 0.1f, 30.0f, 1.5f) * kSkyPi / 180.0f);
         const float disc = SkySunDiscFactor(cosAngle, cosRadius);
         const float glow = SkySunGlowFactor(cosAngle);
         const float sunAmount = disc + glow * (1.0f - disc);
-        color.r += sunColorLinear.r * sunAmount;
-        color.g += sunColorLinear.g * sunAmount;
-        color.b += sunColorLinear.b * sunAmount;
+        // 太陽色の非有限成分は0として扱う（NaN×0で空全体が NaN にならない）。
+        color.r += SkyClampFinite(sunColorLinear.r, 0.0f, 10000.0f, 0.0f) * sunAmount;
+        color.g += SkyClampFinite(sunColorLinear.g, 0.0f, 10000.0f, 0.0f) * sunAmount;
+        color.b += SkyClampFinite(sunColorLinear.b, 0.0f, 10000.0f, 0.0f) * sunAmount;
     }
     color.a = 1.0f;
     return color;
@@ -116,9 +140,11 @@ inline Core::Color EvaluateSkyGradient(const SkySettings& sky, Core::Vec3 direct
 // 経度の継ぎ目（-Z方向）では u が 0/1 を跨ぐため、サンプラーは繰り返し
 // （Wrap）で読むこと。
 inline Core::Vec2 SkyPanoramaUv(Core::Vec3 direction) {
-    const float u = 0.5f + std::atan2(direction.x, direction.z) / (2.0f * kSkyPi);
-    const float v =
-        0.5f - std::asin(std::clamp(direction.y, -1.0f, 1.0f)) / kSkyPi;
+    const float x = std::isfinite(direction.x) ? direction.x : 0.0f;
+    const float y = std::isfinite(direction.y) ? direction.y : 0.0f;
+    const float z = std::isfinite(direction.z) ? direction.z : 0.0f;
+    const float u = 0.5f + std::atan2(x, z) / (2.0f * kSkyPi);
+    const float v = 0.5f - std::asin(std::clamp(y, -1.0f, 1.0f)) / kSkyPi;
     return {u, v};
 }
 

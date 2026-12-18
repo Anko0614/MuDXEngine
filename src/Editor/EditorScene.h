@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <map>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -64,7 +65,12 @@ private:
     void BuildDefaultDockLayout(unsigned int dockspaceId);
     void DrawMenuBar();
     void DrawHierarchyPanel();
-    void DrawHierarchyNode(Engine::Entity& entity, const HierarchyFilterResult& filter);
+    // childrenById は表示対象の子一覧（親ID→子ID列）、entityById はID→エンティティの
+    // 対応表（どちらもパネル側で一度だけ作る。行ごとに全件走査しないため）。
+    void DrawHierarchyNode(
+        Engine::Entity& entity, const HierarchyFilterResult& filter,
+        const std::unordered_map<std::uint32_t, std::vector<std::uint32_t>>& childrenById,
+        const std::unordered_map<std::uint32_t, Engine::Entity*>& entityById);
     // Hierarchyのドラッグ並び替えの状態を更新する（ドラッグ中の判定用情報を作る）。
     void UpdateHierarchyDragState();
     // ドロップ先の表示（挿入線・ハイライト）を描く。直前に描いた行が対象。
@@ -433,7 +439,6 @@ private:
     AssetReferenceIndex m_assetRefIndex;   // ファイル走査のキャッシュ
     bool m_assetRefCacheValid = false;
     std::string m_assetRefFingerprint;     // 前回走査時の指紋
-    std::vector<std::string> m_sceneFileStamps; // シーンファイルの更新情報（指紋用）
     // 参照ジャンプの保留（シーンを開いた後に選択するエンティティ）。
     bool m_pendingRefSelect = false;
     std::wstring m_pendingRefScenePath;

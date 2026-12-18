@@ -64,17 +64,33 @@ inline float ComputeUiScale(float screenWidth, float screenHeight, float referen
 }
 
 // 要素1件の画面ピクセル矩形を求める。
+// 非有限の画面サイズ・offset・size は安全な値へ丸め、矩形が有限になる
+// ようにする（壊れた値で描画行列や判定が NaN になるのを防ぐ）。
 inline UiRectF ComputeUiRect(const UiElementComponent& element, float screenWidth,
                              float screenHeight, float referenceWidth,
                              float referenceHeight) {
     const float scale = ComputeUiScale(screenWidth, screenHeight, referenceWidth,
                                        referenceHeight);
+    const float safeScreenWidth = std::isfinite(screenWidth) ? screenWidth : 0.0f;
+    const float safeScreenHeight = std::isfinite(screenHeight) ? screenHeight : 0.0f;
+    const float offsetX = std::isfinite(element.offset.x)
+                              ? std::clamp(element.offset.x, -1000000.0f, 1000000.0f)
+                              : 0.0f;
+    const float offsetY = std::isfinite(element.offset.y)
+                              ? std::clamp(element.offset.y, -1000000.0f, 1000000.0f)
+                              : 0.0f;
+    const float sizeX = std::isfinite(element.size.x)
+                            ? std::clamp(element.size.x, 0.0f, 1000000.0f)
+                            : 0.0f;
+    const float sizeY = std::isfinite(element.size.y)
+                            ? std::clamp(element.size.y, 0.0f, 1000000.0f)
+                            : 0.0f;
     const Core::Vec2 fraction = UiAnchorFraction(element.anchor);
-    const float anchorX = fraction.x * screenWidth + element.offset.x * scale;
-    const float anchorY = fraction.y * screenHeight + element.offset.y * scale;
+    const float anchorX = fraction.x * safeScreenWidth + offsetX * scale;
+    const float anchorY = fraction.y * safeScreenHeight + offsetY * scale;
     UiRectF rect;
-    rect.width = std::max(element.size.x, 0.0f) * scale;
-    rect.height = std::max(element.size.y, 0.0f) * scale;
+    rect.width = sizeX * scale;
+    rect.height = sizeY * scale;
     rect.x = anchorX - fraction.x * rect.width;
     rect.y = anchorY - fraction.y * rect.height;
     return rect;
@@ -139,6 +155,8 @@ enum class UiButtonVisualState {
 // 続いている間は ConsumedMouse が true になる。呼び出し側はこれを
 // ゲーム入力へ伝え、マウスボタンと移動量がゲーム側へ渡らないようにする。
 // 画像・テキストは消費しない（HUD表示がカメラ操作を邪魔しないため）。
+// ただし押下がUI外で始まったドラッグは、ボタン上へ入っても消費しない
+// （ゲーム側のドラッグ途中で押下が途切れたように見えるのを防ぐ）。
 class ScreenUiSystem {
 public:
     // 1フレーム分のボタン判定を進める。
@@ -160,6 +178,10 @@ public:
         if (leftPressed && m_hoveredId != 0) {
             m_pressedId = m_hoveredId;
             m_pressStarted = true;
+        } else if (leftPressed) {
+            // 押下がUI外で始まった。このドラッグが終わるまでは、ボタン上へ
+            // 入っても消費しない（ゲーム側のドラッグを途中で奪わない）。
+            m_dragFromOutside = true;
         }
         if (leftReleased) {
             if (m_pressedId != 0 && m_pressedId == m_hoveredId) {
@@ -170,8 +192,9 @@ public:
         if (!leftDown) {
             // 離上エッジを取りこぼしても押下が残らないようにする。
             m_pressedId = 0;
+            m_dragFromOutside = false;
         }
-        m_consumed = m_hoveredId != 0 || m_pressedId != 0;
+        m_consumed = (m_hoveredId != 0 || m_pressedId != 0) && !m_dragFromOutside;
     }
 
     // 状態を初期化する（シーン切替・Play開始/終了時）。
@@ -179,6 +202,7 @@ public:
         m_hoveredId = 0;
         m_pressedId = 0;
         m_pressStarted = false;
+        m_dragFromOutside = false;
         m_consumed = false;
         m_clicks.clear();
     }
@@ -215,16 +239,19 @@ public:
 
 private:
     // 指定点にある最前面の操作可能ボタン（無ければ0）。
+    // 最前面のボタンが無効な場合は、その下のボタンへ透過させず0を返す
+    // （無効ボタンの見た目で覆われた領域がクリックできてしまうのを防ぐ）。
+    // 画像・テキストは判定を遮らない（ボタン上のアイコン等を想定する）。
     static std::uint32_t HitTestButton(const Scene& scene, float screenWidth,
                                        float screenHeight, float px, float py) {
         const std::vector<UiDrawItem> items =
             CollectUiDrawItems(scene, screenWidth, screenHeight);
         for (auto it = items.rbegin(); it != items.rend(); ++it) {
             const UiElementComponent& element = *it->entity->uiElement;
-            if (element.kind == UiElementKind::Button && element.interactable &&
-                it->rect.Contains(px, py)) {
-                return it->entity->id;
+            if (element.kind != UiElementKind::Button || !it->rect.Contains(px, py)) {
+                continue;
             }
+            return element.interactable ? it->entity->id : 0;
         }
         return 0;
     }
@@ -239,6 +266,7 @@ private:
     std::uint32_t m_hoveredId = 0;
     std::uint32_t m_pressedId = 0;
     bool m_pressStarted = false;
+    bool m_dragFromOutside = false; // UI外で始まった押下が続いているか
     bool m_consumed = false;
     std::vector<std::uint32_t> m_clicks;
 };

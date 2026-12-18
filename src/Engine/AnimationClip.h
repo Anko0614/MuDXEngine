@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -65,6 +67,25 @@ struct MotionData {
 // 全アニメーションスタックを30fpsでサンプリングしてクリップ化する。
 // アニメーションが無い場合は false。
 bool LoadMotionFbx(const std::wstring& path, MotionData& out);
+
+// クリップのサンプリングフレーム数を求める。壊れたFBXの異常な時間範囲で
+// int変換の未定義動作や巨大確保にならないよう、非有限・非正の長さは0、
+// 行列の総数（ボーン数×フレーム数）が上限を超える場合は0を返す
+// （0は「このクリップは読み込まない」を意味する）。
+inline int ComputeClipFrameCount(double durationSeconds, double sampleRate,
+                                 std::size_t boneCount) {
+    if (!std::isfinite(durationSeconds) || !std::isfinite(sampleRate) ||
+        durationSeconds <= 0.0 || sampleRate <= 0.0 || boneCount == 0) {
+        return 0;
+    }
+    constexpr double kMaxMatrices = 4000000.0; // 行列400万件（約256MB）まで
+    const double frames = std::ceil(durationSeconds * sampleRate) + 1.0;
+    if (!std::isfinite(frames) || frames * static_cast<double>(boneCount) > kMaxMatrices) {
+        return 0;
+    }
+    const int frameCount = static_cast<int>(frames);
+    return frameCount < 2 ? 2 : frameCount;
+}
 
 // モデル側ボーンへの対応付け1件。
 // 複数のモーションボーンが1つのモデルボーンへ対応する場合（Spine1+Spine2→Chestなど）は

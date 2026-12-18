@@ -1,5 +1,6 @@
 #include "EditorScene.h"
 
+#include "BuildAssetCollect.h"
 #include "BuildAssetScan.h"
 #include "EditorSettings.h"
 #include "InspectorFields.h"
@@ -1313,16 +1314,26 @@ SphereBounds EditorScene::ComputeSelectionBounds() {
     }
     const std::unordered_set<std::uint32_t> selected(m_selectedIds.begin(),
                                                      m_selectedIds.end());
+    // 親の対応表で辿る（FindEntity の線形探索が連鎖すると大きなシーンで遅くなる）。
+    std::unordered_map<std::uint32_t, std::uint32_t> parentById;
+    parentById.reserve(m_scene.GetEntities().size());
+    for (const Engine::Entity& entity : m_scene.GetEntities()) {
+        parentById.emplace(entity.id, entity.parentId);
+    }
     for (const Engine::Entity& entity : m_scene.GetEntities()) {
         // 選択エンティティ自身か、その子孫か（親をたどって判定する）。
         bool inSelection = false;
-        const Engine::Entity* cursor = &entity;
-        for (std::size_t depth = 0; cursor && depth <= m_scene.GetEntities().size(); ++depth) {
-            if (selected.find(cursor->id) != selected.end()) {
+        std::uint32_t cursorId = entity.id;
+        for (std::size_t depth = 0; depth <= m_scene.GetEntities().size(); ++depth) {
+            if (selected.find(cursorId) != selected.end()) {
                 inSelection = true;
                 break;
             }
-            cursor = cursor->parentId != 0 ? m_scene.FindEntity(cursor->parentId) : nullptr;
+            const auto it = parentById.find(cursorId);
+            if (it == parentById.end() || it->second == 0) {
+                break;
+            }
+            cursorId = it->second;
         }
         if (!inSelection) {
             continue;
@@ -2596,49 +2607,7 @@ void EditorScene::BuildGame() {
     std::set<std::string> assetPaths;
     std::vector<std::string> scriptPaths;
     const auto collectFromScene = [&assetPaths, &scriptPaths](const Engine::Scene& scene) {
-        for (const Engine::Entity& entity : scene.GetEntities()) {
-            if (entity.meshRenderer) {
-                if (!entity.meshRenderer->texturePath.empty()) {
-                    assetPaths.insert(entity.meshRenderer->texturePath);
-                }
-                if (!entity.meshRenderer->modelPath.empty()) {
-                    assetPaths.insert(entity.meshRenderer->modelPath);
-                }
-            }
-            if (entity.spriteRenderer && !entity.spriteRenderer->texturePath.empty()) {
-                assetPaths.insert(entity.spriteRenderer->texturePath);
-            }
-            if (entity.textRenderer && !entity.textRenderer->fontPath.empty()) {
-                assetPaths.insert(entity.textRenderer->fontPath);
-            }
-            if (entity.audioSource && !entity.audioSource->clipPath.empty()) {
-                assetPaths.insert(entity.audioSource->clipPath);
-            }
-            if (entity.animator) {
-                if (!entity.animator->motionPath.empty()) {
-                    assetPaths.insert(entity.animator->motionPath);
-                }
-                for (const Engine::AnimationState& state : entity.animator->states) {
-                    if (!state.motionPath.empty()) {
-                        assetPaths.insert(state.motionPath);
-                    }
-                }
-            }
-            if (entity.particleEmitter && !entity.particleEmitter->texturePath.empty()) {
-                assetPaths.insert(entity.particleEmitter->texturePath);
-            }
-            if (entity.uiElement) {
-                if (!entity.uiElement->texturePath.empty()) {
-                    assetPaths.insert(entity.uiElement->texturePath);
-                }
-                if (!entity.uiElement->fontPath.empty()) {
-                    assetPaths.insert(entity.uiElement->fontPath);
-                }
-            }
-            if (entity.script && !entity.script->scriptPath.empty()) {
-                scriptPaths.push_back(entity.script->scriptPath);
-            }
-        }
+        CollectSceneAssetPaths(scene, assetPaths, scriptPaths);
     };
 
     std::vector<fs::path> sceneFiles;
@@ -4142,153 +4111,188 @@ void EditorScene::DrawMenuBar() {
     }
 }
 
-void EditorScene::DrawHierarchyNode(Engine::Entity& entity, const HierarchyFilterResult& filter) {
-    if (!filter.IsVisible(entity.id)) {
+void EditorScene::DrawHierarchyNode(
+    Engine::Entity& rootEntity, const HierarchyFilterResult& filter,
+    const std::unordered_map<std::uint32_t, std::vector<std::uint32_t>>& childrenById,
+    const std::unordered_map<std::uint32_t, Engine::Entity*>& entityById) {
+    if (!filter.IsVisible(rootEntity.id)) {
         return;
     }
-    // Shift範囲選択の判定に使う表示順を記録する（判定には前フレームの完全な順序を使う）。
-    m_hierarchyDisplayOrderBuilding.push_back(entity.id);
-    ImGuiTreeNodeFlags flags = ImGuiTreeNodeFlags_OpenOnArrow |
-                               ImGuiTreeNodeFlags_SpanAvailWidth;
-    if (IsSelected(entity.id)) {
-        flags |= ImGuiTreeNodeFlags_Selected;
-    }
-    bool hasChildren = false;
-    for (const Engine::Entity& candidate : m_scene.GetEntities()) {
-        if (candidate.parentId == entity.id && filter.IsVisible(candidate.id)) {
-            hasChildren = true;
-            break;
-        }
-    }
-    if (!hasChildren) {
-        flags |= ImGuiTreeNodeFlags_Leaf;
-    }
+    // 深い階層でも呼び出しスタックを使い切らないよう、再帰ではなく
+    // 明示スタックで辿る。辿り中のID集合で循環した親子関係も打ち切る。
+    struct Frame {
+        std::uint32_t id = 0;
+        std::vector<std::uint32_t> childIds; // 表示対象の子（格納順）
+        std::size_t nextChild = 0;
+        bool entered = false;
+        bool open = false;
+    };
+    std::vector<Frame> stack;
+    stack.push_back(Frame{rootEntity.id});
+    std::unordered_set<std::uint32_t> onStack;
+    while (!stack.empty()) {
+        Frame& frame = stack.back();
+        if (!frame.entered) {
+            frame.entered = true;
+            const auto entityIt = entityById.find(frame.id);
+            Engine::Entity* entityPtr =
+                entityIt != entityById.end() ? entityIt->second : nullptr;
+            if (!entityPtr || !filter.IsVisible(frame.id) ||
+                !onStack.insert(frame.id).second) {
+                // 削除済み・非表示・循環の再訪は描かずに打ち切る
+                // （PushID 前のため後始末は不要）。
+                stack.pop_back();
+                continue;
+            }
+            Engine::Entity& entity = *entityPtr;
+            // Shift範囲選択の判定に使う表示順を記録する（判定には前フレームの完全な順序を使う）。
+            m_hierarchyDisplayOrderBuilding.push_back(entity.id);
+            // 子一覧はパネル側で作った対応表から引く（行ごとに全件走査しない）。
+            const auto childrenIt = childrenById.find(entity.id);
+            if (childrenIt != childrenById.end()) {
+                frame.childIds = childrenIt->second;
+            }
+            ImGuiTreeNodeFlags flags = ImGuiTreeNodeFlags_OpenOnArrow |
+                                       ImGuiTreeNodeFlags_SpanAvailWidth;
+            if (IsSelected(entity.id)) {
+                flags |= ImGuiTreeNodeFlags_Selected;
+            }
+            if (frame.childIds.empty()) {
+                flags |= ImGuiTreeNodeFlags_Leaf;
+            }
 
-    ImGui::PushID(static_cast<int>(entity.id));
-    if (filter.ShouldExpand(entity.id)) {
-        // 検索中は一致した子孫が見えるよう祖先を強制展開する（保持している開閉は変えない）。
-        ImGui::SetNextItemOpen(true, ImGuiCond_Always);
-    } else {
-        ImGui::SetNextItemOpen(m_hierarchyOpenIds.find(entity.id) != m_hierarchyOpenIds.end(),
-                               ImGuiCond_Always);
-    }
-    // プレハブインスタンスのルートは名前を青緑色にして見分けられるようにする。
-    const bool isPrefabRoot = !entity.prefabPath.empty();
-    if (isPrefabRoot) {
-        ImGui::PushStyleColor(ImGuiCol_Text, AssetKindColor(AssetKind::Prefab));
-    }
-    const bool open = ImGui::TreeNodeEx(entity.name.c_str(), flags);
-    if (isPrefabRoot) {
-        ImGui::PopStyleColor();
-        if (ImGui::IsItemHovered()) {
-            ImGui::SetTooltip("Prefab: %s", entity.prefabPath.c_str());
-        }
-    }
-    const bool toggledOpen = !filter.filtering && ImGui::IsItemToggledOpen();
-    if (toggledOpen) {
-        if (open) {
-            m_hierarchyOpenIds.insert(entity.id);
-        } else {
-            m_hierarchyOpenIds.erase(entity.id);
-        }
-    }
-    // 開閉矢印のクリックでは選択を変えない（開閉だけを行う）。
-    if (!toggledOpen && ImGui::IsItemClicked()) {
-        // 通常クリックは単一選択、Ctrl+クリックは追加/解除、
-        // Shift+クリックはアンカーからの範囲選択（表示順）。
-        const ImGuiIO& io = ImGui::GetIO();
-        if (io.KeyShift && m_selectionAnchorId != 0) {
-            m_hierarchyPendingCollapseId = 0;
-            m_selectedIds =
-                ComputeRangeSelection(m_hierarchyDisplayOrder, m_selectionAnchorId, entity.id);
-        } else if (io.KeyCtrl) {
-            m_hierarchyPendingCollapseId = 0;
-            ToggleSelection(entity.id);
-            m_selectionAnchorId = entity.id;
-        } else if (!m_playing && !filter.filtering && IsSelected(entity.id) &&
-                   m_selectedIds.size() > 1) {
-            // 選択済み行の押下では単一化を保留する。押下時点で畳むと
-            // 複数選択ドラッグが成立しないため、ドラッグ開始で破棄し、
-            // ドラッグせず離したら単一化する（Unity方式）。
-            m_hierarchyPendingCollapseId = entity.id;
-        } else {
-            m_hierarchyPendingCollapseId = 0;
-            SetSingleSelection(entity.id);
-            m_selectionAnchorId = entity.id;
-        }
-    }
-    // 行のドラッグで並び替え・親子付け替えができる（Play中と検索中は無効）。
-    // 選択中の行を掴むと選択全体を、選択外の行を掴むとその行だけを動かす。
-    if (!m_playing && !filter.filtering && ImGui::BeginDragDropSource()) {
-        ImGui::SetDragDropPayload("MUDX_ENTITY", &entity.id, sizeof(entity.id));
-        m_hierarchyPendingCollapseId = 0; // ドラッグ開始で単一化の保留を破棄する
-        if (!IsSelected(entity.id)) {
-            SetSingleSelection(entity.id);
-            m_selectionAnchorId = entity.id;
-        }
-        ImGui::Text("%s", entity.name.c_str());
-        if (m_hierarchyDragIds.size() > 1) {
-            ImGui::TextDisabled("(+%zu more)", m_hierarchyDragIds.size() - 1);
-        }
-        ImGui::EndDragDropSource();
-    }
-    // 保留中の単一化は、ドラッグせずに左ボタンを離したら実行する。
-    if (m_hierarchyPendingCollapseId == entity.id &&
-        ImGui::IsMouseReleased(ImGuiMouseButton_Left)) {
-        SetSingleSelection(entity.id);
-        m_selectionAnchorId = entity.id;
-        m_hierarchyPendingCollapseId = 0;
-    }
-    if (ImGui::BeginPopupContextItem("EntityContext")) {
-        // 右クリック対象が選択に含まれていれば選択全体を、含まれていなければ
-        // その対象だけを選択して操作対象にする（Unity風）。
-        if (!IsSelected(entity.id)) {
-            SetSingleSelection(entity.id);
-            m_selectionAnchorId = entity.id;
-        }
-        if (m_playing) {
-            ImGui::TextDisabled("Structural changes are disabled during Play.");
-        }
-        ImGui::BeginDisabled(m_playing);
-        if (ImGui::BeginMenu("Create Child")) {
-            DrawCreateEntityMenuItems(entity.id);
-            ImGui::EndMenu();
-        }
-        if (ImGui::MenuItem("Duplicate")) {
-            m_pendingDuplicateIds = SelectionRoots();
-        }
-        if (ImGui::MenuItem("Create Prefab")) {
-            m_pendingCreatePrefab = true;
-        }
-        if (ImGui::MenuItem("Delete")) {
-            m_pendingDeleteIds = SelectionRoots();
-        }
-        ImGui::EndDisabled();
-        ImGui::EndPopup();
-    }
-    // プレハブをエンティティへドロップすると、その子として配置する。
-    // エンティティのドラッグでは並び替え・親子付け替えを受け付ける。
-    if (ImGui::BeginDragDropTarget()) {
-        if (const ImGuiPayload* payload = ImGui::AcceptDragDropPayload("MUDX_ASSET")) {
-            const std::string dropped(static_cast<const char*>(payload->Data),
-                                      static_cast<std::size_t>(payload->DataSize - 1));
-            if (!m_playing && IsPrefabPath(dropped)) {
-                m_pendingInstantiatePrefabPath = dropped;
-                m_pendingInstantiatePrefabParent = entity.id;
+            ImGui::PushID(static_cast<int>(entity.id));
+            if (filter.ShouldExpand(entity.id)) {
+                // 検索中は一致した子孫が見えるよう祖先を強制展開する（保持している開閉は変えない）。
+                ImGui::SetNextItemOpen(true, ImGuiCond_Always);
+            } else {
+                ImGui::SetNextItemOpen(m_hierarchyOpenIds.find(entity.id) != m_hierarchyOpenIds.end(),
+                                       ImGuiCond_Always);
+            }
+            // プレハブインスタンスのルートは名前を青緑色にして見分けられるようにする。
+            const bool isPrefabRoot = !entity.prefabPath.empty();
+            if (isPrefabRoot) {
+                ImGui::PushStyleColor(ImGuiCol_Text, AssetKindColor(AssetKind::Prefab));
+            }
+            const bool open = ImGui::TreeNodeEx(entity.name.c_str(), flags);
+            if (isPrefabRoot) {
+                ImGui::PopStyleColor();
+                if (ImGui::IsItemHovered()) {
+                    ImGui::SetTooltip("Prefab: %s", entity.prefabPath.c_str());
+                }
+            }
+            frame.open = open;
+            const bool toggledOpen = !filter.filtering && ImGui::IsItemToggledOpen();
+            if (toggledOpen) {
+                if (open) {
+                    m_hierarchyOpenIds.insert(entity.id);
+                } else {
+                    m_hierarchyOpenIds.erase(entity.id);
+                }
+            }
+            // 開閉矢印のクリックでは選択を変えない（開閉だけを行う）。
+            if (!toggledOpen && ImGui::IsItemClicked()) {
+                // 通常クリックは単一選択、Ctrl+クリックは追加/解除、
+                // Shift+クリックはアンカーからの範囲選択（表示順）。
+                const ImGuiIO& io = ImGui::GetIO();
+                if (io.KeyShift && m_selectionAnchorId != 0) {
+                    m_hierarchyPendingCollapseId = 0;
+                    m_selectedIds =
+                        ComputeRangeSelection(m_hierarchyDisplayOrder, m_selectionAnchorId, entity.id);
+                } else if (io.KeyCtrl) {
+                    m_hierarchyPendingCollapseId = 0;
+                    ToggleSelection(entity.id);
+                    m_selectionAnchorId = entity.id;
+                } else if (!m_playing && !filter.filtering && IsSelected(entity.id) &&
+                           m_selectedIds.size() > 1) {
+                    // 選択済み行の押下では単一化を保留する。押下時点で畳むと
+                    // 複数選択ドラッグが成立しないため、ドラッグ開始で破棄し、
+                    // ドラッグせず離したら単一化する（Unity方式）。
+                    m_hierarchyPendingCollapseId = entity.id;
+                } else {
+                    m_hierarchyPendingCollapseId = 0;
+                    SetSingleSelection(entity.id);
+                    m_selectionAnchorId = entity.id;
+                }
+            }
+            // 行のドラッグで並び替え・親子付け替えができる（Play中と検索中は無効）。
+            // 選択中の行を掴むと選択全体を、選択外の行を掴むとその行だけを動かす。
+            if (!m_playing && !filter.filtering && ImGui::BeginDragDropSource()) {
+                const std::uint32_t payloadId = entity.id;
+                ImGui::SetDragDropPayload("MUDX_ENTITY", &payloadId, sizeof(payloadId));
+                m_hierarchyPendingCollapseId = 0; // ドラッグ開始で単一化の保留を破棄する
+                if (!IsSelected(entity.id)) {
+                    SetSingleSelection(entity.id);
+                    m_selectionAnchorId = entity.id;
+                }
+                ImGui::Text("%s", entity.name.c_str());
+                if (m_hierarchyDragIds.size() > 1) {
+                    ImGui::TextDisabled("(+%zu more)", m_hierarchyDragIds.size() - 1);
+                }
+                ImGui::EndDragDropSource();
+            }
+            // 保留中の単一化は、ドラッグせずに左ボタンを離したら実行する。
+            if (m_hierarchyPendingCollapseId == entity.id &&
+                ImGui::IsMouseReleased(ImGuiMouseButton_Left)) {
+                SetSingleSelection(entity.id);
+                m_selectionAnchorId = entity.id;
+                m_hierarchyPendingCollapseId = 0;
+            }
+            if (ImGui::BeginPopupContextItem("EntityContext")) {
+                // 右クリック対象が選択に含まれていれば選択全体を、含まれていなければ
+                // その対象だけを選択して操作対象にする（Unity風）。
+                if (!IsSelected(entity.id)) {
+                    SetSingleSelection(entity.id);
+                    m_selectionAnchorId = entity.id;
+                }
+                if (m_playing) {
+                    ImGui::TextDisabled("Structural changes are disabled during Play.");
+                }
+                ImGui::BeginDisabled(m_playing);
+                if (ImGui::BeginMenu("Create Child")) {
+                    DrawCreateEntityMenuItems(entity.id);
+                    ImGui::EndMenu();
+                }
+                if (ImGui::MenuItem("Duplicate")) {
+                    m_pendingDuplicateIds = SelectionRoots();
+                }
+                if (ImGui::MenuItem("Create Prefab")) {
+                    m_pendingCreatePrefab = true;
+                }
+                if (ImGui::MenuItem("Delete")) {
+                    m_pendingDeleteIds = SelectionRoots();
+                }
+                ImGui::EndDisabled();
+                ImGui::EndPopup();
+            }
+            // プレハブをエンティティへドロップすると、その子として配置する。
+            // エンティティのドラッグでは並び替え・親子付け替えを受け付ける。
+            if (ImGui::BeginDragDropTarget()) {
+                if (const ImGuiPayload* payload = ImGui::AcceptDragDropPayload("MUDX_ASSET")) {
+                    const std::string dropped(static_cast<const char*>(payload->Data),
+                                              static_cast<std::size_t>(payload->DataSize - 1));
+                    if (!m_playing && IsPrefabPath(dropped)) {
+                        m_pendingInstantiatePrefabPath = dropped;
+                        m_pendingInstantiatePrefabParent = entity.id;
+                    }
+                }
+                HandleHierarchyEntityDropTarget(entity.id);
+                ImGui::EndDragDropTarget();
             }
         }
-        HandleHierarchyEntityDropTarget(entity.id);
-        ImGui::EndDragDropTarget();
-    }
-    if (open) {
-        for (Engine::Entity& child : m_scene.GetEntities()) {
-            if (child.parentId == entity.id) {
-                DrawHierarchyNode(child, filter);
-            }
+        if (frame.open && frame.nextChild < frame.childIds.size()) {
+            const std::uint32_t childId = frame.childIds[frame.nextChild];
+            ++frame.nextChild;
+            stack.push_back(Frame{childId});
+            continue;
         }
-        ImGui::TreePop();
+        if (frame.open) {
+            ImGui::TreePop();
+        }
+        ImGui::PopID();
+        onStack.erase(frame.id);
+        stack.pop_back();
     }
-    ImGui::PopID();
 }
 
 void EditorScene::UpdateHierarchyDragState() {
@@ -4472,18 +4476,31 @@ void EditorScene::DrawHierarchyPanel() {
     }
     ImGui::Separator();
 
-    for (Engine::Entity& entity : m_scene.GetEntities()) {
-        if (entity.parentId == 0) {
-            DrawHierarchyNode(entity, filter);
-        }
-    }
-    if (filter.filtering) {
-        // 親が存在しない（親IDが壊れている）エンティティも、一致していれば
-        // ルートとして表示する（検索で見つけられなくなるのを防ぐ）。
+    // 描画ルートは通常のルートに加え、親が存在しないエンティティと
+    // 循環した親子関係で到達できない表示対象も含める
+    // （一致しても画面に出ないエンティティを作らない）。
+    {
+        std::vector<HierarchyEntityInfo> drawInfos;
+        drawInfos.reserve(m_scene.GetEntities().size());
+        // 表示対象の子一覧もここで一度だけ作る（行ごとの全件走査を避ける）。
+        std::unordered_map<std::uint32_t, std::vector<std::uint32_t>> childrenById;
+        std::unordered_map<std::uint32_t, Engine::Entity*> entityById;
+        childrenById.reserve(m_scene.GetEntities().size());
+        entityById.reserve(m_scene.GetEntities().size());
         for (Engine::Entity& entity : m_scene.GetEntities()) {
-            if (entity.parentId != 0 && !m_scene.FindEntity(entity.parentId) &&
-                filter.IsVisible(entity.id)) {
-                DrawHierarchyNode(entity, filter);
+            HierarchyEntityInfo info;
+            info.id = entity.id;
+            info.parentId = entity.parentId;
+            drawInfos.push_back(info);
+            entityById.emplace(entity.id, &entity);
+            if (entity.parentId != 0 && filter.IsVisible(entity.id)) {
+                childrenById[entity.parentId].push_back(entity.id);
+            }
+        }
+        for (std::uint32_t rootId : ComputeHierarchyDrawRoots(drawInfos, filter)) {
+            const auto rootIt = entityById.find(rootId);
+            if (rootIt != entityById.end()) {
+                DrawHierarchyNode(*rootIt->second, filter, childrenById, entityById);
             }
         }
     }
@@ -4770,8 +4787,6 @@ void EditorScene::DrawProjectPanel() {
     ImGui::Separator();
 
     // プロジェクトのシーン一覧（ダブルクリックで開く。開始シーンには印を付ける）。
-    // あわせて、参照先表示の走査キャッシュ判定用に更新情報を集める。
-    m_sceneFileStamps.clear();
     if (!m_projectPath.empty()) {
         ImGui::TextDisabled("Scenes");
         const fs::path scenesDir = sceneDir / L"scenes";
@@ -4794,20 +4809,10 @@ void EditorScene::DrawProjectPanel() {
             sceneEntry.relative =
                 WideToUtf8(fs::relative(entry.path(), sceneDir).generic_wstring());
             sceneEntry.fullPath = entry.path().wstring();
-            // 更新情報（サイズ＋更新時刻）。外部編集でも走査し直せるようにする。
-            std::error_code stampError;
-            const std::uintmax_t fileSize = entry.file_size(stampError);
-            const auto writeTime = entry.last_write_time(stampError);
-            m_sceneFileStamps.push_back(
-                sceneEntry.relative + "|" +
-                (stampError ? std::string("?") : std::to_string(fileSize)) + "|" +
-                (stampError ? std::string("?")
-                            : std::to_string(writeTime.time_since_epoch().count())));
             if (MatchesAssetFilter(sceneEntry.relative, searchText)) {
                 scenes.push_back(std::move(sceneEntry));
             }
         }
-        std::sort(m_sceneFileStamps.begin(), m_sceneFileStamps.end());
         std::sort(scenes.begin(), scenes.end(),
                   [](const SceneEntry& a, const SceneEntry& b) {
                       return CompareAssetNames(a.name, b.name) < 0;
@@ -7152,66 +7157,43 @@ void EditorScene::RefreshAssetReferenceIndex() {
     const fs::path baseDir(GetProjectDirectory());
     const std::string currentRelative = ReferenceCurrentScenePath();
 
+    // 走査対象の列挙は指紋計算と共通化する（範囲の食い違いで
+    // 外部編集を見逃さないため）。列挙は例外を投げない。
+    const auto toRelative = [&baseDir](const fs::path& fullPath, std::string& outRelative) {
+        return TryMakeProjectRelativePath(fullPath, baseDir, outRelative);
+    };
+    const std::vector<AssetReferenceFileEntry> entries = EnumerateAssetReferenceFiles(
+        baseDir, !m_projectPath.empty(), toRelative);
+
     std::vector<AssetReferenceFileInput> inputs;
     // Deserialize したシーンは走査が終わるまで保持する（入力はポインタで参照する）。
     // 要素のアドレスが再配置で変わらないよう deque に保持する。
     std::deque<Engine::Scene> parsedScenes;
     std::deque<Engine::Scene> parsedPrefabs;
-    const auto addFile = [&baseDir, &inputs](const fs::path& fullPath, bool isPrefab,
-                                             std::deque<Engine::Scene>& storage) {
-        std::string relativeUtf8;
-        if (!TryMakeProjectRelativePath(fullPath, baseDir, relativeUtf8)) {
-            return;
+    // 巨大なファイルで走査がメモリを使い切らないよう上限を設ける
+    // （超えたファイルは読めなかったものとして扱う）。
+    constexpr std::uintmax_t kMaxScanFileSize = 64ull * 1024 * 1024;
+    for (const AssetReferenceFileEntry& entry : entries) {
+        // 現在開いているシーンのファイルは除く（メモリ上の内容で置き換える）。
+        if (!entry.isPrefab && !currentRelative.empty() &&
+            IsSameAssetReferencePath(entry.relativePath, currentRelative)) {
+            continue;
         }
+        AssetReferenceFileInput input;
+        input.relativePath = entry.relativePath;
+        input.isPrefab = entry.isPrefab;
+        std::error_code sizeError;
+        const std::uintmax_t fileSize = fs::file_size(entry.fullPath, sizeError);
         std::string text;
         Engine::Scene parsed;
-        AssetReferenceFileInput input;
-        input.relativePath = relativeUtf8;
-        input.isPrefab = isPrefab;
-        if (ReadTextFile(fullPath.wstring(), text) && parsed.Deserialize(text)) {
+        if (!sizeError && fileSize <= kMaxScanFileSize &&
+            ReadTextFile(entry.fullPath.wstring(), text) && parsed.Deserialize(text)) {
+            std::deque<Engine::Scene>& storage =
+                entry.isPrefab ? parsedPrefabs : parsedScenes;
             storage.push_back(std::move(parsed));
             input.scene = &storage.back();
         }
         inputs.push_back(std::move(input));
-    };
-
-    // シーンは scenes/ 配下（Projectパネルと BuildGame と同じ範囲）。
-    // 現在開いているシーンのファイルは除く（メモリ上の内容で置き換える）。
-    std::error_code error;
-    const fs::path scenesDir = baseDir / L"scenes";
-    for (const fs::directory_entry& entry : fs::directory_iterator(scenesDir, error)) {
-        if (!entry.is_regular_file() ||
-            ClassifyAssetPath(WideToUtf8(entry.path().filename().generic_wstring())) !=
-                AssetKind::Scene) {
-            continue;
-        }
-        std::string relativeUtf8;
-        if (TryMakeProjectRelativePath(entry.path(), baseDir, relativeUtf8) &&
-            !currentRelative.empty() &&
-            IsSameAssetReferencePath(relativeUtf8, currentRelative)) {
-            continue;
-        }
-        addFile(entry.path(), false, parsedScenes);
-    }
-
-    // プレハブはプロジェクト配下を再帰走査する（.mudx 配下の作業ファイルは除く）。
-    // プロジェクト未オープン時はシーンフォルダ配下を広く歩かないよう assets/ に限る。
-    const fs::path prefabScanRoot =
-        m_projectPath.empty() ? baseDir / L"assets" : baseDir;
-    for (auto it = fs::recursive_directory_iterator(prefabScanRoot, error);
-         !error && it != fs::recursive_directory_iterator(); it.increment(error)) {
-        if (it->is_directory()) {
-            if (it->path().filename() == L".mudx") {
-                it.disable_recursion_pending();
-            }
-            continue;
-        }
-        if (!it->is_regular_file() ||
-            ClassifyAssetPath(WideToUtf8(it->path().filename().generic_wstring())) !=
-                AssetKind::Prefab) {
-            continue;
-        }
-        addFile(it->path(), true, parsedPrefabs);
     }
 
     const std::string startScene = m_projectPath.empty() ? std::string{}
@@ -7223,33 +7205,15 @@ void EditorScene::RefreshAssetReferenceIndex() {
 
 std::string EditorScene::ComputeAssetReferenceFingerprint() const {
     namespace fs = std::filesystem;
-    std::string fingerprint;
-    fingerprint += m_projectPath.empty() ? std::string{} : m_projectSettings.startScene;
-    fingerprint += '\n';
-    fingerprint += ReferenceCurrentScenePath();
-    fingerprint += '\n';
-    for (const std::string& stamp : m_sceneFileStamps) {
-        fingerprint += stamp;
-        fingerprint += '\n';
-    }
-    // アセット一覧の変化と、プレハブファイルの更新を指紋に含める。
     const fs::path baseDir(GetProjectDirectory());
-    for (const std::string& assetPath : m_cachedAssetPaths) {
-        fingerprint += assetPath;
-        if (ClassifyAssetPath(assetPath) == AssetKind::Prefab) {
-            std::error_code error;
-            const fs::path fullPath =
-                baseDir / fs::path(std::u8string(assetPath.begin(), assetPath.end()));
-            const std::uintmax_t fileSize = fs::file_size(fullPath, error);
-            const auto writeTime = fs::last_write_time(fullPath, error);
-            fingerprint += "|";
-            fingerprint += error ? "?" : std::to_string(fileSize);
-            fingerprint += "|";
-            fingerprint += error ? "?" : std::to_string(writeTime.time_since_epoch().count());
-        }
-        fingerprint += '\n';
-    }
-    return fingerprint;
+    const auto toRelative = [&baseDir](const fs::path& fullPath, std::string& outRelative) {
+        return TryMakeProjectRelativePath(fullPath, baseDir, outRelative);
+    };
+    const std::vector<AssetReferenceFileEntry> entries = EnumerateAssetReferenceFiles(
+        baseDir, !m_projectPath.empty(), toRelative);
+    const std::string startScene = m_projectPath.empty() ? std::string{}
+                                                         : m_projectSettings.startScene;
+    return BuildAssetReferenceFingerprint(entries, startScene, ReferenceCurrentScenePath());
 }
 
 void EditorScene::JumpToAssetReference(const AssetReferenceHit& hit) {
@@ -7286,8 +7250,10 @@ void EditorScene::ApplyPendingReferenceSelection(const std::wstring& openedPath)
     }
     m_pendingRefSelect = false;
     // IDで引き、無ければ名前で引く（開き直しでIDが振り直された場合の保険）。
+    // エンティティ無し参照（スカイボックス等、ID 0）は名前で引かない
+    // （同名の無関係なエンティティを選んでしまうため）。
     std::uint32_t entityId = m_pendingRefEntityId;
-    if (!m_scene.FindEntity(entityId)) {
+    if (entityId != 0 && !m_scene.FindEntity(entityId)) {
         const Engine::Entity* byName = m_scene.FindEntityByName(m_pendingRefEntityName);
         entityId = byName ? byName->id : 0;
     }

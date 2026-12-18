@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <filesystem>
+#include <functional>
 #include <map>
 #include <string>
 #include <unordered_set>
@@ -255,6 +257,110 @@ inline std::vector<AssetReferenceRecord> CollectSceneReferences(const Engine::Sc
     return records;
 }
 
+// 走査対象ファイル1件（列挙結果）。
+struct AssetReferenceFileEntry {
+    std::string relativePath; // プロジェクト基準の相対パス
+    bool isPrefab = false;
+    std::filesystem::path fullPath;
+};
+
+// 走査対象ファイルを列挙する。シーンは scenes/ 配下、プレハブは
+// プロジェクト配下（プロジェクト未オープン時は assets/ 配下）を再帰走査し、
+// .mudx 配下の作業ファイルは除く。走査中にファイルが消えたり読めなくなっても
+// 例外にせず、その分を飛ばして続ける（error_code 版だけを使う）。
+// toRelative はフルパスをプロジェクト基準の相対パス（UTF-8）へ変換する
+// コールバックで、変換できない場合は false を返す。
+inline std::vector<AssetReferenceFileEntry> EnumerateAssetReferenceFiles(
+    const std::filesystem::path& baseDir, bool projectOpen,
+    const std::function<bool(const std::filesystem::path&, std::string&)>& toRelative) {
+    namespace fs = std::filesystem;
+    std::vector<AssetReferenceFileEntry> entries;
+    const auto addEntry = [&entries, &toRelative](const fs::path& fullPath, bool isPrefab) {
+        std::string relativeUtf8;
+        if (!toRelative(fullPath, relativeUtf8) || relativeUtf8.empty()) {
+            return;
+        }
+        AssetReferenceFileEntry entry;
+        entry.relativePath = relativeUtf8;
+        entry.isPrefab = isPrefab;
+        entry.fullPath = fullPath;
+        entries.push_back(std::move(entry));
+    };
+    const auto kindOf = [](const fs::path& path) {
+        // 種類判定はファイル名の拡張子だけで行う。非ASCIIのファイル名でも
+        // 拡張子が壊れないよう UTF-8 の形で渡す。
+        const std::u8string name = path.filename().u8string();
+        return ClassifyAssetPath(std::string(name.begin(), name.end()));
+    };
+
+    // シーンは scenes/ 配下（Projectパネルと BuildGame と同じ範囲）。
+    std::error_code error;
+    const fs::path scenesDir = baseDir / "scenes";
+    for (auto it = fs::directory_iterator(scenesDir, error);
+         !error && it != fs::directory_iterator(); it.increment(error)) {
+        std::error_code statusError;
+        if (!it->is_regular_file(statusError) || kindOf(it->path()) != AssetKind::Scene) {
+            continue;
+        }
+        addEntry(it->path(), false);
+    }
+
+    // プレハブはプロジェクト配下を再帰走査する（.mudx 配下の作業ファイルは除く）。
+    // プロジェクト未オープン時はシーンフォルダ配下を広く歩かないよう assets/ に限る。
+    error.clear();
+    const fs::path prefabScanRoot = projectOpen ? baseDir : baseDir / "assets";
+    for (auto it = fs::recursive_directory_iterator(prefabScanRoot, error);
+         !error && it != fs::recursive_directory_iterator(); it.increment(error)) {
+        std::error_code statusError;
+        if (it->is_directory(statusError)) {
+            if (it->path().filename() == ".mudx") {
+                it.disable_recursion_pending();
+            }
+            continue;
+        }
+        if (!it->is_regular_file(statusError) || kindOf(it->path()) != AssetKind::Prefab) {
+            continue;
+        }
+        addEntry(it->path(), true);
+    }
+
+    std::sort(entries.begin(), entries.end(),
+              [](const AssetReferenceFileEntry& a, const AssetReferenceFileEntry& b) {
+                  if (a.relativePath != b.relativePath) {
+                      return CompareAssetNames(a.relativePath, b.relativePath) < 0;
+                  }
+                  return a.isPrefab < b.isPrefab;
+              });
+    return entries;
+}
+
+// 列挙結果から走査キャッシュの指紋を作る。開始シーン・現在のシーン・
+// 各対象ファイルのサイズと更新時刻を含めるため、外部編集やファイルの
+// 追加・削除で指紋が変わり、走査し直される。走査範囲外の入力
+// （Projectパネルの表示用キャッシュ等）に依存しない。
+inline std::string BuildAssetReferenceFingerprint(
+    const std::vector<AssetReferenceFileEntry>& entries, const std::string& startScenePath,
+    const std::string& currentScenePath) {
+    namespace fs = std::filesystem;
+    std::string fingerprint;
+    fingerprint += startScenePath;
+    fingerprint += '\n';
+    fingerprint += currentScenePath;
+    fingerprint += '\n';
+    for (const AssetReferenceFileEntry& entry : entries) {
+        std::error_code error;
+        const std::uintmax_t fileSize = fs::file_size(entry.fullPath, error);
+        const auto writeTime = fs::last_write_time(entry.fullPath, error);
+        fingerprint += entry.relativePath;
+        fingerprint += entry.isPrefab ? "|prefab|" : "|scene|";
+        fingerprint += error ? "?" : std::to_string(fileSize);
+        fingerprint += '|';
+        fingerprint += error ? "?" : std::to_string(writeTime.time_since_epoch().count());
+        fingerprint += '\n';
+    }
+    return fingerprint;
+}
+
 // ファイル走査の結果から参照インデックスを構築する。
 // startScenePath が空でなければ project.json の開始シーン参照を加える。
 inline AssetReferenceIndex BuildAssetReferenceIndex(
@@ -423,12 +529,14 @@ namespace assetref_detail {
 
 // ヒットがクリック可能か（プレハブファイル内の参照は開くシーンが無いため不可）。
 // Play中は現在のシーン内の選択だけを許可する。
+// 現在シーンのエンティティ無し参照（スカイボックス等）は選択対象が無いため不可
+// （他シーン分はシーンを開く操作として許可する）。
 inline bool IsHitClickable(const AssetReferenceHit& hit, bool playing) {
     if (hit.sourceIsPrefab) {
         return false;
     }
     if (hit.isCurrentScene) {
-        return true;
+        return hit.record.entityId != 0 || hit.sourceIsProjectSettings;
     }
     return !playing;
 }
@@ -447,6 +555,8 @@ inline bool DrawReferenceHitRow(const AssetReferenceHit& hit, int hitIndex, bool
                 ImGui::SetTooltip("Open Project Settings");
             } else if (hit.isCurrentScene) {
                 ImGui::SetTooltip("Select this entity");
+            } else if (hit.record.entityId == 0) {
+                ImGui::SetTooltip("Open %s", hit.sourceFile.c_str());
             } else {
                 ImGui::SetTooltip("Open %s and select this entity", hit.sourceFile.c_str());
             }
@@ -457,6 +567,8 @@ inline bool DrawReferenceHitRow(const AssetReferenceHit& hit, int hitIndex, bool
             if (hit.sourceIsPrefab) {
                 ImGui::SetTooltip("Defined in this prefab file.\n"
                                   "Scenes using the prefab are listed under Scenes.");
+            } else if (hit.isCurrentScene && hit.record.entityId == 0) {
+                ImGui::SetTooltip("Scene setting (no entity to select)");
             } else {
                 ImGui::SetTooltip("Stop Play to jump to another scene");
             }

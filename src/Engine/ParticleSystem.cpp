@@ -10,6 +10,13 @@ namespace MuDX::Engine {
 namespace {
 
 float RandomRange(std::mt19937& random, float minValue, float maxValue) {
+    // 非有限の範囲は分布の前提を壊すため0へ落とす。
+    if (!std::isfinite(minValue)) {
+        minValue = 0.0f;
+    }
+    if (!std::isfinite(maxValue)) {
+        maxValue = 0.0f;
+    }
     // uniform_real_distribution は min <= max が前提のため、逆転していたら入れ替える
     // （Inspectorで Min を Max より大きくした場合など）。
     if (maxValue < minValue) {
@@ -108,6 +115,11 @@ void ParticleSystem::SpawnParticle(const Scene& scene, const Entity& entity, Emi
 
 void ParticleSystem::EmitBurst(const Scene& scene, const Entity& entity, EmitterState& state,
                                int count) {
+    // 上限を超える分は SpawnParticle が捨てるため、残り容量までに留める
+    // （巨大な count で空回りして凍結しないようにする）。
+    const int capacity = std::max(entity.particleEmitter->maxParticles, 0);
+    const int remaining = capacity - static_cast<int>(state.particles.size());
+    count = std::min(count, std::max(remaining, 0));
     for (int i = 0; i < count; ++i) {
         SpawnParticle(scene, entity, state);
     }
@@ -237,7 +249,17 @@ void ParticleSystem::Update(const Scene& scene, float deltaTime) {
             const float dt = std::min(remaining, kChunkDt);
             remaining -= dt;
             if (state.emitting && emitter.loop) {
-                state.emissionAccumulator += emitter.emissionRate * dt;
+                // 極端な放出率（Inspector直接入力等）で蓄積が溢れないよう
+                // 率と蓄積の両方に上限を付ける。上限超過分は捨てる
+                // （粒子数自体も maxParticles で頭打ちになるため見た目は変わらない）。
+                const float rate = std::isfinite(emitter.emissionRate)
+                                       ? std::clamp(emitter.emissionRate, 0.0f, 100000.0f)
+                                       : 0.0f;
+                state.emissionAccumulator += rate * dt;
+                if (!std::isfinite(state.emissionAccumulator) ||
+                    state.emissionAccumulator > 100000.0f) {
+                    state.emissionAccumulator = 100000.0f;
+                }
                 const int count = static_cast<int>(state.emissionAccumulator);
                 if (count > 0) {
                     state.emissionAccumulator -= static_cast<float>(count);
