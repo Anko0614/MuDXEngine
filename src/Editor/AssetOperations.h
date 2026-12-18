@@ -393,6 +393,7 @@ inline int WalkSceneJsonAssetPaths(nlohmann::json& root, const AssetPathMapping&
         if (meshIt != entity.end()) {
             field(*meshIt, "texture");
             field(*meshIt, "model");
+            field(*meshIt, "emissiveTexture");
         }
         const auto spriteIt = entity.find("sprite");
         if (spriteIt != entity.end()) {
@@ -473,6 +474,7 @@ inline int RemapSceneAssetPaths(Engine::Scene& scene, const AssetPathMapping& ma
         if (entity.meshRenderer) {
             remap(entity.meshRenderer->texturePath);
             remap(entity.meshRenderer->modelPath);
+            remap(entity.meshRenderer->emissiveTexturePath);
         }
         if (entity.spriteRenderer) {
             remap(entity.spriteRenderer->texturePath);

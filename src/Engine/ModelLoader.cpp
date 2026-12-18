@@ -16,6 +16,7 @@
 #include <utility>
 
 #include "../Core/Log.h"
+#include "ShadingMath.h"
 
 #include "../../third_party/ufbx/ufbx.h"
 
@@ -24,6 +25,16 @@
 #endif
 
 namespace MuDX::Engine {
+
+float ResolveModelEmissiveIntensity(const Core::Color& emissiveColor, float emissiveFactor) {
+    // 色が黒ならテクスチャがあっても発光しない（拡散画像の重複参照対策）。
+    const bool hasColor = emissiveColor.r > 0.0f || emissiveColor.g > 0.0f ||
+                          emissiveColor.b > 0.0f;
+    if (!hasColor) {
+        return 0.0f;
+    }
+    return ClampEmissiveIntensity(emissiveFactor);
+}
 
 namespace {
 
@@ -437,6 +448,34 @@ bool LoadFbxModel(const std::wstring& path, std::vector<ModelVertex>& outVertice
             std::clamp(static_cast<float>(material->pbr.roughness.value_real), 0.0f, 1.0f);
         subMesh.metallic =
             std::clamp(static_cast<float>(material->pbr.metalness.value_real), 0.0f, 1.0f);
+        // 発光（emissive）: 色×倍率×テクスチャで効く。色が黒のマテリアルは
+        // 発光テクスチャがあっても発光なしとして扱い、テクスチャも読み込まない
+        // （拡散画像が発光スロットへ重複参照されるモデルで全体が光らないため）。
+        {
+            const ufbx_vec4& pbrColor = material->pbr.emission_color.value_vec4;
+            Core::Color emissiveColor{static_cast<float>(pbrColor.x),
+                                      static_cast<float>(pbrColor.y),
+                                      static_cast<float>(pbrColor.z), 1.0f};
+            float emissiveFactor = static_cast<float>(material->pbr.emission_factor.value_real);
+            const ufbx_texture* emissiveTexture = material->pbr.emission_color.texture;
+            if (emissiveTexture == nullptr) {
+                emissiveTexture = material->fbx.emission_color.texture;
+            }
+            if (emissiveColor.r <= 0.0f && emissiveColor.g <= 0.0f && emissiveColor.b <= 0.0f) {
+                // PBR側が黒でもFBX側に色があればそちらを使う。
+                const ufbx_vec4& fbxColor = material->fbx.emission_color.value_vec4;
+                emissiveColor = {static_cast<float>(fbxColor.x), static_cast<float>(fbxColor.y),
+                                 static_cast<float>(fbxColor.z), 1.0f};
+                emissiveFactor = static_cast<float>(material->fbx.emission_factor.value_real);
+            }
+            subMesh.emissiveIntensity = ResolveModelEmissiveIntensity(emissiveColor, emissiveFactor);
+            if (subMesh.emissiveIntensity > 0.0f) {
+                subMesh.emissiveColor = {ClampEmissiveColorChannel(emissiveColor.r),
+                                         ClampEmissiveColorChannel(emissiveColor.g),
+                                         ClampEmissiveColorChannel(emissiveColor.b), 1.0f};
+                subMesh.emissiveTexture = textureInfoOf(emissiveTexture);
+            }
+        }
         // 値が既定（粗さ0.5・金属感0）でテクスチャも無いマテリアルは、
         // 名前から質感を推定する（VRChat系モデルの命名を想定した控えめな補正）。
         const bool hasPbrTextures = material->pbr.roughness.texture != nullptr ||
@@ -975,6 +1014,7 @@ bool SanitizeLoadedModel(std::vector<ModelVertex>& vertices,
             return false;
         }
     }
+    bool repaired = false;
     // サブメッシュ範囲がインデックス列を超えていたら使えないものとして扱う。
     for (const ModelSubMesh& subMesh : subMeshes) {
         const std::uint64_t end =
@@ -984,8 +1024,22 @@ bool SanitizeLoadedModel(std::vector<ModelVertex>& vertices,
             return false;
         }
     }
+    // 発光の色と強さは非有限値・範囲外を安全な値へ寄せる（描画側で
+    // 画面全体が壊れないようにする）。
+    for (ModelSubMesh& subMesh : subMeshes) {
+        const Core::Color before = subMesh.emissiveColor;
+        subMesh.emissiveColor.r = ClampEmissiveColorChannel(before.r);
+        subMesh.emissiveColor.g = ClampEmissiveColorChannel(before.g);
+        subMesh.emissiveColor.b = ClampEmissiveColorChannel(before.b);
+        subMesh.emissiveColor.a = 1.0f;
+        const float intensity = ClampEmissiveIntensity(subMesh.emissiveIntensity);
+        if (subMesh.emissiveColor.r != before.r || subMesh.emissiveColor.g != before.g ||
+            subMesh.emissiveColor.b != before.b || intensity != subMesh.emissiveIntensity) {
+            repaired = true;
+        }
+        subMesh.emissiveIntensity = intensity;
+    }
 
-    bool repaired = false;
     // 骨格の親子関係: 親は自分より前にある前提でFKが計算されるため、
     // 範囲外・自己参照・後方参照はルート扱いへ寄せる。
     const int boneCount = static_cast<int>(skeleton.bones.size());

@@ -209,6 +209,9 @@ inline std::vector<AssetReferenceRecord> CollectSceneReferences(const Engine::Sc
             assetref_detail::AddRecord(records, entity.meshRenderer->texturePath,
                                        AssetReferenceKind::MeshTexture, "MeshRenderer",
                                        "Texture", entity, chain);
+            assetref_detail::AddRecord(records, entity.meshRenderer->emissiveTexturePath,
+                                       AssetReferenceKind::MeshTexture, "MeshRenderer",
+                                       "Emissive Texture", entity, chain);
         }
         if (entity.spriteRenderer) {
             assetref_detail::AddRecord(records, entity.spriteRenderer->texturePath,

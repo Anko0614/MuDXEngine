@@ -132,6 +132,12 @@ private:
             float roughness = 0.5f;
             float metallic = 0.0f;
             float normalScale = 1.0f;
+            // 発光（emissive）。テクスチャはsRGBで読む。強さ0なら発光なし。
+            std::string emissiveTexturePath;
+            Graphics::Texture embeddedEmissiveTexture;
+            bool hasEmbeddedEmissiveTexture = false;
+            Core::Color emissiveColor{0.0f, 0.0f, 0.0f, 1.0f}; // 発光色（表示用sRGB）
+            float emissiveIntensity = 0.0f; // 発光の強さ倍率（0〜16）
         };
         Graphics::VertexBuffer vertexBuffer;
         Graphics::IndexBuffer indexBuffer;
@@ -194,6 +200,9 @@ private:
         // x: IBL有効（1で環境マップの環境光を使う）、y: IBLの強さ、
         // z: 鏡面用キューブマップの最大ミップ
         Core::Color iblParams{0.0f, 0.0f, 0.0f, 0.0f};
+        // 発光（emissive）。rgb: 発光色（リニア変換済み）×強さ、w: 発光テクスチャ有効
+        Core::Color emissiveParams{0.0f, 0.0f, 0.0f, 0.0f};       // サブメッシュ側（モデル）
+        Core::Color entityEmissiveParams{0.0f, 0.0f, 0.0f, 0.0f}; // エンティティ側
     };
     // スキニング入力をシェーダへ渡す（定数とStructuredBufferのバインド）。
     void BindSkinning(const Mesh& mesh, const SkinningData* skinning,
@@ -210,6 +219,8 @@ private:
     // transparentPass が true の場合は半透明サブメッシュだけを描く（false はそれ以外）。
     // receiveShadow が false の場合は影を受けない（グリッド・ワイヤーフレーム用）。
     // materialRoughness / materialMetallic が0以上の場合はモデル側のマテリアル値を上書きする。
+    // emissiveColor / emissiveIntensity / emissiveTexture はエンティティ側の発光
+    // （モデル側の発光とは別に加算される。emissiveTexture が nullptr なら色のみ）。
     // drawCallKind はドローコール統計の分類（選択枠・コライダ枠は Outline）。
     void DrawMesh(Mesh& mesh, const Core::Mat4& world, const Core::Mat4& viewProjection,
                   Graphics::Texture& texture, const Core::Color& tint, float uvRepeat,
@@ -217,6 +228,8 @@ private:
                   bool transparentPass = false, const SkinningData* skinning = nullptr,
                   bool receiveShadow = true, float materialRoughness = -1.0f,
                   float materialMetallic = -1.0f,
+                  const Core::Color& emissiveColor = {0.0f, 0.0f, 0.0f, 1.0f},
+                  float emissiveIntensity = 0.0f, Graphics::Texture* emissiveTexture = nullptr,
                   DrawCallKind drawCallKind = DrawCallKind::Main);
     // メッシュエンティティ1件分の描画情報（影・本体・半透明・輪郭で共通）。
     // スキニング入力は1回だけ作り、全パスで同じポーズを使う。
@@ -231,6 +244,10 @@ private:
         float uvRepeat = 1.0f;
         float materialRoughness = -1.0f; // -1: モデル側の値を使う
         float materialMetallic = -1.0f;
+        // エンティティ側の発光（モデル側の発光とは別に加算される）。
+        Core::Color emissiveColor{0.0f, 0.0f, 0.0f, 1.0f};
+        float emissiveIntensity = 0.0f;
+        Graphics::Texture* emissiveTexture = nullptr; // nullptr なら色のみ
         SkinningData skinning;
         bool hasSkinning = false;
     };

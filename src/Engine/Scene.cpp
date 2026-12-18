@@ -9,6 +9,7 @@
 #include <unordered_set>
 
 #include "../Core/Log.h"
+#include "ShadingMath.h"
 #include "nlohmann/json.hpp"
 
 namespace MuDX::Engine {
@@ -1873,6 +1874,9 @@ Json EntityToJson(const Entity& entity) {
             {"model", entity.meshRenderer->modelPath},
             {"materialRoughness", entity.meshRenderer->materialRoughness},
             {"materialMetallic", entity.meshRenderer->materialMetallic},
+            {"emissiveColor", ColorToJson(entity.meshRenderer->emissiveColor)},
+            {"emissiveIntensity", entity.meshRenderer->emissiveIntensity},
+            {"emissiveTexture", entity.meshRenderer->emissiveTexturePath},
         };
     }
     if (entity.spriteRenderer) {
@@ -2120,7 +2124,7 @@ Json EntityToJson(const Entity& entity) {
 
 std::string Scene::Serialize() const {
     Json root;
-    root["version"] = 21;
+    root["version"] = 22;
     root["name"] = name;
     root["uiReference"] = Vec2ToJson({uiReferenceWidth, uiReferenceHeight});
     root["sky"] = {
@@ -2185,6 +2189,16 @@ void EntityFromJson(const Json& item, Entity& entity) {
             FloatFromJson(meshJson, "materialRoughness", -1.0f), -1.0f, 1.0f);
         mesh.materialMetallic = std::clamp(
             FloatFromJson(meshJson, "materialMetallic", -1.0f), -1.0f, 1.0f);
+        // v21以前には発光設定が無いため、発光なしとして読む。
+        mesh.emissiveColor =
+            ColorFromJson(meshJson.value("emissiveColor", Json()), {0.0f, 0.0f, 0.0f, 1.0f});
+        mesh.emissiveColor.r = ClampEmissiveColorChannel(mesh.emissiveColor.r);
+        mesh.emissiveColor.g = ClampEmissiveColorChannel(mesh.emissiveColor.g);
+        mesh.emissiveColor.b = ClampEmissiveColorChannel(mesh.emissiveColor.b);
+        mesh.emissiveColor.a = 1.0f;
+        mesh.emissiveIntensity =
+            ClampEmissiveIntensity(FloatFromJson(meshJson, "emissiveIntensity", 0.0f));
+        mesh.emissiveTexturePath = StringFromJson(meshJson, "emissiveTexture", std::string{});
         entity.meshRenderer = mesh;
     }
     if (item.contains("sprite") && item["sprite"].is_object()) {

@@ -6398,6 +6398,45 @@ void EditorScene::DrawInspectorPanel() {
                                        1.0f);
                 }
             }
+            // 発光（emissive）。モデル側の発光とは別に加算され、影の中でも光る。
+            // 強さを1より大きくするとブルームで光って見える。
+            ColorEdit3Field("Emissive Color", &entity->meshRenderer->emissiveColor.r);
+            SliderFloatField("Emissive Intensity", &entity->meshRenderer->emissiveIntensity,
+                               0.0f, 8.0f);
+            {
+                const std::string emissiveLabel =
+                    entity->meshRenderer->emissiveTexturePath.empty()
+                        ? "(Drop texture / Click to select)"
+                        : entity->meshRenderer->emissiveTexturePath;
+                if (ImGui::Button(emissiveLabel.c_str())) {
+                    const std::wstring path = ShowFileDialog(
+                        m_engine->GetWindow().GetHandle(), false, DialogKind::Texture, L"");
+                    if (!path.empty()) {
+                        const std::string relative = ImportAssetFile(path);
+                        if (!relative.empty()) {
+                            entity->meshRenderer->emissiveTexturePath = relative;
+                        }
+                    }
+                }
+                if (ImGui::BeginDragDropTarget()) {
+                    if (const ImGuiPayload* payload = ImGui::AcceptDragDropPayload("MUDX_ASSET")) {
+                        const std::string dropped(static_cast<const char*>(payload->Data),
+                                                  static_cast<std::size_t>(payload->DataSize - 1));
+                        if (IsTexturePath(dropped)) {
+                            entity->meshRenderer->emissiveTexturePath = dropped;
+                        }
+                    }
+                    ImGui::EndDragDropTarget();
+                }
+                ImGui::SameLine();
+                ImGui::TextUnformatted("Emissive Texture");
+                if (!entity->meshRenderer->emissiveTexturePath.empty()) {
+                    ImGui::SameLine();
+                    if (ImGui::Button("Clear Emissive Texture")) {
+                        entity->meshRenderer->emissiveTexturePath.clear();
+                    }
+                }
+            }
         }
         if (removeMeshRenderer) {
             entity->meshRenderer.reset();
