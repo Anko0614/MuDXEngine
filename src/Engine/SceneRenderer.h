@@ -73,6 +73,12 @@ public:
     };
     DrawCallStats GetDrawCallStats() const { return m_lastDrawCallStats; }
 
+    // テクスチャの非同期読み込みが完了するたびに増える世代番号。
+    // 統計表示などの再計算判定に使う（読み込み完了後に数値が変わるため）。
+    std::uint64_t GetTextureLoadGeneration() const {
+        return m_textureDecoder.GetGeneration();
+    }
+
     // エンティティのメッシュ統計情報を取得する（エディタのScene Stats用）。
     // MeshRendererが無い場合は false。モデルは必要に応じて読み込む
     // （描画時と同じキャッシュを使う）。読み込めない場合は代替メッシュ
@@ -254,14 +260,21 @@ private:
     // DrawIndexed を1回数える（Render() の実行中だけ数える）。
     void CountDrawCall(DrawCallKind kind);
 
-    // 相対パスのテクスチャを取得する（キャッシュ付き）。失敗時は白テクスチャ。
+    // 相対パスのテクスチャを取得する（キャッシュ付き）。読み込みは非同期で、
+    // 完了するまでは白テクスチャを返す。失敗時も白テクスチャ。
     Graphics::Texture& GetTexture(const std::string& relativePath);
-    // モデル用テクスチャを取得する（sRGBとして読む。キャッシュ付き）。
+    // モデル用テクスチャを取得する（sRGBとして読む。キャッシュ付き、非同期）。
     Graphics::Texture& GetModelTexture(const std::string& relativePath);
     // スカイボックス用パノラマ画像を取得する。巨大画像の同期デコードで
     // 固まらないよう長辺を制限して縮小読み込みし、パスごとに1枚だけ保持する。
-    // 読み込めない場合は nullptr（同じパスでは再試行しない）。
+    // 読み込み中・読み込めない場合は nullptr（同じパスでは再試行しない）。
     Graphics::Texture* GetSkyTexture(const std::string& relativePath);
+    // 非同期読み込みが完了したテクスチャをGPUへ送り、キャッシュへ入れる。
+    // メインスレッドから呼ぶこと（Render の開始時など）。
+    void ProcessCompletedTextureLoads();
+    // テクスチャを同期読み込みしてキャッシュへ入れる（成功時 true）。
+    // サムネイル描画のように、その場で実テクスチャが必要な場合に使う。
+    bool LoadTextureSync(const std::string& relativePath, bool srgb);
     // 相対パスのOBJモデルを取得する（キャッシュ付き）。失敗時は立方体。
     Mesh& GetModelMesh(const std::string& relativePath);
     std::wstring ResolveAssetPath(const std::string& relativePath) const;
@@ -361,6 +374,13 @@ private:
     std::map<std::string, Graphics::Texture> m_modelTextureCache; // sRGBで読んだモデル用
     std::map<std::string, Mesh> m_modelCache;
     std::set<std::string> m_failedAssets; // 読み込み失敗済み（再試行とログ連発を防ぐ）
+    // テクスチャの非同期デコード。大きな画像の同期デコードがメインスレッドを
+    // 数秒以上占有してフリーズに見えるのを防ぐ。キーは用途プレフィックス付き。
+    Graphics::AsyncImageDecoder m_textureDecoder;
+    // 非同期読み込みを依頼したキー一覧（完了反映の走査対象）。
+    std::vector<std::string> m_pendingTextureKeys;
+    // true の間はテクスチャを同期読み込みする（モデルサムネイル描画用）。
+    bool m_syncTextureLoads = false;
     // スカイボックス用パノラマ画像（縮小読み込み済み。パスが変わったら読み直す）。
     Graphics::Texture m_skyTexture;
     std::string m_skyTexturePath;

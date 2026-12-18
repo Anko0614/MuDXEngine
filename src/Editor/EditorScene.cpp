@@ -5184,7 +5184,14 @@ void EditorScene::ProcessThumbnailQueue() {
             break;
         }
         AssetThumbnail thumbnail;
-        const bool succeeded = GenerateThumbnail(request->path, thumbnail);
+        const ThumbnailGenerateResult result = GenerateThumbnail(request->path, thumbnail);
+        if (result == ThumbnailGenerateResult::Pending) {
+            // 非同期デコード待ち。失敗として確定せず、次フレーム以降に再試行する。
+            // 待ち行列の後ろへ回し、他のサムネイル生成を止めない。
+            m_thumbnailQueue.Requeue(request->path);
+            continue;
+        }
+        const bool succeeded = result == ThumbnailGenerateResult::Succeeded;
         const auto stampIt = m_assetStamps.find(request->path);
         const ThumbnailFileStamp currentStamp =
             stampIt != m_assetStamps.end() ? stampIt->second : ThumbnailFileStamp{};
@@ -5204,7 +5211,8 @@ void EditorScene::ProcessThumbnailQueue() {
     }
 }
 
-bool EditorScene::GenerateThumbnail(const std::string& relativePath, AssetThumbnail& out) {
+EditorScene::ThumbnailGenerateResult EditorScene::GenerateThumbnail(
+    const std::string& relativePath, AssetThumbnail& out) {
     namespace fs = std::filesystem;
     constexpr std::uint32_t kThumbnailTextureSize = 128;
     const AssetKind kind = ClassifyAssetPath(relativePath);
@@ -5213,45 +5221,60 @@ bool EditorScene::GenerateThumbnail(const std::string& relativePath, AssetThumbn
     Graphics::GraphicsDevice& graphics = m_engine->GetGraphics();
 
     if (kind == AssetKind::Texture) {
-        if (!out.texture.LoadThumbnailFromFile(graphics.GetDevice(), fullPath.wstring(),
-                                               kThumbnailTextureSize)) {
-            return false;
+        // 大きな画像のデコードで固まらないよう、デコードは非同期に行い
+        // 完了後にGPUへ送る。完了までは Pending を返して再試行する。
+        const std::string key = "thumb:" + relativePath;
+        m_thumbnailDecoder.Request(key, fullPath.wstring(), kThumbnailTextureSize);
+        const Graphics::AsyncImageDecoder::State state = m_thumbnailDecoder.GetState(key);
+        if (state == Graphics::AsyncImageDecoder::State::Failed) {
+            m_thumbnailDecoder.Forget(key);
+            return ThumbnailGenerateResult::Failed;
+        }
+        if (state != Graphics::AsyncImageDecoder::State::Ready) {
+            return ThumbnailGenerateResult::Pending;
+        }
+        Graphics::DecodedImage image;
+        if (!m_thumbnailDecoder.Take(key, image) ||
+            !out.texture.CreateFromPixels(graphics.GetDevice(), image.rgbaPixels.data(),
+                                          image.width, image.height)) {
+            return ThumbnailGenerateResult::Failed;
         }
         out.width = out.texture.GetWidth();
         out.height = out.texture.GetHeight();
         out.hasAlpha = out.texture.HasAlpha();
-        return out.texture.GetView() != nullptr;
+        return out.texture.GetView() != nullptr ? ThumbnailGenerateResult::Succeeded
+                                                 : ThumbnailGenerateResult::Failed;
     }
     if (kind == AssetKind::Font) {
         Engine::Font font;
         if (!font.LoadFromFile(fullPath)) {
-            return false;
+            return ThumbnailGenerateResult::Failed;
         }
         std::vector<std::uint8_t> pixels;
         if (!font.RenderTextPixels("Aa\xE3\x81\x82", kThumbnailTextureSize, kThumbnailTextureSize,
                                    {0.16f, 0.18f, 0.22f, 1.0f}, {0.95f, 0.96f, 0.98f, 1.0f},
                                    pixels)) {
-            return false;
+            return ThumbnailGenerateResult::Failed;
         }
         if (!out.texture.CreateFromPixels(graphics.GetDevice(), pixels.data(),
                                           kThumbnailTextureSize, kThumbnailTextureSize)) {
-            return false;
+            return ThumbnailGenerateResult::Failed;
         }
         out.width = kThumbnailTextureSize;
         out.height = kThumbnailTextureSize;
         out.hasAlpha = false;
-        return true;
+        return ThumbnailGenerateResult::Succeeded;
     }
     if (kind == AssetKind::Prefab) {
         // モデルを持つプレハブは、そのモデルのプレビューをサムネイルにする。
         // モデルが無いプレハブ（プリミティブ等）は種類バッジ表示に任せる。
         std::string prefabJson;
         if (!LoadPrefabText(relativePath, prefabJson)) {
-            return false;
+            return ThumbnailGenerateResult::Failed;
         }
         Engine::Scene prefabScene;
         if (!prefabScene.Deserialize(prefabJson)) {
-            return false;
+            return ThumbnailGenerateResult::Failed;
         }
         std::string modelPath;
         for (const Engine::Entity& entity : prefabScene.GetEntities()) {
@@ -5261,36 +5284,40 @@ bool EditorScene::GenerateThumbnail(const std::string& relativePath, AssetThumbn
             }
         }
         if (modelPath.empty()) {
-            return false;
+            return ThumbnailGenerateResult::Failed;
         }
         if (!graphics.CreateRenderTarget(out.modelTarget, kThumbnailTextureSize,
                                          kThumbnailTextureSize)) {
-            return false;
+            return ThumbnailGenerateResult::Failed;
         }
         if (!m_sceneRenderer.RenderModelThumbnail(modelPath, out.modelTarget)) {
-            return false;
+            return ThumbnailGenerateResult::Failed;
         }
         out.useModelTarget = true;
         out.width = kThumbnailTextureSize;
         out.height = kThumbnailTextureSize;
         out.hasAlpha = false;
-        return out.modelTarget.shaderResourceView != nullptr;
+        return out.modelTarget.shaderResourceView != nullptr
+                   ? ThumbnailGenerateResult::Succeeded
+                   : ThumbnailGenerateResult::Failed;
     }
     if (kind == AssetKind::Model) {
         if (!graphics.CreateRenderTarget(out.modelTarget, kThumbnailTextureSize,
                                          kThumbnailTextureSize)) {
-            return false;
+            return ThumbnailGenerateResult::Failed;
         }
         if (!m_sceneRenderer.RenderModelThumbnail(relativePath, out.modelTarget)) {
-            return false;
+            return ThumbnailGenerateResult::Failed;
         }
         out.useModelTarget = true;
         out.width = kThumbnailTextureSize;
         out.height = kThumbnailTextureSize;
         out.hasAlpha = false;
-        return out.modelTarget.shaderResourceView != nullptr;
+        return out.modelTarget.shaderResourceView != nullptr
+                   ? ThumbnailGenerateResult::Succeeded
+                   : ThumbnailGenerateResult::Failed;
     }
-    return false;
+    return ThumbnailGenerateResult::Failed;
 }
 
 bool EditorScene::DrawInspectorSection(InspectorSection section, const char* label,
@@ -7075,7 +7102,11 @@ void EditorScene::DrawSceneStatsPanel() {
         return;
     }
     // 統計に影響する内容が変わったときだけ再計算する（毎フレーム全走査しない）。
-    const std::uint64_t fingerprint = SceneStatsFingerprint(m_scene);
+    // テクスチャの非同期読み込みが完了すると実寸法が分かるようになるため、
+    // 読み込み世代番号も指紋に混ぜる。
+    const std::uint64_t fingerprint =
+        SceneStatsFingerprint(m_scene) ^
+        (m_sceneRenderer.GetTextureLoadGeneration() * 0x9E3779B97F4A7C15ull);
     if (!m_sceneStatsValid || fingerprint != m_sceneStatsFingerprint) {
         m_sceneStatsFingerprint = fingerprint;
         RefreshSceneStats();

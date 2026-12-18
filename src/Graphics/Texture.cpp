@@ -75,12 +75,12 @@ bool Texture::CreateFromPixels(ID3D11Device* device, const std::uint8_t* rgbaPix
 
 namespace {
 
-// WICデコーダからRGBAピクセルを取り出してテクスチャを作る共通処理。
+// WICデコーダからRGBAピクセルを取り出す共通処理（D3Dデバイスには触れない）。
 // maxDimension が0より大きい場合は長辺がその値以下になるよう縮小して取り出す。
-bool DecodeWithWic(ID3D11Device* device, Texture& texture, bool srgb,
-                   const std::function<HRESULT(IWICImagingFactory*, IWICBitmapDecoder**)>&
-                       createDecoder,
-                   std::uint32_t maxDimension = 0) {
+bool DecodeWithWicToPixels(const std::function<HRESULT(IWICImagingFactory*, IWICBitmapDecoder**)>&
+                               createDecoder,
+                           std::uint32_t maxDimension, DecodedImage& out) {
+    out = DecodedImage{};
     const HRESULT hrCo = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     const bool needUninitialize = SUCCEEDED(hrCo);
 
@@ -125,9 +125,16 @@ bool DecodeWithWic(ID3D11Device* device, Texture& texture, bool srgb,
                                 Microsoft::WRL::ComPtr<IWICBitmapScaler> scaler;
                                 hr = factory->CreateBitmapScaler(&scaler);
                                 if (SUCCEEDED(hr)) {
+                                    // 巨大画像へのFant補間は処理が重いため、
+                                    // 元画像が大きい場合は高速なLinear補間を使う。
+                                    const std::uint64_t sourcePixels =
+                                        static_cast<std::uint64_t>(frameWidth) * frameHeight;
+                                    const WICBitmapInterpolationMode interpolation =
+                                        sourcePixels > (16ull * 1024 * 1024)
+                                            ? WICBitmapInterpolationModeLinear
+                                            : WICBitmapInterpolationModeFant;
                                     hr = scaler->Initialize(frame.Get(), target.width,
-                                                            target.height,
-                                                            WICBitmapInterpolationModeFant);
+                                                            target.height, interpolation);
                                 }
                                 if (SUCCEEDED(hr)) {
                                     source = scaler;
@@ -159,8 +166,10 @@ bool DecodeWithWic(ID3D11Device* device, Texture& texture, bool srgb,
                                                        static_cast<UINT>(pixels.size()),
                                                        pixels.data());
                             if (SUCCEEDED(hr)) {
-                                succeeded = texture.CreateFromPixels(device, pixels.data(),
-                                                                     width, height, srgb);
+                                out.rgbaPixels = std::move(pixels);
+                                out.width = width;
+                                out.height = height;
+                                succeeded = true;
                             } else {
                                 Core::LogError("WIC CopyPixels failed");
                             }
@@ -183,46 +192,61 @@ bool DecodeWithWic(ID3D11Device* device, Texture& texture, bool srgb,
 
 } // namespace
 
+bool DecodeImageFile(const std::wstring& path, std::uint32_t maxDimension, DecodedImage& out) {
+    return DecodeWithWicToPixels(
+        [&path](IWICImagingFactory* factory, IWICBitmapDecoder** decoder) {
+            return factory->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ,
+                                                      WICDecodeMetadataCacheOnDemand, decoder);
+        },
+        maxDimension, out);
+}
+
+bool DecodeImageMemory(const std::uint8_t* data, std::size_t size, DecodedImage& out) {
+    if (data == nullptr || size == 0) {
+        return false;
+    }
+    return DecodeWithWicToPixels(
+        [data, size](IWICImagingFactory* factory, IWICBitmapDecoder** decoder) {
+            Microsoft::WRL::ComPtr<IWICStream> stream;
+            HRESULT hr = factory->CreateStream(&stream);
+            if (FAILED(hr)) {
+                return hr;
+            }
+            hr = stream->InitializeFromMemory(const_cast<BYTE*>(data),
+                                              static_cast<DWORD>(size));
+            if (FAILED(hr)) {
+                return hr;
+            }
+            return factory->CreateDecoderFromStream(stream.Get(), nullptr,
+                                                    WICDecodeMetadataCacheOnDemand, decoder);
+        },
+        0, out);
+}
+
 bool Texture::LoadFromFile(ID3D11Device* device, const std::wstring& path, bool srgb) {
-    return DecodeWithWic(device, *this, srgb,
-                         [&path](IWICImagingFactory* factory, IWICBitmapDecoder** decoder) {
-                             return factory->CreateDecoderFromFilename(
-                                 path.c_str(), nullptr, GENERIC_READ,
-                                 WICDecodeMetadataCacheOnDemand, decoder);
-                         });
+    DecodedImage image;
+    if (!DecodeImageFile(path, 0, image)) {
+        return false;
+    }
+    return CreateFromPixels(device, image.rgbaPixels.data(), image.width, image.height, srgb);
 }
 
 bool Texture::LoadThumbnailFromFile(ID3D11Device* device, const std::wstring& path,
                                     std::uint32_t maxDimension, bool srgb) {
-    return DecodeWithWic(device, *this, srgb,
-                         [&path](IWICImagingFactory* factory, IWICBitmapDecoder** decoder) {
-                             return factory->CreateDecoderFromFilename(
-                                 path.c_str(), nullptr, GENERIC_READ,
-                                 WICDecodeMetadataCacheOnDemand, decoder);
-                         },
-                         maxDimension);
+    DecodedImage image;
+    if (!DecodeImageFile(path, maxDimension, image)) {
+        return false;
+    }
+    return CreateFromPixels(device, image.rgbaPixels.data(), image.width, image.height, srgb);
 }
 
 bool Texture::LoadFromMemory(ID3D11Device* device, const std::uint8_t* data, std::size_t size,
                              bool srgb) {
-    if (data == nullptr || size == 0) {
+    DecodedImage image;
+    if (!DecodeImageMemory(data, size, image)) {
         return false;
     }
-    return DecodeWithWic(device, *this, srgb,
-                         [data, size](IWICImagingFactory* factory, IWICBitmapDecoder** decoder) {
-                             Microsoft::WRL::ComPtr<IWICStream> stream;
-                             HRESULT hr = factory->CreateStream(&stream);
-                             if (FAILED(hr)) {
-                                 return hr;
-                             }
-                             hr = stream->InitializeFromMemory(
-                                 const_cast<BYTE*>(data), static_cast<DWORD>(size));
-                             if (FAILED(hr)) {
-                                 return hr;
-                             }
-                             return factory->CreateDecoderFromStream(
-                                 stream.Get(), nullptr, WICDecodeMetadataCacheOnDemand, decoder);
-                         });
+    return CreateFromPixels(device, image.rgbaPixels.data(), image.width, image.height, srgb);
 }
 
 } // namespace MuDX::Graphics
