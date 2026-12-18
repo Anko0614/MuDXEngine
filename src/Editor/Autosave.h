@@ -353,7 +353,11 @@ inline bool WriteFileAtomically(const std::filesystem::path& path, const std::st
     fs::path tempPath = path;
     tempPath.concat(".mudx-tmp");
 #ifdef _WIN32
-    std::FILE* file = _wfopen(tempPath.wstring().c_str(), L"wb");
+    // SDLCheck 有効時は _wfopen が C4996 になるため _wfopen_s を使う。
+    std::FILE* file = nullptr;
+    if (_wfopen_s(&file, tempPath.wstring().c_str(), L"wb") != 0) {
+        return false;
+    }
 #else
     std::FILE* file = std::fopen(tempPath.string().c_str(), "wb");
 #endif
