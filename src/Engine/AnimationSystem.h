@@ -52,9 +52,49 @@ public:
     bool IsAnimationPlaying(std::uint32_t entityId) const;
     // エディタ用: モーションFBXのクリップ名一覧（読み込み失敗時は空）。
     std::vector<std::string> GetMotionClipNames(const std::string& motionPath);
+    // エディタ用: モーションFBXのクリップ長（秒。読み込み失敗時は0）。
+    float GetMotionClipDuration(const std::string& motionPath,
+                                const std::string& clipName);
+
+    // アニメーションプレビュー（エディタ用。Playせずにモーションを再生確認する）。
+    // プレビュー状態は AnimationSystem 内だけに保持し、シーンデータへは書かない
+    // （未保存判定・Undo・保存に影響しない）。プレビュー中は対象エンティティの
+    // ポーズをプレビュー時刻で評価し、ルートモーションはその場再生にする。
+    struct PreviewInfo {
+        bool active = false;
+        std::uint32_t entityId = 0;
+        std::string motionPath;
+        std::string clipName;
+        float time = 0.0f;
+        float duration = 0.0f;
+        bool playing = false;
+        bool loop = true;
+        float speed = 1.0f;
+    };
+    // プレビューを開始する（既存プレビューは置き換える）。開始前の再生状態は
+    // 停止時に復元する。モーションが読めない場合は開始せず false を返す。
+    bool StartPreview(std::uint32_t entityId, const std::string& motionPath,
+                      const std::string& clipName);
+    // プレビューを止めて開始前の表示へ戻す。
+    void StopPreview();
+    const PreviewInfo& GetPreview() const { return m_preview; }
+    bool IsPreviewActiveFor(std::uint32_t entityId) const {
+        return m_preview.active && m_preview.entityId == entityId;
+    }
+    void SetPreviewPlaying(bool playing);
+    // プレビュー時刻を設定する（シーク。範囲外はクランプする）。
+    void SetPreviewTime(float time);
+    void SetPreviewLoop(bool loop) { m_preview.loop = loop; }
+    void SetPreviewSpeed(float speed);
+    // プレビュー中のモーション/クリップを切り替える（時刻は先頭へ戻す）。
+    // 読めない場合は何もしない。
+    void SetPreviewClip(const std::string& motionPath, const std::string& clipName);
     // 指定パスのモーションキャッシュを忘れる（エディタのアセット操作用）。
     // ファイルの移動・改名・削除後に古い内容が再生されないようにする。
     void ForgetMotion(const std::string& motionPath) {
+        if (m_preview.active && m_preview.motionPath == motionPath) {
+            StopPreview();
+        }
         m_motionCache.erase(motionPath);
         m_failedMotions.erase(motionPath);
     }
@@ -283,6 +323,20 @@ private:
         bool lockRootOffsetValid = false;
     };
     mutable std::map<std::uint32_t, State> m_states;
+    PreviewInfo m_preview;
+    // プレビュー開始前の再生状態（停止時の復元用）。
+    struct PreviewSnapshot {
+        bool playing = false;
+        bool clipFinished = false;
+        std::string clipName;
+        float clipTime = 0.0f;
+        float fadeElapsed = 1e9f;
+    };
+    PreviewSnapshot m_previewSnapshot;
+    // プレビューの時刻を進める（Update のチャンク処理から呼ぶ）。
+    void AdvancePreview(float dt);
+    // ルート変位の基準を取り直す（プレビューの開始・シーク・巻き戻し時）。
+    void ResetPreviewRootBaseline(State& state);
     bool m_applyRootMotionToEntities = false;
     std::wstring m_assetBaseDirectory;
     mutable std::map<std::string, MotionData> m_motionCache;
@@ -328,10 +382,11 @@ private:
     // ルートモーション: アニメーション確定後のポーズへルート変位の処理を適用する。
     // モードに応じてボーン側から水平変位を差し引き、ApplyToEntity では
     // エンティティ移動量を pendingRootDelta へ積む（適用は Update）。
+    // forceInPlace が true の場合は設定によらずその場再生にする（プレビュー用）。
     void ApplyRootMotion(State& state, const AnimatorComponent& animator,
                          const ModelSkeleton& skeleton, const std::string& motionPath,
                          const std::string& clipName, bool playing, bool fading,
-                         std::vector<BonePose>& pose) const;
+                         std::vector<BonePose>& pose, bool forceInPlace = false) const;
 };
 
 // 瞬きウェイト（0〜1）を時刻から求める。数秒周期で短く1へ達する。

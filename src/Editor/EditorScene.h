@@ -465,6 +465,15 @@ private:
     Engine::ScriptSystem m_scriptSystem;
     Engine::ParticleSystem m_particleSystem;
     Engine::AnimationSystem m_animationSystem;
+    // アニメーションプレビューのUI側選択（保存対象外。実体は AnimationSystem）。
+    std::string m_previewMotionPath;
+    std::string m_previewClipName;
+    bool m_previewLoop = true;
+    float m_previewSpeed = 1.0f;
+    // Inspectorのアニメーションプレビュー欄を描く（編集モードのみ）。
+    void DrawAnimationPreviewControls(Engine::Entity& entity);
+    // 選択解除・対象消失・Play開始でプレビューを止める。
+    void UpdateAnimationPreviewStopConditions();
     Engine::ScreenUiSystem m_screenUi; // 画面固定UIの実行時状態（Play中のみ更新）
     Engine::Camera m_editorCamera;
 

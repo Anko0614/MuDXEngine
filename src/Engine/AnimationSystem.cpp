@@ -561,6 +561,8 @@ const RetargetMap& AnimationSystem::GetRetargetMap(State& state, const std::stri
 }
 
 void AnimationSystem::StartScene(const Scene& scene) {
+    // シーン開始（Play開始・シーン切り替え）でプレビューは終了する。
+    m_preview = PreviewInfo{};
     m_states.clear();
     for (const Entity& entity : scene.GetEntities()) {
         if (entity.animator) {
@@ -1004,6 +1006,7 @@ void AnimationSystem::UpdateStateMachine(const AnimatorComponent& animator, Stat
 }
 
 void AnimationSystem::Reset() {
+    m_preview = PreviewInfo{};
     m_states.clear();
 }
 
@@ -1056,6 +1059,13 @@ void AnimationSystem::Update(Scene& scene, float deltaTime) {
             state.ikAccumulatedTime = std::min(state.ikAccumulatedTime + dt, 1.0f);
             if (state.fadeElapsed < state.fadeDuration) {
                 state.fadeElapsed += dt;
+            }
+            if (IsPreviewActiveFor(entity.id)) {
+                // プレビュー中は通常のクリップ/ステートマシン進行を止め、
+                // プレビュー時刻だけを進める（ポーズ評価は ComputePalettes）。
+                // スプリング・IKの蓄積時間は上で進めているため揺れとIKは効く。
+                AdvancePreview(dt);
+                continue;
             }
             if (entity.animator->HasStateMachine()) {
                 // 遷移評価もチャンクごとに行い、大きなdtで遷移が飛ばないようにする。
@@ -1110,6 +1120,10 @@ void AnimationSystem::Update(Scene& scene, float deltaTime) {
             ++it;
         }
     }
+    // プレビュー対象が消えたらプレビューも終了する（復元先が無いため破棄する）。
+    if (m_preview.active && !scene.FindEntity(m_preview.entityId)) {
+        m_preview = PreviewInfo{};
+    }
 }
 
 float AnimationSystem::GetTime(std::uint32_t entityId) const {
@@ -1151,6 +1165,10 @@ const std::map<std::string, float>* AnimationSystem::GetBlendWeights(
 }
 
 void AnimationSystem::PlayAnimation(std::uint32_t entityId, const std::string& clipName) {
+    // 通常再生の開始はプレビューより優先する（プレビューを止めてから再生する）。
+    if (IsPreviewActiveFor(entityId)) {
+        StopPreview();
+    }
     State& state = m_states[entityId];
     if (state.hasAnimator && state.animator.HasStateMachine()) {
         // ステートマシン使用時は、クリップ名（またはステート名）に一致する
@@ -1191,6 +1209,9 @@ void AnimationSystem::PlayAnimation(std::uint32_t entityId, const std::string& c
 }
 
 void AnimationSystem::StopAnimation(std::uint32_t entityId) {
+    if (IsPreviewActiveFor(entityId)) {
+        StopPreview();
+    }
     State& state = m_states[entityId];
     if (state.hasAnimator && state.animator.HasStateMachine()) {
         const AnimationState* current = state.animator.FindState(state.currentStateName);
@@ -1306,6 +1327,9 @@ float AnimationSystem::GetCurrentStateNormalizedTime(std::uint32_t entityId) con
 }
 
 void AnimationSystem::PlayAnimationState(std::uint32_t entityId, const std::string& stateName) {
+    if (IsPreviewActiveFor(entityId)) {
+        StopPreview();
+    }
     State& state = m_states[entityId];
     if (!state.hasAnimator || !state.animator.HasStateMachine()) {
         Core::LogError("AnimationSystem: PlayAnimationState without state machine: " +
@@ -1333,6 +1357,9 @@ void AnimationSystem::PlayAnimationState(std::uint32_t entityId, const std::stri
 }
 
 void AnimationSystem::RestartStateMachine(std::uint32_t entityId) {
+    if (IsPreviewActiveFor(entityId)) {
+        StopPreview();
+    }
     State& state = m_states[entityId];
     if (!state.hasAnimator || !state.animator.HasStateMachine()) {
         return;
@@ -1381,6 +1408,157 @@ std::vector<std::string> AnimationSystem::GetMotionClipNames(const std::string& 
     return names;
 }
 
+float AnimationSystem::GetMotionClipDuration(const std::string& motionPath,
+                                             const std::string& clipName) {
+    const MotionData* motion = GetMotion(motionPath);
+    const AnimationClipData* clip = motion ? motion->FindClip(clipName) : nullptr;
+    return clip ? clip->duration : 0.0f;
+}
+
+void AnimationSystem::ResetPreviewRootBaseline(State& state) {
+    state.rootOffsetValid = false;
+    state.rootWrapCount = 0;
+    state.carriedBlendActive = false;
+    state.prevHasRootTo = false;
+    state.pendingRootDelta = {};
+}
+
+bool AnimationSystem::StartPreview(std::uint32_t entityId, const std::string& motionPath,
+                                   const std::string& clipName) {
+    const MotionData* motion = GetMotion(motionPath);
+    const AnimationClipData* clip = motion ? motion->FindClip(clipName) : nullptr;
+    if (!motion || !clip) {
+        Core::LogError("AnimationSystem: preview motion not found: " + motionPath);
+        return false;
+    }
+    if (m_preview.active) {
+        StopPreview(); // 前のプレビューを復元してから置き換える
+    }
+    State& state = m_states[entityId];
+    m_previewSnapshot.playing = state.playing;
+    m_previewSnapshot.clipFinished = state.clipFinished;
+    m_previewSnapshot.clipName = state.clipName;
+    m_previewSnapshot.clipTime = state.clipTime;
+    m_previewSnapshot.fadeElapsed = state.fadeElapsed;
+    m_preview.active = true;
+    m_preview.entityId = entityId;
+    m_preview.motionPath = motionPath;
+    m_preview.clipName = clip->name;
+    m_preview.time = 0.0f;
+    m_preview.duration = clip->duration;
+    m_preview.playing = true;
+    // loop / speed は呼び出し側（エディタUI）の設定を引き継ぐ。
+    ResetSpringBones(entityId);
+    ResetPreviewRootBaseline(state);
+    return true;
+}
+
+void AnimationSystem::StopPreview() {
+    if (!m_preview.active) {
+        return;
+    }
+    const std::uint32_t entityId = m_preview.entityId;
+    m_preview = PreviewInfo{};
+    const auto it = m_states.find(entityId);
+    if (it != m_states.end()) {
+        // 開始前の再生状態へ戻す（プレビューで書き換えた clipTime 等の復元）。
+        State& state = it->second;
+        state.playing = m_previewSnapshot.playing;
+        state.clipFinished = m_previewSnapshot.clipFinished;
+        state.clipName = m_previewSnapshot.clipName;
+        state.clipTime = m_previewSnapshot.clipTime;
+        state.fadeElapsed = m_previewSnapshot.fadeElapsed;
+        ResetPreviewRootBaseline(state);
+    }
+    ResetSpringBones(entityId);
+}
+
+void AnimationSystem::SetPreviewPlaying(bool playing) {
+    if (!m_preview.active) {
+        return;
+    }
+    // 終端で止まっている場合は先頭から再生し直す。
+    if (playing && !m_preview.loop && m_preview.duration > 0.0f &&
+        m_preview.time >= m_preview.duration) {
+        m_preview.time = 0.0f;
+        const auto it = m_states.find(m_preview.entityId);
+        if (it != m_states.end()) {
+            ResetPreviewRootBaseline(it->second);
+        }
+    }
+    m_preview.playing = playing;
+}
+
+void AnimationSystem::SetPreviewTime(float time) {
+    if (!m_preview.active || !std::isfinite(time)) {
+        return;
+    }
+    m_preview.time =
+        m_preview.duration > 0.0f ? std::clamp(time, 0.0f, m_preview.duration)
+                                  : std::max(time, 0.0f);
+    const auto it = m_states.find(m_preview.entityId);
+    if (it != m_states.end()) {
+        ResetPreviewRootBaseline(it->second);
+    }
+}
+
+void AnimationSystem::SetPreviewSpeed(float speed) {
+    if (!std::isfinite(speed)) {
+        return;
+    }
+    m_preview.speed = std::clamp(speed, 0.05f, 4.0f);
+}
+
+void AnimationSystem::SetPreviewClip(const std::string& motionPath,
+                                     const std::string& clipName) {
+    if (!m_preview.active) {
+        return;
+    }
+    const MotionData* motion = GetMotion(motionPath);
+    const AnimationClipData* clip = motion ? motion->FindClip(clipName) : nullptr;
+    if (!motion || !clip) {
+        return;
+    }
+    m_preview.motionPath = motionPath;
+    m_preview.clipName = clip->name;
+    m_preview.duration = clip->duration;
+    m_preview.time = 0.0f;
+    ResetSpringBones(m_preview.entityId);
+    const auto it = m_states.find(m_preview.entityId);
+    if (it != m_states.end()) {
+        ResetPreviewRootBaseline(it->second);
+    }
+}
+
+void AnimationSystem::AdvancePreview(float dt) {
+    if (!m_preview.active || !m_preview.playing) {
+        return;
+    }
+    // クリップ長はモーション側の最新値へ合わせる。
+    const float duration = GetMotionClipDuration(m_preview.motionPath, m_preview.clipName);
+    if (duration > 0.0f) {
+        m_preview.duration = duration;
+    }
+    const float advance = dt * m_preview.speed;
+    m_preview.time += std::isfinite(advance) ? advance : 0.0f;
+    if (!std::isfinite(m_preview.time) || m_preview.time < 0.0f) {
+        m_preview.time = 0.0f;
+    }
+    if (m_preview.duration > 0.0f && m_preview.time >= m_preview.duration) {
+        if (m_preview.loop) {
+            m_preview.time =
+                std::fmod(m_preview.time, m_preview.duration);
+            const auto it = m_states.find(m_preview.entityId);
+            if (it != m_states.end()) {
+                ResetPreviewRootBaseline(it->second);
+            }
+        } else {
+            m_preview.time = m_preview.duration;
+            m_preview.playing = false;
+        }
+    }
+}
+
 void AnimationSystem::ComputePalettes(const Entity& entity, const ModelSkeleton& skeleton,
                                       const Core::Mat4& entityWorld,
                                       std::vector<Core::Mat4>& outPalettes,
@@ -1394,102 +1572,126 @@ void AnimationSystem::ComputePalettes(const Entity& entity, const ModelSkeleton&
     }
     State& state = m_states[entity.id];
 
-    // 現在のクリップ（ステートマシン使用時は現在ステートのもの）を解決する。
-    std::string currentMotionPath = animator.motionPath;
-    std::string currentClipName =
-        state.clipName.empty() ? animator.clipName : state.clipName;
-    bool currentPlaying = state.playing;
-    if (animator.HasStateMachine()) {
-        currentPlaying = false;
-        if (state.stateMachineStarted) {
-            if (const AnimationState* current = animator.FindState(state.currentStateName)) {
-                currentMotionPath =
-                    current->motionPath.empty() ? animator.motionPath : current->motionPath;
-                currentClipName = current->clipName;
-                currentPlaying = state.playing;
-            }
-        }
-    }
-
     // 現在のポーズを求める（クリップ再生中はリターゲット、それ以外はレスト）。
     std::vector<BonePose> pose;
     bool clipActive = false;
-    const MotionData* motion = GetMotion(currentMotionPath);
-    const AnimationClipData* clip = motion ? motion->FindClip(currentClipName) : nullptr;
-    const bool fading = state.fadeElapsed < state.fadeDuration;
-    if (motion && clip && (currentPlaying || fading)) {
-        if (currentPlaying) {
-            const RetargetMap& map = GetRetargetMap(state, currentMotionPath, skeleton, *motion);
-            EvaluateRetargetedPose(skeleton, *motion, map, *clip, state.clipTime, pose);
+    // Animatorを持たないエンティティ（サムネイル用の一時シーン等）には
+    // IDが一致してもプレビューを適用しない。
+    if (entity.animator && IsPreviewActiveFor(entity.id)) {
+        // プレビュー: 指定クリップをプレビュー時刻で単体評価する
+        // （ステートマシンの遷移評価は行わない）。ルートモーションは
+        // その場再生にし、エンティティ位置は動かさない。
+        const MotionData* previewMotion = GetMotion(m_preview.motionPath);
+        const AnimationClipData* previewClip =
+            previewMotion ? previewMotion->FindClip(m_preview.clipName) : nullptr;
+        if (previewMotion && previewClip) {
+            const RetargetMap& map =
+                GetRetargetMap(state, m_preview.motionPath, skeleton, *previewMotion);
+            EvaluateRetargetedPose(skeleton, *previewMotion, map, *previewClip,
+                                   m_preview.time, pose);
             clipActive = true;
+            // ルート変位計算をプレビュー時刻に合わせる（停止時に復元される）。
+            state.clipTime = m_preview.time;
+            ApplyRootMotion(state, animator, skeleton, m_preview.motionPath,
+                            m_preview.clipName, true, false, pose, true);
         } else {
             EvaluateRestPose(skeleton, pose);
         }
-        if (fading) {
-            // フェード開始時点のポーズを1回だけ評価して保持する。
-            // 割り込みで捕捉したポーズは確定済みなので再評価しない
-            // （骨格が変わった場合は遷移元クリップの評価へフォールバックする）。
-            const bool capturedUsable = state.fadeFromCaptured &&
-                                        state.fadeSkeleton == &skeleton &&
-                                        state.fadeFromPose.size() == skeleton.bones.size();
-            if (!capturedUsable &&
-                (state.fadeSkeleton != &skeleton || state.fadeFromPose.size() != skeleton.bones.size())) {
-                const MotionData* fromMotion = GetMotion(state.fadeFromMotionPath);
-                const AnimationClipData* fromClip =
-                    fromMotion ? fromMotion->FindClip(state.fadeFromClipName) : nullptr;
-                if (state.fadeFromPlaying && fromMotion && fromClip) {
-                    const RetargetMap& fromMap =
-                        GetRetargetMap(state, state.fadeFromMotionPath, skeleton, *fromMotion);
-                    EvaluateRetargetedPose(skeleton, *fromMotion, fromMap, *fromClip,
-                                           state.fadeFromClipTime, state.fadeFromPose);
-                } else {
-                    EvaluateRestPose(skeleton, state.fadeFromPose);
-                }
-                state.fadeSkeleton = &skeleton;
-            }
-            std::vector<BonePose> blended;
-            BlendPoses(state.fadeFromPose, pose,
-                       std::clamp(state.fadeElapsed / state.fadeDuration, 0.0f, 1.0f),
-                       blended);
-            pose = std::move(blended);
-            clipActive = true;
-        }
     } else {
-        EvaluateRestPose(skeleton, pose);
-        if (fading) {
-            // 遷移先クリップが無い場合も、遷移元ポーズからレストへフェードする。
-            // 割り込みで捕捉したポーズは確定済みなので再評価しない
-            // （骨格が変わった場合は遷移元クリップの評価へフォールバックする）。
-            const bool capturedUsable = state.fadeFromCaptured &&
-                                        state.fadeSkeleton == &skeleton &&
-                                        state.fadeFromPose.size() == skeleton.bones.size();
-            if (!capturedUsable &&
-                (state.fadeSkeleton != &skeleton || state.fadeFromPose.size() != skeleton.bones.size())) {
-                const MotionData* fromMotion = GetMotion(state.fadeFromMotionPath);
-                const AnimationClipData* fromClip =
-                    fromMotion ? fromMotion->FindClip(state.fadeFromClipName) : nullptr;
-                if (state.fadeFromPlaying && fromMotion && fromClip) {
-                    const RetargetMap& fromMap =
-                        GetRetargetMap(state, state.fadeFromMotionPath, skeleton, *fromMotion);
-                    EvaluateRetargetedPose(skeleton, *fromMotion, fromMap, *fromClip,
-                                           state.fadeFromClipTime, state.fadeFromPose);
-                } else {
-                    EvaluateRestPose(skeleton, state.fadeFromPose);
+        // 現在のクリップ（ステートマシン使用時は現在ステートのもの）を解決する。
+        std::string currentMotionPath = animator.motionPath;
+        std::string currentClipName =
+            state.clipName.empty() ? animator.clipName : state.clipName;
+        bool currentPlaying = state.playing;
+        if (animator.HasStateMachine()) {
+            currentPlaying = false;
+            if (state.stateMachineStarted) {
+                if (const AnimationState* current = animator.FindState(state.currentStateName)) {
+                    currentMotionPath =
+                        current->motionPath.empty() ? animator.motionPath : current->motionPath;
+                    currentClipName = current->clipName;
+                    currentPlaying = state.playing;
                 }
-                state.fadeSkeleton = &skeleton;
             }
-            std::vector<BonePose> blended;
-            BlendPoses(state.fadeFromPose, pose,
-                       std::clamp(state.fadeElapsed / state.fadeDuration, 0.0f, 1.0f),
-                       blended);
-            pose = std::move(blended);
-            clipActive = true;
         }
-    }
 
-    // ルートモーションを適用する（IK・スプリングはその後のポーズに対して働く）。
-    ApplyRootMotion(state, animator, skeleton, currentMotionPath, currentClipName,
-                    currentPlaying, fading, pose);
+        const MotionData* motion = GetMotion(currentMotionPath);
+        const AnimationClipData* clip = motion ? motion->FindClip(currentClipName) : nullptr;
+        const bool fading = state.fadeElapsed < state.fadeDuration;
+        if (motion && clip && (currentPlaying || fading)) {
+            if (currentPlaying) {
+                const RetargetMap& map = GetRetargetMap(state, currentMotionPath, skeleton, *motion);
+                EvaluateRetargetedPose(skeleton, *motion, map, *clip, state.clipTime, pose);
+                clipActive = true;
+            } else {
+                EvaluateRestPose(skeleton, pose);
+            }
+            if (fading) {
+                // フェード開始時点のポーズを1回だけ評価して保持する。
+                // 割り込みで捕捉したポーズは確定済みなので再評価しない
+                // （骨格が変わった場合は遷移元クリップの評価へフォールバックする）。
+                const bool capturedUsable = state.fadeFromCaptured &&
+                                            state.fadeSkeleton == &skeleton &&
+                                            state.fadeFromPose.size() == skeleton.bones.size();
+                if (!capturedUsable &&
+                    (state.fadeSkeleton != &skeleton || state.fadeFromPose.size() != skeleton.bones.size())) {
+                    const MotionData* fromMotion = GetMotion(state.fadeFromMotionPath);
+                    const AnimationClipData* fromClip =
+                        fromMotion ? fromMotion->FindClip(state.fadeFromClipName) : nullptr;
+                    if (state.fadeFromPlaying && fromMotion && fromClip) {
+                        const RetargetMap& fromMap =
+                            GetRetargetMap(state, state.fadeFromMotionPath, skeleton, *fromMotion);
+                        EvaluateRetargetedPose(skeleton, *fromMotion, fromMap, *fromClip,
+                                               state.fadeFromClipTime, state.fadeFromPose);
+                    } else {
+                        EvaluateRestPose(skeleton, state.fadeFromPose);
+                    }
+                    state.fadeSkeleton = &skeleton;
+                }
+                std::vector<BonePose> blended;
+                BlendPoses(state.fadeFromPose, pose,
+                           std::clamp(state.fadeElapsed / state.fadeDuration, 0.0f, 1.0f),
+                           blended);
+                pose = std::move(blended);
+                clipActive = true;
+            }
+        } else {
+            EvaluateRestPose(skeleton, pose);
+            if (fading) {
+                // 遷移先クリップが無い場合も、遷移元ポーズからレストへフェードする。
+                // 割り込みで捕捉したポーズは確定済みなので再評価しない
+                // （骨格が変わった場合は遷移元クリップの評価へフォールバックする）。
+                const bool capturedUsable = state.fadeFromCaptured &&
+                                            state.fadeSkeleton == &skeleton &&
+                                            state.fadeFromPose.size() == skeleton.bones.size();
+                if (!capturedUsable &&
+                    (state.fadeSkeleton != &skeleton || state.fadeFromPose.size() != skeleton.bones.size())) {
+                    const MotionData* fromMotion = GetMotion(state.fadeFromMotionPath);
+                    const AnimationClipData* fromClip =
+                        fromMotion ? fromMotion->FindClip(state.fadeFromClipName) : nullptr;
+                    if (state.fadeFromPlaying && fromMotion && fromClip) {
+                        const RetargetMap& fromMap =
+                            GetRetargetMap(state, state.fadeFromMotionPath, skeleton, *fromMotion);
+                        EvaluateRetargetedPose(skeleton, *fromMotion, fromMap, *fromClip,
+                                               state.fadeFromClipTime, state.fadeFromPose);
+                    } else {
+                        EvaluateRestPose(skeleton, state.fadeFromPose);
+                    }
+                    state.fadeSkeleton = &skeleton;
+                }
+                std::vector<BonePose> blended;
+                BlendPoses(state.fadeFromPose, pose,
+                           std::clamp(state.fadeElapsed / state.fadeDuration, 0.0f, 1.0f),
+                           blended);
+                pose = std::move(blended);
+                clipActive = true;
+            }
+        }
+
+        // ルートモーションを適用する（IK・スプリングはその後のポーズに対して働く）。
+        ApplyRootMotion(state, animator, skeleton, currentMotionPath, currentClipName,
+                        currentPlaying, fading, pose);
+    }
     if (animator.idleEnabled && (!clipActive || animator.idleWithClip)) {
         ApplyIdle(skeleton, state.time, pose);
     }
@@ -1505,7 +1707,8 @@ void AnimationSystem::ApplyRootMotion(State& state, const AnimatorComponent& ani
                                       const ModelSkeleton& skeleton,
                                       const std::string& motionPath,
                                       const std::string& clipName, bool playing,
-                                      bool fading, std::vector<BonePose>& pose) const {
+                                      bool fading, std::vector<BonePose>& pose,
+                                      bool forceInPlace) const {
     // 骨格が差し替わったら変位の基準を取り直す（別骨格の前回値で跳ねないため）。
     const std::uint64_t fingerprint = SkeletonFingerprint(skeleton);
     if (!state.rootSkeletonSeen || state.rootSkeletonFingerprint != fingerprint) {
@@ -1527,10 +1730,12 @@ void AnimationSystem::ApplyRootMotion(State& state, const AnimatorComponent& ani
         animator.HasStateMachine() && state.stateMachineStarted
             ? animator.FindState(state.currentStateName)
             : nullptr;
+    // プレビューでは設定によらずその場再生にする（位置が流れて見失わないため）。
     const RootMotionMode mode =
-        state.rootMotionModeOverride >= 0
-            ? static_cast<RootMotionMode>(state.rootMotionModeOverride)
-            : animator.RootMotionModeFor(currentStateDef);
+        forceInPlace ? RootMotionMode::InPlace
+                     : (state.rootMotionModeOverride >= 0
+                            ? static_cast<RootMotionMode>(state.rootMotionModeOverride)
+                            : animator.RootMotionModeFor(currentStateDef));
     const float fadeWeight =
         fading ? std::clamp(state.fadeElapsed / state.fadeDuration, 0.0f, 1.0f) : 1.0f;
 
