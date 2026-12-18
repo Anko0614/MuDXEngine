@@ -163,7 +163,7 @@ void PlayerApp::Render() {
         projection = Core::Mat4PerspectiveFovLH(1.0471975f, aspect, 0.1f, 200.0f);
     }
     m_sceneRenderer.Render(m_scene, view, projection, {}, false, false, &m_particleSystem,
-                           &m_animationSystem, &m_screenUi);
+                           &m_animationSystem, &m_screenUi, true, m_engine->GetClearColor());
 }
 
 } // namespace MuDX::Player

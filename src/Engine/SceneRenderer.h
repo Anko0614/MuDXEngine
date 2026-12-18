@@ -43,11 +43,14 @@ public:
     // countDrawCalls が false の場合はドローコール計測を行わず、前回の
     // 計測結果を保持する（エディタでScene/Gameの両ビューを描くときに、
     // 統計表示が二重計上にならないよう片方だけ数えるため）。
+    // clearColor は呼び出し側が描画先をクリアした色（表示用sRGB値）。
+    // ポストプロセス有効時のHDR背景色に使う。
     void Render(const Scene& scene, const Core::Mat4& view, const Core::Mat4& projection,
                 const std::vector<std::uint32_t>& selectedIds, bool drawGrid,
                 bool gridOnXY = false, const ParticleSystem* particles = nullptr,
                 const AnimationSystem* animation = nullptr,
-                const ScreenUiSystem* screenUi = nullptr, bool countDrawCalls = true);
+                const ScreenUiSystem* screenUi = nullptr, bool countDrawCalls = true,
+                const Core::Color& clearColor = {0.05f, 0.06f, 0.10f, 1.0f});
 
     // エンティティのメッシュのモデル空間バウンディング球を取得する
     // （エディタのフォーカス計算用）。メッシュが無い場合は false。
@@ -66,8 +69,8 @@ public:
 
     // 直近の Render() でのドローコール数（DrawIndexed の呼び出し回数）。
     // total は全パス合計、shadow はシャドウマップ分、outline は選択輪郭分、
-    // main はそれ以外（本体・半透明・スプライト・パーティクル・グリッド等）。
-    // サムネイル描画は数えない。
+    // main はそれ以外（本体・半透明・スプライト・パーティクル・グリッド・
+    // ポストプロセス等）。サムネイル描画は数えない。
     struct DrawCallStats {
         std::uint32_t total = 0;
         std::uint32_t main = 0;
@@ -185,6 +188,8 @@ private:
         // x: 半球環境光の強さ、y: リムライトの強さ
         Core::Color ambientParams{1.0f, 0.35f, 0.0f, 0.0f};
         Core::Color morphWeights[128]; // チャンネルごとのウェイト（512チャンネル分）
+        // x: HDR出力（1でリニア色のまま浮動小数点ターゲットへ出す）
+        Core::Color postParams{0.0f, 0.0f, 0.0f, 0.0f};
     };
     // スキニング入力をシェーダへ渡す（定数とStructuredBufferのバインド）。
     void BindSkinning(const Mesh& mesh, const SkinningData* skinning,
@@ -252,6 +257,16 @@ private:
     // スカイボックス（空の背景）を最遠深度で描く。不透明メッシュの後、
     // 半透明描画の前に呼ぶ。スカイ無効時は何もしない。
     void DrawSky(const Scene& scene, const Core::Mat4& viewProjection);
+    // ポストプロセス用のHDRターゲットとブルーム段を指定条件で用意する。
+    // 条件が前回と同じなら作り直さない。作成に失敗した条件では再試行せず
+    // false を返す（呼び出し側は従来経路で描く）。
+    bool EnsurePostProcessTargets(std::uint32_t width, std::uint32_t height, int samples);
+    // HDR描画結果へブルームとトーンマッピングを適用し、表示用ターゲットへ
+    // 合成する。深度はHDR側の深度バッファを付けたままにし、後続の
+    // グリッド・選択輪郭描画で遮蔽が従来どおり効くようにする。
+    void ApplyPostProcess(const PostProcessSettings& settings,
+                          ID3D11RenderTargetView* outputTarget,
+                          const D3D11_VIEWPORT& outputViewport);
     // 画面固定UIを画面空間で描く。シーン描画の後に呼ぶ。
     // screenUi が nullptr の場合はボタンの通常色で描く（編集プレビュー）。
     // selectedIds に含まれるUI要素には選択枠を重ねる。
@@ -395,6 +410,49 @@ private:
     std::string m_skyTexturePath;
     bool m_skyTextureReady = false;
     bool m_skyTextureFailed = false;
+
+    // ポストプロセス用（HDR描画先・解決先・深度と、ブルームの縮小段）。
+    // サイズとサンプル数が変わったときだけ作り直す。
+    Graphics::VertexShader m_postVertexShader;
+    Graphics::PixelShader m_postBrightPixelShader;
+    Graphics::PixelShader m_postDownsamplePixelShader;
+    Graphics::PixelShader m_postUpsamplePixelShader;
+    Graphics::PixelShader m_postCompositePixelShader;
+    Graphics::ConstantBuffer m_postConstantBuffer;
+    Microsoft::WRL::ComPtr<ID3D11SamplerState> m_postSamplerState; // リニア・クランプ
+    Microsoft::WRL::ComPtr<ID3D11BlendState> m_postAdditiveBlendState; // ONE/ONE加算
+    bool m_postProcessAvailable = false; // ポスト用シェーダが使えるか
+    bool m_hdrOutput = false;            // HDRターゲットへ描画中か（シェーダの出力形式切替）
+    struct HdrTarget {
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> renderTexture;   // 描画先（MSAA時はMSAAテクスチャ）
+        Microsoft::WRL::ComPtr<ID3D11RenderTargetView> renderView;
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> resolvedTexture; // MSAA解決先（1サンプル時は空）
+        Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> resolvedView;
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> depthTexture;    // ステンシル付き深度
+        Microsoft::WRL::ComPtr<ID3D11DepthStencilView> depthView;
+        std::uint32_t width = 0;
+        std::uint32_t height = 0;
+        int samples = 0;
+    };
+    struct BloomLevel {
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
+        Microsoft::WRL::ComPtr<ID3D11RenderTargetView> renderView;
+        Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> view;
+        std::uint32_t width = 0;
+        std::uint32_t height = 0;
+    };
+    // HDRターゲットとブルーム段の組。Scene/Game両ビューでサイズが異なる
+    // 場合に毎フレーム作り直さないよう、2組まで保持して使い回す。
+    struct PostTargetSet {
+        HdrTarget hdr;
+        std::vector<BloomLevel> bloomLevels;
+    };
+    PostTargetSet m_postTargetSets[2];
+    int m_activePostTargetSet = 0; // 現在の描画で使う組
+    // 作成に失敗した条件の記録（同じ条件では再試行とログ連発を防ぐ）。
+    std::uint32_t m_postFailedWidth = 0;
+    std::uint32_t m_postFailedHeight = 0;
+    int m_postFailedSamples = 0;
 };
 
 } // namespace MuDX::Engine

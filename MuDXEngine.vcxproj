@@ -158,6 +158,7 @@
     <ClInclude Include="src\Engine\SceneRenderer.h" />
     <ClInclude Include="src\Engine\ScreenUi.h" />
     <ClInclude Include="src\Engine\SkyMath.h" />
+    <ClInclude Include="src\Engine\PostProcessMath.h" />
     <ClInclude Include="src\Engine\MeshStatsInfo.h" />
     <ClInclude Include="src\Engine\ShadowMapMath.h" />
     <ClInclude Include="src\Engine\ShadingMath.h" />

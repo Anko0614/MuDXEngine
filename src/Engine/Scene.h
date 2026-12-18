@@ -380,6 +380,20 @@ struct SkySettings {
     float sunIntensity = 1.0f;    // 太陽の明るさ倍率（ライトの強さにも比例する）
 };
 
+// ポストプロセス（HDR描画＋ブルーム＋トーンマッピング）のシーン共通設定。
+// 有効時はシーンを浮動小数点ターゲットへ描き、明るい部分の光の滲み
+// （ブルーム）とフィルミックな階調圧縮（ACESトーンマッピング）を
+// 適用してから表示する。無効時は従来の描画経路のままになる。
+// 旧形式（v19以前）のシーンは読み込み時に無効として扱い、従来の見た目を保つ。
+struct PostProcessSettings {
+    bool enabled = true;       // ポストプロセス全体の有効/無効
+    float exposure = 1.0f;     // 露出（明るさ倍率。トーンマッピング前に掛ける）
+    bool tonemapping = true;   // ACESトーンマッピング曲線の有効/無効
+    bool bloomEnabled = true;  // ブルームの有効/無効
+    float bloomThreshold = 1.0f; // ブルーム抽出の明るさしきい値（リニア輝度）
+    float bloomIntensity = 0.6f; // ブルームの強さ（合成倍率）
+};
+
 // C#スクリプト（Play時にコンパイルされ、Playerではコンパイル済みDLLが読み込まれる）。
 struct ScriptComponent {
     std::string scriptPath; // .csファイルの相対パス（クラス名はファイル名と一致させる）
@@ -434,6 +448,9 @@ public:
     float uiReferenceHeight = 720.0f;
     // スカイボックス（空の背景）の設定。既定は無効（従来のクリア色表示）。
     SkySettings sky;
+    // ポストプロセス（ブルーム＋トーンマッピング）の設定。
+    // 新規シーンの既定は有効。旧形式シーンの読み込み時は無効になる。
+    PostProcessSettings postProcess;
 
     Entity& CreateEntity(const std::string& name, std::uint32_t parentId = 0);
     // エンティティとその子孫を削除する。
@@ -498,7 +515,7 @@ public:
     // 直近のUpdateで発生した衝突イベント（スクリプトへの通知用）。
     const std::vector<CollisionEvent>& GetCollisionEvents() const { return m_collisionEvents; }
 
-    // JSON形式で保存・読み込みする（形式バージョン18。旧バージョンも読める）。
+    // JSON形式で保存・読み込みする（形式バージョン20。旧バージョンも読める）。
     std::string Serialize() const;
     bool Deserialize(const std::string& jsonText);
 
