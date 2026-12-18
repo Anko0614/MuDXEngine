@@ -444,6 +444,9 @@ private:
     std::vector<std::uint32_t> m_hierarchyDisplayOrder; // 前フレームのHierarchy表示順（範囲選択用）
     std::vector<std::uint32_t> m_hierarchyDisplayOrderBuilding; // 今フレーム構築中の表示順
     char m_hierarchySearchBuffer[128] = {}; // Hierarchy検索の入力
+    // Hierarchy検索のコンポーネント条件等（セッション内のみ保持し、保存しない）。
+    HierarchyFilterState m_hierarchyFilters;
+    bool m_hierarchyFilterActive = false; // 今フレーム絞り込み中か（ドロップ判定用）
     // Consoleパネルの表示状態（フィルタ・検索・選択・自動スクロール）。
     ConsoleFilter m_consoleFilter;
     char m_consoleSearchBuffer[128] = {};

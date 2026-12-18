@@ -1765,6 +1765,8 @@ void EditorScene::ResetUndoHistory() {
     // シーンが切り替わったらHierarchyの検索と開閉状態も初期化する
     // （Inspectorの欄の開閉は種別ごとの好みとして維持する）。
     m_hierarchySearchBuffer[0] = '\0';
+    m_hierarchyFilters.Clear();
+    m_hierarchyFilterActive = false;
     m_hierarchyOpenIds.clear();
 }
 
@@ -4210,7 +4212,7 @@ void EditorScene::HandleHierarchyEntityDropTarget(std::uint32_t targetId) {
     const float relativeY = (ImGui::GetMousePos().y - rectMin.y) / height;
     const HierarchyDropZone zone = ComputeHierarchyDropZone(relativeY);
     HierarchyDropPlan plan;
-    if (m_playing || m_hierarchySearchBuffer[0] != '\0') {
+    if (m_playing || m_hierarchyFilterActive) {
         plan.verdict = HierarchyDropVerdict::DeniedInvalid;
     } else {
         plan = PlanHierarchyDrop(m_hierarchyDragInfos, m_hierarchyDragIds, targetId, zone);
@@ -4219,7 +4221,7 @@ void EditorScene::HandleHierarchyEntityDropTarget(std::uint32_t targetId) {
     if (plan.verdict != HierarchyDropVerdict::Allowed) {
         if (m_playing) {
             ImGui::SetTooltip("Structural changes are disabled during Play.");
-        } else if (m_hierarchySearchBuffer[0] != '\0') {
+        } else if (m_hierarchyFilterActive) {
             ImGui::SetTooltip("Reordering is disabled while searching.");
         } else {
             ImGui::SetTooltip("%s", HierarchyDropDeniedReason(plan.verdict));
@@ -4233,6 +4235,24 @@ void EditorScene::HandleHierarchyEntityDropTarget(std::uint32_t targetId) {
         m_pendingHierarchyMoveParent = plan.newParentId;
         m_pendingHierarchyMoveBefore = plan.insertBeforeId;
     }
+}
+
+// エンティティが持つコンポーネントをHierarchy検索のマスクにする。
+static std::uint32_t HierarchyComponentMaskOf(const Engine::Entity& entity) {
+    std::uint32_t mask = 0;
+    if (entity.meshRenderer) mask |= HierarchyComponentBit(HierarchyComponent::MeshRenderer);
+    if (entity.spriteRenderer) mask |= HierarchyComponentBit(HierarchyComponent::SpriteRenderer);
+    if (entity.textRenderer) mask |= HierarchyComponentBit(HierarchyComponent::TextRenderer);
+    if (entity.light) mask |= HierarchyComponentBit(HierarchyComponent::Light);
+    if (entity.camera) mask |= HierarchyComponentBit(HierarchyComponent::Camera);
+    if (entity.rotator) mask |= HierarchyComponentBit(HierarchyComponent::Rotator);
+    if (entity.collider) mask |= HierarchyComponentBit(HierarchyComponent::Collider);
+    if (entity.rigidbody) mask |= HierarchyComponentBit(HierarchyComponent::Rigidbody);
+    if (entity.script) mask |= HierarchyComponentBit(HierarchyComponent::Script);
+    if (entity.audioSource) mask |= HierarchyComponentBit(HierarchyComponent::AudioSource);
+    if (entity.particleEmitter) mask |= HierarchyComponentBit(HierarchyComponent::ParticleEmitter);
+    if (entity.animator) mask |= HierarchyComponentBit(HierarchyComponent::Animator);
+    return mask;
 }
 
 void EditorScene::DrawHierarchyPanel() {
@@ -4273,34 +4293,42 @@ void EditorScene::DrawHierarchyPanel() {
         PlayStructureTooltip();
     }
 
-    // 検索ボックス（部分一致、大文字小文字を区別しない）。
-    // 一致したエンティティとその祖先だけを表示する。選択自体は絞り込みで
-    // 隠れても維持する（Inspectorとギズモはそのまま使える）。
-    const bool hasSearchText = m_hierarchySearchBuffer[0] != '\0';
-    const float clearButtonWidth = 52.0f;
-    ImGui::SetNextItemWidth(std::max(40.0f, ImGui::GetContentRegionAvail().x -
-                                                (hasSearchText
-                                                     ? clearButtonWidth +
-                                                           ImGui::GetStyle().ItemSpacing.x
-                                                     : 0.0f)));
-    ImGui::InputTextWithHint("##HierarchySearch", "Search entities...", m_hierarchySearchBuffer,
-                             sizeof(m_hierarchySearchBuffer));
-    if (hasSearchText) {
-        ImGui::SameLine();
-        if (ImGui::Button("Clear", ImVec2(clearButtonWidth, 0.0f))) {
-            m_hierarchySearchBuffer[0] = '\0';
-        }
-    }
+    // 検索ボックス（部分一致、大文字小文字を区別しない）とコンポーネント条件。
+    // 名前と条件の両方を満たすエンティティとその祖先だけを表示する。選択自体は
+    // 絞り込みで隠れても維持する（Inspectorとギズモはそのまま使える）。
+    DrawHierarchySearchControls(m_hierarchySearchBuffer, sizeof(m_hierarchySearchBuffer),
+                                m_hierarchyFilters);
+    HierarchySearchConditions conditions;
+    conditions.nameQuery = m_hierarchySearchBuffer;
+    conditions.filters = m_hierarchyFilters;
+    m_hierarchyFilterActive = conditions.IsFiltering();
     HierarchyFilterResult filter;
-    if (hasSearchText) {
+    if (m_hierarchyFilterActive) {
         std::vector<HierarchyEntityInfo> infos;
         infos.reserve(m_scene.GetEntities().size());
         for (const Engine::Entity& entity : m_scene.GetEntities()) {
-            infos.push_back(HierarchyEntityInfo{entity.id, entity.parentId, entity.name});
+            HierarchyEntityInfo info;
+            info.id = entity.id;
+            info.parentId = entity.parentId;
+            info.name = entity.name;
+            info.componentMask = HierarchyComponentMaskOf(entity);
+            info.isPrefabInstance = m_scene.FindPrefabInstanceRoot(entity.id) != 0;
+            infos.push_back(info);
         }
-        filter = ComputeHierarchyFilter(infos, m_hierarchySearchBuffer);
+        filter = ComputeHierarchyFilter(infos, conditions);
         ImGui::TextDisabled("%zu matches", filter.matchCount);
-        // 表示順と実順がずれるため、検索中はドラッグ並び替えを無効にする。
+        // 選択中のエンティティが絞り込みで隠れている場合は、その旨を示す
+        // （選択自体は維持される）。
+        std::size_t hiddenSelectedCount = 0;
+        for (const std::uint32_t selectedId : m_selectedIds) {
+            if (!filter.IsVisible(selectedId)) {
+                ++hiddenSelectedCount;
+            }
+        }
+        if (hiddenSelectedCount > 0) {
+            ImGui::TextDisabled("%zu selected hidden by filter", hiddenSelectedCount);
+        }
+        // 表示順と実順がずれるため、絞り込み中はドラッグ並び替えを無効にする。
         ImGui::TextDisabled("Reordering is disabled while searching.");
     }
     ImGui::Separator();
