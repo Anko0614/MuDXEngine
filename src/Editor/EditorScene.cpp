@@ -3057,7 +3057,7 @@ std::string EditorScene::ImportAssetFile(const std::wstring& sourcePath) {
     const fs::path assetsDir = sceneDir / L"assets";
     fs::create_directories(assetsDir, error);
     fs::path destination = assetsDir / source.filename();
-    for (int suffix = 1; fs::exists(destination) &&
+    for (int suffix = 1; fs::exists(destination, error) &&
                          fs::canonical(destination, error) != fs::canonical(source, error);
          ++suffix) {
         destination = assetsDir / (source.stem().wstring() + L"_" +
@@ -7816,7 +7816,8 @@ void EditorScene::DrawConsolePanel() {
     ImGui::Begin("Console");
     ImGui::Text("FPS %.0f  %.1f ms", m_engine->GetFps(), m_engine->GetFrameTimeMs());
 
-    const std::vector<Core::LogEntry>& entries = Core::GetLogEntries();
+    // ワーカースレッドからのログ追加で参照が無効化されないようコピーを使う。
+    const std::vector<Core::LogEntry> entries = Core::SnapshotLogEntries();
     const ConsoleLevelCounts counts = CountConsoleLevels(entries);
 
     // フィルタ行: レベル切替（件数付き）・検索・折りたたみ・自動スクロール・クリア。
@@ -7914,7 +7915,7 @@ void EditorScene::DrawConsolePanel() {
 
     // 選択中エントリの詳細（本文全文・発生源・コピー・開く）。
     // 描画直前に通し番号から引き直し、古い参照を使わない。
-    selectedEntry = FindConsoleEntry(Core::GetLogEntries(), m_consoleSelectedSequence);
+    selectedEntry = FindConsoleEntry(entries, m_consoleSelectedSequence);
     if (selectedEntry) {
         ImGui::Separator();
         ImGui::BeginChild("LogDetail", ImVec2(0.0f, 0.0f), ImGuiChildFlags_Borders);
@@ -7940,8 +7941,8 @@ void EditorScene::DrawConsolePanel() {
     if (m_consolePendingOpenSequence != 0) {
         const std::uint64_t openSequence = m_consolePendingOpenSequence;
         m_consolePendingOpenSequence = 0;
-        if (const Core::LogEntry* openEntry =
-                FindConsoleEntry(Core::GetLogEntries(), openSequence)) {
+        const std::vector<Core::LogEntry> latestEntries = Core::SnapshotLogEntries();
+        if (const Core::LogEntry* openEntry = FindConsoleEntry(latestEntries, openSequence)) {
             OpenLogSource(*openEntry);
         }
     }

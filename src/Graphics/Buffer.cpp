@@ -6,8 +6,30 @@
 
 namespace MuDX::Graphics {
 
+namespace {
+
+// バッファのバイト数が32bitに収まり、データが揃っているか確認する。
+// 壊れた入力でByteWidthが巻き戻り、実データより小さいバッファを作らないため。
+bool IsValidBufferSize(const void* data, std::uint32_t stride, std::uint32_t count,
+                       bool dataRequired) {
+    if (stride == 0 || count == 0) {
+        return false;
+    }
+    if (dataRequired && data == nullptr) {
+        return false;
+    }
+    const std::uint64_t byteWidth = static_cast<std::uint64_t>(stride) * count;
+    return byteWidth <= 0xFFFFFFFFull;
+}
+
+} // namespace
+
 bool VertexBuffer::Create(ID3D11Device* device, const void* data,
                           std::uint32_t stride, std::uint32_t count) {
+    if (!IsValidBufferSize(data, stride, count, true)) {
+        Core::LogError("CreateBuffer (vertex) failed: invalid size");
+        return false;
+    }
     m_stride = stride;
     m_count = count;
 
@@ -29,6 +51,10 @@ bool VertexBuffer::Create(ID3D11Device* device, const void* data,
 
 bool VertexBuffer::CreateDynamic(ID3D11Device* device, std::uint32_t stride,
                                  std::uint32_t capacity) {
+    if (!IsValidBufferSize(nullptr, stride, capacity, false)) {
+        Core::LogError("CreateBuffer (dynamic vertex) failed: invalid size");
+        return false;
+    }
     m_stride = stride;
     m_count = 0;
     m_capacity = capacity;
@@ -49,7 +75,7 @@ bool VertexBuffer::CreateDynamic(ID3D11Device* device, std::uint32_t stride,
 
 void VertexBuffer::Update(ID3D11DeviceContext* context, const void* data, std::uint32_t count) {
     m_count = count > m_capacity ? m_capacity : count;
-    if (m_count == 0) {
+    if (m_count == 0 || !m_buffer || data == nullptr) {
         return;
     }
     D3D11_MAPPED_SUBRESOURCE mapped{};
@@ -67,6 +93,10 @@ void VertexBuffer::Bind(ID3D11DeviceContext* context) const {
 }
 
 bool IndexBuffer::Create(ID3D11Device* device, const std::uint32_t* indices, std::uint32_t count) {
+    if (!IsValidBufferSize(indices, sizeof(std::uint32_t), count, true)) {
+        Core::LogError("CreateBuffer (index) failed: invalid size");
+        return false;
+    }
     m_count = count;
 
     D3D11_BUFFER_DESC desc{};
@@ -91,6 +121,10 @@ void IndexBuffer::Bind(ID3D11DeviceContext* context) const {
 
 bool StructuredBuffer::Create(ID3D11Device* device, const void* data, std::uint32_t stride,
                               std::uint32_t count) {
+    if (!IsValidBufferSize(data, stride, count, true)) {
+        Core::LogError("CreateBuffer (structured) failed: invalid size");
+        return false;
+    }
     m_stride = stride;
     m_count = count;
     m_capacity = count;
@@ -123,6 +157,10 @@ bool StructuredBuffer::Create(ID3D11Device* device, const void* data, std::uint3
 
 bool StructuredBuffer::CreateDynamic(ID3D11Device* device, std::uint32_t stride,
                                      std::uint32_t capacity) {
+    if (!IsValidBufferSize(nullptr, stride, capacity, false)) {
+        Core::LogError("CreateBuffer (dynamic structured) failed: invalid size");
+        return false;
+    }
     m_stride = stride;
     m_count = 0;
     m_capacity = capacity;
@@ -154,7 +192,7 @@ bool StructuredBuffer::CreateDynamic(ID3D11Device* device, std::uint32_t stride,
 void StructuredBuffer::Update(ID3D11DeviceContext* context, const void* data,
                               std::uint32_t count) {
     m_count = count > m_capacity ? m_capacity : count;
-    if (m_count == 0) {
+    if (m_count == 0 || !m_buffer || data == nullptr) {
         return;
     }
     D3D11_MAPPED_SUBRESOURCE mapped{};
@@ -171,6 +209,10 @@ void StructuredBuffer::BindVertexShader(ID3D11DeviceContext* context,
 }
 
 bool ConstantBuffer::Create(ID3D11Device* device, std::uint32_t size) {
+    if (size == 0 || size > 0xFFFFFFF0u) {
+        Core::LogError("CreateBuffer (constant) failed: invalid size");
+        return false;
+    }
     // 定数バッファのサイズは16バイト単位に切り上げる必要がある。
     m_size = (size + 15) / 16 * 16;
 
@@ -189,13 +231,18 @@ bool ConstantBuffer::Create(ID3D11Device* device, std::uint32_t size) {
 }
 
 void ConstantBuffer::Update(ID3D11DeviceContext* context, const void* data, std::uint32_t size) {
+    if (!m_buffer || data == nullptr || size == 0) {
+        return;
+    }
+    // バッファ容量を超えて書かない（呼び出し側のサイズ誤り対策）。
+    const std::uint32_t copySize = size > m_size ? m_size : size;
     D3D11_MAPPED_SUBRESOURCE mapped{};
     HRESULT hr = context->Map(m_buffer.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
     if (FAILED(hr)) {
         Core::LogError("ConstantBuffer Map failed");
         return;
     }
-    std::memcpy(mapped.pData, data, size);
+    std::memcpy(mapped.pData, data, copySize);
     context->Unmap(m_buffer.Get(), 0);
 }
 

@@ -451,11 +451,15 @@ void EvaluateRetargetedPose(const ModelSkeleton& model, const MotionData& motion
 
     for (std::size_t i = 0; i < model.bones.size(); ++i) {
         const ModelBone& bone = model.bones[i];
+        // 親は自分より前にある前提（壊れた骨格でも範囲外を読まない）。
+        const bool parentUsable =
+            bone.parent >= 0 && static_cast<std::size_t>(bone.parent) < i;
         const RetargetEntry* entry = map.Find(static_cast<int>(i));
         if (entry == nullptr || entry->motionBones.empty()) {
             // 対応付け無し: レストのローカルで親に追従する。
-            worlds[i] = bone.parent >= 0
-                            ? Core::Mat4Multiply(bone.bindLocal, worlds[bone.parent])
+            worlds[i] = parentUsable
+                            ? Core::Mat4Multiply(bone.bindLocal,
+                                                 worlds[static_cast<std::size_t>(bone.parent)])
                             : bone.bindLocal;
             continue;
         }
@@ -463,6 +467,14 @@ void EvaluateRetargetedPose(const ModelSkeleton& model, const MotionData& motion
         // 最も深いモーションボーンのワールドデルタを使う
         // （親側のモーションもワールド行列に含まれている）。
         const int motionBone = entry->motionBones.back();
+        if (motionBone < 0 ||
+            motionBone >= static_cast<int>(motion.skeleton.bones.size())) {
+            worlds[i] = parentUsable
+                            ? Core::Mat4Multiply(bone.bindLocal,
+                                                 worlds[static_cast<std::size_t>(bone.parent)])
+                            : bone.bindLocal;
+            continue;
+        }
         const MotionSkeleton::Bone& motionBoneData = motion.skeleton.bones[motionBone];
         Core::Mat4 motionWorld = motionBoneData.restWorld;
         const auto trackIt = trackOf.find(motionBone);
@@ -481,8 +493,10 @@ void EvaluateRetargetedPose(const ModelSkeleton& model, const MotionData& motion
             scaledDelta.m[3][2] *= map.rootHeightRatio;
             worlds[i] = Core::Mat4Multiply(bone.bindWorld, scaledDelta);
             outPoses[i].local =
-                bone.parent >= 0
-                    ? Core::Mat4Multiply(worlds[i], Core::Mat4Inverse(worlds[bone.parent]))
+                parentUsable
+                    ? Core::Mat4Multiply(
+                          worlds[i],
+                          Core::Mat4Inverse(worlds[static_cast<std::size_t>(bone.parent)]))
                     : worlds[i];
             continue;
         }
@@ -524,16 +538,19 @@ void EvaluateRetargetedPose(const ModelSkeleton& model, const MotionData& motion
         const Core::Vec3 bindTranslation{bone.bindLocal.m[3][0], bone.bindLocal.m[3][1],
                                          bone.bindLocal.m[3][2]};
         const Core::Vec3 position =
-            bone.parent >= 0
-                ? Core::Mat4TransformPoint(worlds[bone.parent], bindTranslation)
+            parentUsable
+                ? Core::Mat4TransformPoint(worlds[static_cast<std::size_t>(bone.parent)],
+                                           bindTranslation)
                 : bindTranslation;
         desiredWorld.m[3][0] = position.x;
         desiredWorld.m[3][1] = position.y;
         desiredWorld.m[3][2] = position.z;
         worlds[i] = desiredWorld;
         outPoses[i].local =
-            bone.parent >= 0
-                ? Core::Mat4Multiply(desiredWorld, Core::Mat4Inverse(worlds[bone.parent]))
+            parentUsable
+                ? Core::Mat4Multiply(
+                      desiredWorld,
+                      Core::Mat4Inverse(worlds[static_cast<std::size_t>(bone.parent)]))
                 : desiredWorld;
     }
 }

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <cctype>
@@ -225,12 +226,18 @@ void ComputeModelTangents(std::vector<ModelVertex>& vertices,
         const float du2 = v2.uv.x - v0.uv.x;
         const float dv2 = v2.uv.y - v0.uv.y;
         const float det = du1 * dv2 - du2 * dv1;
-        if (std::abs(det) < 1e-12f) {
+        if (!std::isfinite(det) || std::abs(det) < 1e-12f) {
             continue; // UVが退化した三角形は接線に寄与しない
         }
         const float invDet = 1.0f / det;
         const Core::Vec3 tangent = (edge1 * dv2 - edge2 * dv1) * invDet;
         const Core::Vec3 bitangent = (edge2 * du1 - edge1 * du2) * invDet;
+        // 非有限の寄与を蓄積すると接線全体が壊れるため飛ばす。
+        if (!std::isfinite(tangent.x) || !std::isfinite(tangent.y) ||
+            !std::isfinite(tangent.z) || !std::isfinite(bitangent.x) ||
+            !std::isfinite(bitangent.y) || !std::isfinite(bitangent.z)) {
+            continue;
+        }
         tangentSum[i0] = tangentSum[i0] + tangent;
         tangentSum[i1] = tangentSum[i1] + tangent;
         tangentSum[i2] = tangentSum[i2] + tangent;
@@ -687,9 +694,16 @@ bool LoadFbxModel(const std::wstring& path, std::vector<ModelVertex>& outVertice
             if (skin != nullptr && positionIndex < skin->vertices.count) {
                 const ufbx_skin_vertex& skinVertex = skin->vertices.data[positionIndex];
                 for (std::uint32_t w = 0; w < skinVertex.num_weights; ++w) {
-                    const ufbx_skin_weight& weight =
-                        skin->weights.data[skinVertex.weight_begin + w];
-                    if (weight.cluster_index >= skin->clusters.count || weight.weight <= 0.0) {
+                    // 壊れたFBXでウェイト配列の範囲外を読まないよう確認する。
+                    const std::size_t weightIndex =
+                        static_cast<std::size_t>(skinVertex.weight_begin) + w;
+                    if (weightIndex >= skin->weights.count) {
+                        break;
+                    }
+                    const ufbx_skin_weight& weight = skin->weights.data[weightIndex];
+                    // 非有限のウェイトは並べ替え（sort）の前提も壊すため除く。
+                    if (weight.cluster_index >= skin->clusters.count ||
+                        !std::isfinite(weight.weight) || weight.weight <= 0.0) {
                         continue;
                     }
                     const ufbx_node* boneNode =
@@ -738,6 +752,11 @@ bool LoadFbxModel(const std::wstring& path, std::vector<ModelVertex>& outVertice
                 BlendAccum& accum = blendChannelFor(name, defaultWeight);
                 const ufbx_blend_shape* shape = channel->target_shape;
                 for (std::size_t o = 0; o < shape->num_offsets; ++o) {
+                    // 配列の実個数を超えて読まないよう確認する（壊れたFBX対策）。
+                    if (o >= shape->offset_vertices.count ||
+                        o >= shape->position_offsets.count) {
+                        break;
+                    }
                     const std::uint32_t vertexIndex = shape->offset_vertices.data[o];
                     if (vertexIndex >= mesh->num_vertices) {
                         continue;
@@ -778,11 +797,30 @@ bool LoadFbxModel(const std::wstring& path, std::vector<ModelVertex>& outVertice
                 std::vector<std::uint32_t> triIndices(face.num_indices * 3, 0);
                 const std::uint32_t numTris =
                     ufbx_triangulate_face(triIndices.data(), triIndices.size(), mesh, face);
-                for (std::uint32_t i = 0; i < numTris * 3; ++i) {
+                // 三角形単位で処理し、範囲外の頂点参照を含む三角形は飛ばす
+                // （壊れたFBXで配列の範囲外を読まないため）。
+                for (std::uint32_t tri = 0; tri < numTris; ++tri) {
+                    const std::size_t triBase = static_cast<std::size_t>(tri) * 3;
+                    if (triBase + 2 >= triIndices.size()) {
+                        break;
+                    }
                     // 右手系→左手系変換で巻き方向が逆になるため、各三角形の2番目と3番目を入れ替える。
-                    const std::uint32_t triBase = (i / 3) * 3;
+                    const std::uint32_t cornerOrder[3] = {0, 2, 1};
+                    bool triangleValid = true;
+                    for (int corner = 0; corner < 3; ++corner) {
+                        const std::uint32_t vertexIndex =
+                            triIndices[triBase + cornerOrder[corner]];
+                        if (vertexIndex >= mesh->vertex_position.indices.count) {
+                            triangleValid = false;
+                            break;
+                        }
+                    }
+                    if (!triangleValid) {
+                        continue;
+                    }
+                    for (int corner = 0; corner < 3; ++corner) {
                     const std::uint32_t vertexIndex =
-                        triIndices[triBase + (i % 3 == 0 ? 0 : (i % 3 == 1 ? 2 : 1))];
+                        triIndices[triBase + cornerOrder[corner]];
                     const std::uint32_t positionIndex =
                         static_cast<std::uint32_t>(mesh->vertex_position.indices.data[vertexIndex]);
                     const ufbx_vec3 localPosition =
@@ -822,13 +860,18 @@ bool LoadFbxModel(const std::wstring& path, std::vector<ModelVertex>& outVertice
                     }
                     group.indices.push_back(
                         getVertexIndex(vertex, node->typed_id, positionIndex));
+                    }
                 }
             };
 
             if (mesh->material_parts.count > 0) {
                 const ufbx_mesh_part& part = mesh->material_parts.data[partIndex];
                 for (std::size_t f = 0; f < part.face_indices.count; ++f) {
-                    appendFace(mesh->faces.data[part.face_indices.data[f]]);
+                    const std::uint32_t faceIndex = part.face_indices.data[f];
+                    if (faceIndex >= mesh->faces.count) {
+                        continue; // 範囲外の面参照は飛ばす（壊れたFBX対策）
+                    }
+                    appendFace(mesh->faces.data[faceIndex]);
                 }
             } else {
                 for (std::size_t f = 0; f < mesh->faces.count; ++f) {
@@ -895,6 +938,146 @@ bool LoadFbxModel(const std::wstring& path, std::vector<ModelVertex>& outVertice
                   std::to_string(outSubMeshes.size()) + " submeshes, " +
                   std::to_string(outSkeleton.bones.size()) + " bones, " +
                   std::to_string(outSkeleton.blendShapes.size()) + " blend shapes");
+    return true;
+}
+
+namespace {
+
+bool IsFiniteVec3(Core::Vec3 v) {
+    return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
+}
+
+bool IsFiniteMat4(const Core::Mat4& m) {
+    for (int r = 0; r < 4; ++r) {
+        for (int c = 0; c < 4; ++c) {
+            if (!std::isfinite(m.m[r][c])) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+} // namespace
+
+bool SanitizeLoadedModel(std::vector<ModelVertex>& vertices,
+                         const std::vector<std::uint32_t>& indices,
+                         std::vector<ModelSubMesh>& subMeshes,
+                         ModelSkeleton& skeleton) {
+    if (vertices.empty() || indices.empty()) {
+        Core::LogError("SanitizeLoadedModel: empty geometry");
+        return false;
+    }
+    // 頂点インデックスは幾何の前提なので、破綻していたら使えないものとして扱う。
+    for (const std::uint32_t index : indices) {
+        if (index >= vertices.size()) {
+            Core::LogError("SanitizeLoadedModel: vertex index out of range");
+            return false;
+        }
+    }
+    // サブメッシュ範囲がインデックス列を超えていたら使えないものとして扱う。
+    for (const ModelSubMesh& subMesh : subMeshes) {
+        const std::uint64_t end =
+            static_cast<std::uint64_t>(subMesh.indexOffset) + subMesh.indexCount;
+        if (end > indices.size()) {
+            Core::LogError("SanitizeLoadedModel: submesh range out of bounds");
+            return false;
+        }
+    }
+
+    bool repaired = false;
+    // 骨格の親子関係: 親は自分より前にある前提でFKが計算されるため、
+    // 範囲外・自己参照・後方参照はルート扱いへ寄せる。
+    const int boneCount = static_cast<int>(skeleton.bones.size());
+    for (int i = 0; i < boneCount; ++i) {
+        ModelBone& bone = skeleton.bones[static_cast<std::size_t>(i)];
+        if (bone.parent < -1 || bone.parent >= i) {
+            bone.parent = -1;
+            bone.bindLocal = bone.bindWorld;
+            repaired = true;
+        }
+        // 非有限の行列は単位行列へ寄せる（パレット全体へ伝播させない）。
+        if (!IsFiniteMat4(bone.bindLocal)) {
+            bone.bindLocal = Core::Mat4Identity();
+            repaired = true;
+        }
+        if (!IsFiniteMat4(bone.bindWorld)) {
+            bone.bindWorld = Core::Mat4Identity();
+            repaired = true;
+        }
+        if (!IsFiniteMat4(bone.inverseBind)) {
+            bone.inverseBind = Core::Mat4Identity();
+            repaired = true;
+        }
+    }
+
+    // 頂点: 非有限値とボーン参照を安全な値へ寄せる。
+    for (ModelVertex& vertex : vertices) {
+        if (!IsFiniteVec3(vertex.position)) {
+            vertex.position = {};
+            repaired = true;
+        }
+        if (!IsFiniteVec3(vertex.normal) || vertex.normal.Length() <= 0.0f) {
+            vertex.normal = {0.0f, 1.0f, 0.0f};
+            repaired = true;
+        }
+        if (!std::isfinite(vertex.uv.x) || !std::isfinite(vertex.uv.y)) {
+            vertex.uv = {};
+            repaired = true;
+        }
+        if (!IsFiniteVec3(vertex.tangent) || vertex.tangent.Length() <= 0.0f) {
+            vertex.tangent = {1.0f, 0.0f, 0.0f};
+            repaired = true;
+        }
+        if (!std::isfinite(vertex.tangentSign) || vertex.tangentSign == 0.0f) {
+            vertex.tangentSign = 1.0f;
+            repaired = true;
+        }
+        float weightSum = 0.0f;
+        for (int b = 0; b < 4; ++b) {
+            float weight = vertex.boneWeights[b];
+            if (!std::isfinite(weight) || weight < 0.0f ||
+                vertex.boneIndices[b] >= static_cast<std::uint32_t>(boneCount)) {
+                weight = 0.0f;
+                vertex.boneIndices[b] = 0;
+                repaired = true;
+            }
+            vertex.boneWeights[b] = weight;
+            weightSum += weight;
+        }
+        // 合計が1でない場合は正規化し直す（合計0はバインドポーズ表示になる）。
+        if (weightSum > 0.0f && std::isfinite(weightSum)) {
+            if (std::abs(weightSum - 1.0f) > 1e-4f) {
+                for (float& weight : vertex.boneWeights) {
+                    weight /= weightSum;
+                }
+                repaired = true;
+            }
+        }
+    }
+
+    // ブレンドシェイプ: 範囲外の頂点参照と非有限オフセットを取り除く。
+    for (ModelBlendShapeChannel& channel : skeleton.blendShapes) {
+        if (!std::isfinite(channel.defaultWeight)) {
+            channel.defaultWeight = 0.0f;
+            repaired = true;
+        }
+        std::vector<ModelBlendShapeChannel::Entry> kept;
+        kept.reserve(channel.entries.size());
+        for (const ModelBlendShapeChannel::Entry& entry : channel.entries) {
+            if (entry.vertex >= vertices.size() || !IsFiniteVec3(entry.positionOffset) ||
+                !IsFiniteVec3(entry.normalOffset)) {
+                repaired = true;
+                continue;
+            }
+            kept.push_back(entry);
+        }
+        channel.entries = std::move(kept);
+    }
+
+    if (repaired) {
+        Core::LogWarning("SanitizeLoadedModel: repaired invalid model data");
+    }
     return true;
 }
 
