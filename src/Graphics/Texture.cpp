@@ -109,9 +109,12 @@ bool DecodeWithWic(ID3D11Device* device, Texture& texture, bool srgb,
                         hr = frame->GetSize(&frameWidth, &frameHeight);
                         // 元画像が異常に巨大な場合は、縮小デコードでも
                         // コーデック側の確保が膨らむため読み込まない。
+                        // 上限は16384x16384相当（256Mピクセル）。現実のパノラマ
+                        // 画像（16Kまで）はカバーし、それを超える異常な画像で
+                        // デコードが長時間メインスレッドを占有するのを防ぐ。
                         if (SUCCEEDED(hr) &&
                             static_cast<std::uint64_t>(frameWidth) * frameHeight >
-                                (1ull << 30)) {
+                                (256ull * 1024 * 1024)) {
                             Core::LogError("WIC image size is not supported");
                             hr = E_FAIL;
                         }
