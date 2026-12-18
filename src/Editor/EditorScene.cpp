@@ -1779,6 +1779,7 @@ void EditorScene::FrameUpdate(float deltaTime) {
     // （編集プレビューではその場再生として見せ、シーンを書き換えない）。
     m_animationSystem.SetApplyRootMotionToEntities(m_playing);
     m_animationSystem.Update(m_scene, simulationTime);
+    UpdateAnimationPreviewStopConditions();
     if (!m_initialized) {
         return;
     }
@@ -5974,6 +5975,158 @@ bool EditorScene::DrawInspectorSection(InspectorSection section, const char* lab
     return nowOpen && !removeClicked;
 }
 
+void EditorScene::UpdateAnimationPreviewStopConditions() {
+    const Engine::AnimationSystem::PreviewInfo& preview = m_animationSystem.GetPreview();
+    if (!preview.active) {
+        return;
+    }
+    // Play開始・選択解除・別エンティティ選択・対象消失でプレビューを止める。
+    const Engine::Entity* entity = m_scene.FindEntity(preview.entityId);
+    if (m_playing || !entity || !entity->animator ||
+        PrimarySelectedId() != preview.entityId) {
+        m_animationSystem.StopPreview();
+    }
+}
+
+void EditorScene::DrawAnimationPreviewControls(Engine::Entity& entity) {
+    // Playせずにモーションを再生確認するプレビュー欄。
+    // 操作は AnimationSystem のプレビュー状態だけを変え、シーンデータ
+    // （AnimatorComponent 等）へは書かないため、未保存・Undoに影響しない。
+    const Engine::AnimatorComponent& animator = *entity.animator;
+    ImGui::Separator();
+    ImGui::TextUnformatted("Animation Preview");
+
+    // プレビュー対象の一覧（ステートマシン使用時はステート、無ければクリップ）。
+    struct PreviewEntry {
+        std::string label;
+        std::string motionPath;
+        std::string clipName;
+    };
+    std::vector<PreviewEntry> entries;
+    if (animator.HasStateMachine()) {
+        for (const Engine::AnimationState& state : animator.states) {
+            const std::string motionPath =
+                state.motionPath.empty() ? animator.motionPath : state.motionPath;
+            // クリップ名が空のステートは先頭クリップとして解決する
+            // （プレビュー側の解決済みクリップ名と照合できるようにするため）。
+            std::string clipName = state.clipName;
+            if (clipName.empty()) {
+                const std::vector<std::string> names =
+                    m_animationSystem.GetMotionClipNames(motionPath);
+                clipName = names.empty() ? std::string{} : names[0];
+            }
+            entries.push_back({state.name, motionPath, clipName});
+        }
+    } else if (!animator.motionPath.empty()) {
+        for (const std::string& clipName :
+             m_animationSystem.GetMotionClipNames(animator.motionPath)) {
+            entries.push_back({clipName, animator.motionPath, clipName});
+        }
+    }
+    if (entries.empty()) {
+        ImGui::TextDisabled("No motion to preview.");
+        return;
+    }
+
+    const Engine::AnimationSystem::PreviewInfo& preview = m_animationSystem.GetPreview();
+    bool previewActive = m_animationSystem.IsPreviewActiveFor(entity.id);
+    // プレビュー中のモーションが一覧から消えた（モーション変更等）場合は止める。
+    if (previewActive) {
+        bool found = false;
+        for (const PreviewEntry& entry : entries) {
+            if (entry.motionPath == preview.motionPath &&
+                entry.clipName == preview.clipName) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            m_animationSystem.StopPreview();
+            previewActive = false;
+        }
+    }
+
+    // 現在の選択（プレビュー中はプレビューの対象、無ければUI側の保持値）。
+    int selectedIndex = 0;
+    const std::string& wantMotion =
+        previewActive ? preview.motionPath : m_previewMotionPath;
+    const std::string& wantClip = previewActive ? preview.clipName : m_previewClipName;
+    for (std::size_t i = 0; i < entries.size(); ++i) {
+        if (entries[i].motionPath == wantMotion && entries[i].clipName == wantClip) {
+            selectedIndex = static_cast<int>(i);
+            break;
+        }
+    }
+    if (ImGui::BeginCombo("Preview Motion", entries[selectedIndex].label.c_str())) {
+        for (std::size_t i = 0; i < entries.size(); ++i) {
+            if (ImGui::Selectable(entries[i].label.c_str(),
+                                  static_cast<int>(i) == selectedIndex)) {
+                m_previewMotionPath = entries[i].motionPath;
+                m_previewClipName = entries[i].clipName;
+                if (previewActive) {
+                    m_animationSystem.SetPreviewClip(entries[i].motionPath,
+                                                     entries[i].clipName);
+                }
+            }
+        }
+        ImGui::EndCombo();
+    }
+    const PreviewEntry& selected = entries[selectedIndex];
+
+    const bool previewPlaying = previewActive && preview.playing;
+    if (ImGui::Button(previewPlaying ? "Pause Preview" : "Play Preview")) {
+        if (!previewActive) {
+            if (m_animationSystem.StartPreview(entity.id, selected.motionPath,
+                                               selected.clipName)) {
+                m_animationSystem.SetPreviewLoop(m_previewLoop);
+                m_animationSystem.SetPreviewSpeed(m_previewSpeed);
+                m_previewMotionPath = selected.motionPath;
+                m_previewClipName = selected.clipName;
+            }
+        } else {
+            m_animationSystem.SetPreviewPlaying(!preview.playing);
+        }
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Stop Preview")) {
+        m_animationSystem.StopPreview();
+    }
+    ImGui::SameLine();
+    ImGui::TextUnformatted(previewActive ? (previewPlaying ? "Previewing"
+                                                            : "Preview paused")
+                                         : "Preview off");
+
+    const float duration =
+        previewActive ? preview.duration
+                      : m_animationSystem.GetMotionClipDuration(selected.motionPath,
+                                                               selected.clipName);
+    float seekTime = previewActive ? preview.time : 0.0f;
+    if (SliderFloatField("Preview Time", &seekTime, 0.0f,
+                         std::max(duration, 0.001f), "%.2f s")) {
+        if (!previewActive) {
+            // シーク操作で一時停止状態のプレビューを開始する。
+            if (m_animationSystem.StartPreview(entity.id, selected.motionPath,
+                                               selected.clipName)) {
+                m_animationSystem.SetPreviewLoop(m_previewLoop);
+                m_animationSystem.SetPreviewSpeed(m_previewSpeed);
+                m_animationSystem.SetPreviewPlaying(false);
+                m_previewMotionPath = selected.motionPath;
+                m_previewClipName = selected.clipName;
+            }
+        }
+        m_animationSystem.SetPreviewTime(seekTime);
+    }
+    ImGui::Text("%.2f / %.2f s", seekTime, duration);
+    if (ImGui::Checkbox("Preview Loop", &m_previewLoop) && previewActive) {
+        m_animationSystem.SetPreviewLoop(m_previewLoop);
+    }
+    ImGui::SameLine();
+    if (SliderFloatField("Preview Speed", &m_previewSpeed, 0.1f, 2.0f, "%.2fx") &&
+        previewActive) {
+        m_animationSystem.SetPreviewSpeed(m_previewSpeed);
+    }
+}
+
 void EditorScene::DrawInspectorPanel() {
     ImGui::Begin("Inspector");
     if (m_playing) {
@@ -6779,6 +6932,9 @@ void EditorScene::DrawInspectorPanel() {
                 ImGui::TextUnformatted(m_animationSystem.IsAnimationPlaying(entity->id)
                                            ? "Playing"
                                            : "Stopped");
+            }
+            if (!m_playing) {
+                DrawAnimationPreviewControls(*entity);
             }
             {
                 // ルートモーション（腰の移動）の扱い。
