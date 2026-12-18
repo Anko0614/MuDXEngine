@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -50,17 +51,25 @@ inline std::uint64_t& LogSequenceCounter() {
 // ログ保持の上限。超えたら古いものからまとめて捨てる。
 inline constexpr std::size_t kMaxLogEntries = 1000;
 
+// 画像デコード等のワーカースレッドからもログが出るため、保持領域は
+// ミューテックスで守る（読み取り側はスナップショットを使うこと）。
+inline std::mutex& LogMutex() {
+    static std::mutex mutex;
+    return mutex;
+}
+
 inline void AppendLogEntry(LogLevel level, std::string message,
                            std::string sourcePath = {}, int sourceLine = 0,
                            int sourceColumn = 0) {
-    std::vector<LogEntry>& entries = LogEntryStorage();
     LogEntry entry;
-    entry.sequence = ++LogSequenceCounter();
     entry.level = level;
     entry.message = std::move(message);
     entry.sourcePath = std::move(sourcePath);
     entry.sourceLine = sourceLine;
     entry.sourceColumn = sourceColumn;
+    std::lock_guard<std::mutex> lock(LogMutex());
+    entry.sequence = ++LogSequenceCounter();
+    std::vector<LogEntry>& entries = LogEntryStorage();
     entries.push_back(std::move(entry));
     if (entries.size() > kMaxLogEntries) {
         entries.erase(entries.begin(),
@@ -68,11 +77,18 @@ inline void AppendLogEntry(LogLevel level, std::string message,
     }
 }
 
+// ログ一覧のコピーを返す（表示側はこれを使い、参照の寿命に依存しない）。
+inline std::vector<LogEntry> SnapshotLogEntries() {
+    std::lock_guard<std::mutex> lock(LogMutex());
+    return LogEntryStorage();
+}
+
 inline const std::vector<LogEntry>& GetLogEntries() {
     return LogEntryStorage();
 }
 
 inline void ClearLogEntries() {
+    std::lock_guard<std::mutex> lock(LogMutex());
     LogEntryStorage().clear();
 }
 

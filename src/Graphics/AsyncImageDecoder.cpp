@@ -21,7 +21,12 @@ AsyncImageDecoder::~AsyncImageDecoder() {
 void AsyncImageDecoder::EnsureWorkerStarted() {
     // m_mutex 保持中に呼ばれる前提。
     if (!m_worker.joinable()) {
-        m_worker = std::thread(&AsyncImageDecoder::WorkerMain, this);
+        try {
+            m_worker = std::thread(&AsyncImageDecoder::WorkerMain, this);
+        } catch (...) {
+            // スレッド生成失敗でプロセスを落とさない（依頼は失敗扱いになる）。
+            m_workerStartFailed = true;
+        }
     }
 }
 
@@ -35,9 +40,14 @@ void AsyncImageDecoder::Request(const std::string& key, const std::wstring& path
         const std::uint64_t jobId = m_nextJobId++;
         Entry entry;
         entry.jobId = jobId;
+        EnsureWorkerStarted();
+        if (m_workerStartFailed) {
+            entry.state = State::Failed;
+            m_entries.emplace(key, std::move(entry));
+            return;
+        }
         m_entries.emplace(key, std::move(entry));
         m_jobs.push_back(Job{key, path, maxDimension, jobId});
-        EnsureWorkerStarted();
     }
     m_condition.notify_all();
 }
@@ -86,7 +96,14 @@ void AsyncImageDecoder::WorkerMain() {
             m_jobs.pop_front();
         }
         DecodedImage image;
-        const bool succeeded = m_decodeFunction(job.path, job.maxDimension, image);
+        bool succeeded = false;
+        try {
+            succeeded = m_decodeFunction(job.path, job.maxDimension, image);
+        } catch (...) {
+            // ワーカースレッドから例外が漏れると terminate→abort になるため、
+            // デコード失敗として扱う。
+            succeeded = false;
+        }
         {
             std::lock_guard<std::mutex> lock(m_mutex);
             const auto it = m_entries.find(job.key);

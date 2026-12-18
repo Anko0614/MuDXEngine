@@ -140,6 +140,7 @@ private:
     std::uint64_t m_generation = 0;
     std::uint64_t m_nextJobId = 1;
     bool m_stopRequested = false;
+    bool m_workerStartFailed = false; // スレッド生成失敗時は依頼を即失敗させる
     std::thread m_worker;
 };
 

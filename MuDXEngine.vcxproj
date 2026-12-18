@@ -138,6 +138,7 @@
     <ClCompile Include="src\Engine\AnimationSystem.cpp" />
   </ItemGroup>
   <ItemGroup>
+    <ClInclude Include="src\Core\AssetPath.h" />
     <ClInclude Include="src\Core\Log.h" />
     <ClInclude Include="src\Core\Math.h" />
     <ClInclude Include="src\Core\ThumbnailMath.h" />

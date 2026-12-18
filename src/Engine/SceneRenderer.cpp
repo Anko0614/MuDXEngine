@@ -8,6 +8,7 @@
 #include <tuple>
 #include <vector>
 
+#include "../Core/AssetPath.h"
 #include "../Core/Log.h"
 #include "../Core/Math.h"
 #include "../Core/ThumbnailMath.h"
@@ -2689,7 +2690,8 @@ bool SceneRenderer::GetMeshStatsInfo(const Entity& entity, MeshStatsInfo& out) {
     case MeshType::Custom:
         mesh = &GetModelMesh(renderer.modelPath);
         out.meshKey = "model:" + renderer.modelPath;
-        out.label = std::filesystem::path(renderer.modelPath).filename().string();
+        // 表示用ラベルは例外安全な変換で取る（変換失敗で落とさない）。
+        out.label = Core::Utf8FileName(renderer.modelPath);
         if (out.label.empty()) {
             out.label = renderer.modelPath;
         }
@@ -2753,12 +2755,9 @@ bool SceneRenderer::GetMeshStatsInfo(const Entity& entity, MeshStatsInfo& out) {
 }
 
 std::wstring SceneRenderer::ResolveAssetPath(const std::string& relativePath) const {
-    const std::filesystem::path relative =
-        std::filesystem::path(std::u8string(relativePath.begin(), relativePath.end()));
-    if (relative.is_absolute() || m_assetBaseDirectory.empty()) {
-        return relative.wstring();
-    }
-    return (std::filesystem::path(m_assetBaseDirectory) / relative).wstring();
+    // 変換できないパス（不正なUTF-8等）で例外を漏らさない。
+    // 空文字が返った場合は呼び出し側で読み込み失敗として扱われる。
+    return Core::ResolveAssetPathUtf8(m_assetBaseDirectory, relativePath);
 }
 
 SceneRenderer::FontEntry& SceneRenderer::GetFont(const std::string& relativePath) {
@@ -2796,7 +2795,11 @@ void SceneRenderer::ProcessCompletedTextureLoads() {
     const auto processOne = [this, &uploadsThisFrame](
                                 const std::string& key, bool srgb,
                                 std::map<std::string, Graphics::Texture>& cache) {
-        const std::string relativePath = key.substr(key.find(':') + 1);
+        const std::size_t separator = key.find(':');
+        if (separator == std::string::npos) {
+            return; // 想定外のキーは無視する
+        }
+        const std::string relativePath = key.substr(separator + 1);
         // 同期読み込みで既に確定している場合は、非同期の結果を捨てる。
         if (cache.count(relativePath) > 0 || m_failedAssets.count(relativePath) > 0) {
             Graphics::DecodedImage discard;
@@ -2843,7 +2846,11 @@ void SceneRenderer::ProcessCompletedTextureLoads() {
         }
     }
     std::erase_if(m_pendingTextureKeys, [this](const std::string& key) {
-        const std::string relativePath = key.substr(key.find(':') + 1);
+        const std::size_t separator = key.find(':');
+        if (separator == std::string::npos) {
+            return true; // 想定外のキーは掃除する
+        }
+        const std::string relativePath = key.substr(separator + 1);
         const auto& cache =
             key.rfind("model:", 0) == 0 ? m_modelTextureCache : m_textureCache;
         return cache.count(relativePath) > 0 || m_failedAssets.count(relativePath) > 0;
@@ -3080,15 +3087,27 @@ bool SceneRenderer::RenderModelThumbnail(const std::string& relativePath,
     const DrawCallStats savedDrawCallStats = m_lastDrawCallStats;
     // サムネイルは1回描いて結果を保持するため、テクスチャを同期読み込みして
     // 実テクスチャで描く（非同期のままだと白いまま保持されてしまう）。
+    bool rendered = true;
     m_syncTextureLoads = true;
-    Render(thumbnailScene, view, projection, {}, false, false, nullptr, nullptr);
+    try {
+        Render(thumbnailScene, view, projection, {}, false, false, nullptr, nullptr);
+    } catch (const std::exception& error) {
+        // サムネイル生成の失敗でエディタ全体を落とさない。
+        Core::LogError(std::string("Model thumbnail render failed: ") + error.what());
+        rendered = false;
+    } catch (...) {
+        Core::LogError("Model thumbnail render failed: unknown error");
+        rendered = false;
+    }
     m_syncTextureLoads = false;
     m_lastDrawCallStats = savedDrawCallStats;
-    // MSAA結果を表示用テクスチャへ解決してから状態を戻す。
-    m_graphics->ResolveRenderTarget(target);
+    if (rendered) {
+        // MSAA結果を表示用テクスチャへ解決してから状態を戻す。
+        m_graphics->ResolveRenderTarget(target);
+    }
 
     savedState.Restore(context);
-    return true;
+    return rendered;
 }
 
 bool SceneRenderer::GetMeshBounds(const Entity& entity, Core::Vec3& outCenter,
@@ -3139,19 +3158,26 @@ SceneRenderer::Mesh& SceneRenderer::GetModelMesh(const std::string& relativePath
     if (relativePath.empty() || m_failedAssets.count(relativePath) > 0) {
         return m_cubeMesh;
     }
+    // 読み込み〜登録の途中で例外（確保失敗・パス変換失敗等）が漏れても
+    // エディタを落とさず、代替の立方体へフォールバックする。
+    try {
     std::vector<ModelVertex> modelVertices;
     std::vector<std::uint32_t> indices;
     std::vector<ModelSubMesh> modelSubMeshes;
     ModelSkeleton skeleton;
-    const std::string extension =
-        std::filesystem::path(relativePath).extension().string();
-    const bool isFbx = extension == ".fbx" || extension == ".FBX";
+    const bool isFbx = Core::Utf8ExtensionLower(relativePath) == ".fbx";
     const bool loaded =
         isFbx ? LoadFbxModel(ResolveAssetPath(relativePath), modelVertices, indices,
                              modelSubMeshes, skeleton)
               : LoadObjModel(ResolveAssetPath(relativePath), modelVertices, indices);
     if (!loaded) {
         Core::LogError("Model load failed: " + relativePath);
+        m_failedAssets.insert(relativePath);
+        return m_cubeMesh;
+    }
+    // 壊れたモデルデータで描画経路が範囲外アクセスしないよう検証・補正する。
+    if (!SanitizeLoadedModel(modelVertices, indices, modelSubMeshes, skeleton)) {
+        Core::LogError("Model data is invalid: " + relativePath);
         m_failedAssets.insert(relativePath);
         return m_cubeMesh;
     }
@@ -3196,9 +3222,14 @@ SceneRenderer::Mesh& SceneRenderer::GetModelMesh(const std::string& relativePath
         Core::LogError("Model has too many blend shapes (GPU limit 512): " + relativePath);
     }
     {
+        // シェーダ側のウェイト配列は512チャンネルまでしか無いため、
+        // 超えた分はモーフバッファへ入れない。
+        const std::size_t channelLimit =
+            std::min<std::size_t>(mesh.skeleton.blendShapes.size(), 512);
         std::vector<MorphRangeGpu> ranges(vertices.size(), MorphRangeGpu{0, 0});
-        for (const ModelBlendShapeChannel& channel : mesh.skeleton.blendShapes) {
-            for (const ModelBlendShapeChannel::Entry& entry : channel.entries) {
+        for (std::size_t c = 0; c < channelLimit; ++c) {
+            for (const ModelBlendShapeChannel::Entry& entry :
+                 mesh.skeleton.blendShapes[c].entries) {
                 if (entry.vertex < ranges.size()) {
                     ranges[entry.vertex].count++;
                 }
@@ -3211,7 +3242,7 @@ SceneRenderer::Mesh& SceneRenderer::GetModelMesh(const std::string& relativePath
             range.count = 0; // 書き込み位置として再利用し、後で個数に戻す
         }
         std::vector<MorphEntryGpu> entries(running);
-        for (std::size_t c = 0; c < mesh.skeleton.blendShapes.size(); ++c) {
+        for (std::size_t c = 0; c < channelLimit; ++c) {
             for (const ModelBlendShapeChannel::Entry& entry :
                  mesh.skeleton.blendShapes[c].entries) {
                 if (entry.vertex >= ranges.size()) {
@@ -3261,13 +3292,16 @@ SceneRenderer::Mesh& SceneRenderer::GetModelMesh(const std::string& relativePath
         }
         std::string normalized = info.fileName;
         std::replace(normalized.begin(), normalized.end(), '\\', '/');
-        const std::filesystem::path modelDir = std::filesystem::path(relativePath).parent_path();
-        const std::string candidate = (modelDir / normalized).generic_string();
+        // FBX内のテクスチャ名は文字コードや長さが想定外のことがあるため、
+        // 例外を投げない変換・存在確認だけを使う。
+        const std::string modelDir = Core::Utf8ParentPath(relativePath);
+        const std::string candidate = Core::JoinUtf8Path(modelDir, normalized);
         const std::string candidateByName =
-            (modelDir / std::filesystem::path(normalized).filename()).generic_string();
-        if (std::filesystem::exists(ResolveAssetPath(candidate))) {
+            Core::JoinUtf8Path(modelDir, Core::Utf8FileName(normalized));
+        if (!candidate.empty() && Core::PathExistsNoThrow(ResolveAssetPath(candidate))) {
             outPath = candidate;
-        } else if (std::filesystem::exists(ResolveAssetPath(candidateByName))) {
+        } else if (!candidateByName.empty() &&
+                   Core::PathExistsNoThrow(ResolveAssetPath(candidateByName))) {
             outPath = candidateByName;
         } else {
             Core::LogWarning("Model texture not found: " + info.fileName);
@@ -3292,6 +3326,15 @@ SceneRenderer::Mesh& SceneRenderer::GetModelMesh(const std::string& relativePath
         mesh.subMeshes.push_back(std::move(subMesh));
     }
     return m_modelCache.emplace(relativePath, std::move(mesh)).first->second;
+    } catch (const std::exception& error) {
+        Core::LogError("Model load failed: " + relativePath + " (" + error.what() + ")");
+        m_failedAssets.insert(relativePath);
+        return m_cubeMesh;
+    } catch (...) {
+        Core::LogError("Model load failed: " + relativePath + " (unknown error)");
+        m_failedAssets.insert(relativePath);
+        return m_cubeMesh;
+    }
 }
 
 } // namespace MuDX::Engine

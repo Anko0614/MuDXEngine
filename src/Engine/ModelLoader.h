@@ -112,4 +112,16 @@ bool LoadFbxModel(const std::wstring& path, std::vector<ModelVertex>& outVertice
                   std::vector<std::uint32_t>& outIndices,
                   std::vector<ModelSubMesh>& outSubMeshes, ModelSkeleton& outSkeleton);
 
+// 読み込んだモデルデータを描画前に検証・補正する。
+// 壊れた入力（範囲外インデックス・非有限値・不正な親子関係など）で
+// 描画経路が範囲外アクセスや異常終了を起こさないようにする。
+// 補正できるもの（ボーンインデックス・ウェイト・非有限値・親）は
+// 安全な値へ寄せて true を返し、幾何として使えないもの
+// （頂点インデックスやサブメッシュ範囲の破綻）は false を返す。
+// 補正した場合はログに警告を出す。
+bool SanitizeLoadedModel(std::vector<ModelVertex>& vertices,
+                         const std::vector<std::uint32_t>& indices,
+                         std::vector<ModelSubMesh>& subMeshes,
+                         ModelSkeleton& skeleton);
+
 } // namespace MuDX::Engine

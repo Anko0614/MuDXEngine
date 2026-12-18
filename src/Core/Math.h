@@ -251,7 +251,8 @@ inline Mat4 Mat4Inverse(const Mat4& m) {
     const float b11 = a22 * a33 - a23 * a32;
 
     const float det = b00 * b11 - b01 * b10 + b02 * b09 + b03 * b08 - b04 * b07 + b05 * b06;
-    if (det == 0.0f) {
+    // 非有限の行列では逆行列も非有限になり全体へ伝播するため、単位行列へ寄せる。
+    if (det == 0.0f || !std::isfinite(det)) {
         return Mat4Identity();
     }
     const float invDet = 1.0f / det;

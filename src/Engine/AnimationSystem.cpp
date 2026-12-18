@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <utility>
 
+#include "../Core/AssetPath.h"
 #include "../Core/Log.h"
 
 namespace MuDX::Engine {
@@ -162,6 +163,13 @@ bool SpringCollidersEqual(const std::vector<SpringBoneCollider>& a,
     return true;
 }
 
+// 親インデックスがFK計算に使えるか（範囲内かつ自分より前）。
+// 読み込み側で保証される前提だが、壊れた骨格でも範囲外アクセスしないよう確認する。
+bool HasUsableParent(const ModelSkeleton& skeleton, std::size_t boneIndex) {
+    const int parent = skeleton.bones[boneIndex].parent;
+    return parent >= 0 && static_cast<std::size_t>(parent) < boneIndex;
+}
+
 // ポーズ（ローカル行列列）からボーンワールド行列（モデル空間）を求める。
 void ComputeBoneWorlds(const ModelSkeleton& skeleton, const std::vector<BonePose>& poses,
                        std::vector<Core::Mat4>& outWorlds) {
@@ -170,8 +178,9 @@ void ComputeBoneWorlds(const ModelSkeleton& skeleton, const std::vector<BonePose
     for (std::size_t i = 0; i < boneCount; ++i) {
         const ModelBone& bone = skeleton.bones[i];
         const Core::Mat4 local = i < poses.size() ? poses[i].local : bone.bindLocal;
-        outWorlds[i] = bone.parent >= 0
-                           ? Core::Mat4Multiply(local, outWorlds[bone.parent])
+        outWorlds[i] = HasUsableParent(skeleton, i)
+                           ? Core::Mat4Multiply(
+                                 local, outWorlds[static_cast<std::size_t>(bone.parent)])
                            : local;
     }
 }
@@ -306,7 +315,9 @@ Core::Quat LookAtSwing(Core::Vec3 forward, Core::Vec3 up, Core::Vec3 desired,
 void SetBoneWorldRotation(const ModelSkeleton& skeleton, std::vector<BonePose>& pose,
                           std::vector<Core::Mat4>& worlds, int bone,
                           const Core::Mat4& desiredWorldRotation) {
-    if (bone < 0 || bone >= static_cast<int>(pose.size())) {
+    if (bone < 0 || bone >= static_cast<int>(pose.size()) ||
+        bone >= static_cast<int>(worlds.size()) ||
+        bone >= static_cast<int>(skeleton.bones.size())) {
         return;
     }
     Core::Mat4 desiredWorld = desiredWorldRotation;
@@ -314,7 +325,8 @@ void SetBoneWorldRotation(const ModelSkeleton& skeleton, std::vector<BonePose>& 
     desiredWorld.m[3][1] = worlds[bone].m[3][1];
     desiredWorld.m[3][2] = worlds[bone].m[3][2];
     const int parent = skeleton.bones[bone].parent;
-    Core::Mat4 local = parent >= 0
+    const bool parentUsable = parent >= 0 && parent < static_cast<int>(worlds.size());
+    Core::Mat4 local = parentUsable
                            ? Core::Mat4Multiply(desiredWorld, Core::Mat4Inverse(worlds[parent]))
                            : desiredWorld;
     local.m[3][0] = pose[bone].local.m[3][0];
@@ -362,8 +374,13 @@ Core::Vec3 BoneDirectionModel(const ModelSkeleton& skeleton,
 
 // ancestor が bone の祖先かどうか。
 bool IsBoneAncestor(const ModelSkeleton& skeleton, int bone, int ancestor) {
-    int current = bone >= 0 ? skeleton.bones[bone].parent : -1;
-    while (current >= 0) {
+    const int boneCount = static_cast<int>(skeleton.bones.size());
+    if (bone < 0 || bone >= boneCount) {
+        return false;
+    }
+    int current = skeleton.bones[bone].parent;
+    // 親子関係が循環していても止まるよう、辿る回数に上限を設ける。
+    for (int steps = 0; steps <= boneCount && current >= 0 && current < boneCount; ++steps) {
         if (current == ancestor) {
             return true;
         }
@@ -383,7 +400,9 @@ void SolveTwoBoneIk(const ModelSkeleton& skeleton, std::vector<BonePose>& pose,
                     std::vector<Core::Mat4>& worlds, int root, int mid, int end,
                     Core::Vec3 target, Core::Vec3 poleDirection, float weight) {
     // 非有限のウェイト・目標でパレットへNaNを伝播させない。
+    const int worldCount = static_cast<int>(worlds.size());
     if (!std::isfinite(weight) || weight <= 0.0f || root < 0 || mid < 0 || end < 0 ||
+        root >= worldCount || mid >= worldCount || end >= worldCount ||
         !IsFiniteVec3(target) || !IsFiniteVec3(poleDirection)) {
         return;
     }
@@ -501,12 +520,8 @@ int BoneSide(const std::string& name) {
 } // namespace
 
 std::wstring AnimationSystem::ResolveAssetPath(const std::string& relativePath) const {
-    const std::filesystem::path relative =
-        std::filesystem::path(std::u8string(relativePath.begin(), relativePath.end()));
-    if (relative.is_absolute() || m_assetBaseDirectory.empty()) {
-        return relative.wstring();
-    }
-    return (std::filesystem::path(m_assetBaseDirectory) / relative).wstring();
+    // 変換できないパスで例外を漏らさない（空文字は読み込み失敗として扱われる）。
+    return Core::ResolveAssetPathUtf8(m_assetBaseDirectory, relativePath);
 }
 
 const MotionData* AnimationSystem::GetMotion(const std::string& motionPath) const {
@@ -1690,8 +1705,9 @@ void AnimationSystem::ApplyRootMotion(State& state, const AnimatorComponent& ani
         rootWorld.m[3][2] -= subtract.z;
         const int parent = skeleton.bones[rootBone].parent;
         pose[rootBone].local =
-            parent >= 0 ? Core::Mat4Multiply(rootWorld, Core::Mat4Inverse(worlds[parent]))
-                        : rootWorld;
+            parent >= 0 && parent < static_cast<int>(worlds.size())
+                ? Core::Mat4Multiply(rootWorld, Core::Mat4Inverse(worlds[parent]))
+                : rootWorld;
     }
     const Core::Vec3 carried = carriedTarget;
 
@@ -2479,7 +2495,7 @@ void AnimationSystem::ApplyIk(State& state, const AnimatorComponent& animator,
                 desiredWorld.m[3][2] = modelPos.z;
                 const int parent = skeleton.bones[hips].parent;
                 pose[hips].local =
-                    parent >= 0
+                    parent >= 0 && parent < static_cast<int>(worlds.size())
                         ? Core::Mat4Multiply(desiredWorld,
                                              Core::Mat4Inverse(worlds[parent]))
                         : desiredWorld;
@@ -2966,8 +2982,9 @@ void AnimationSystem::ApplySpringBones(State& state, const AnimatorComponent& an
     for (std::size_t i = 0; i < boneCount; ++i) {
         const ModelBone& bone = skeleton.bones[i];
         const Core::Mat4 local = i < pose.size() ? pose[i].local : bone.bindLocal;
-        boneWorlds[i] = bone.parent >= 0
-                            ? Core::Mat4Multiply(local, boneWorlds[bone.parent])
+        boneWorlds[i] = HasUsableParent(skeleton, i)
+                            ? Core::Mat4Multiply(
+                                  local, boneWorlds[static_cast<std::size_t>(bone.parent)])
                             : local;
     }
     // エンティティのスケール（基底ベクトルの長さの平均）。
@@ -3038,8 +3055,11 @@ void AnimationSystem::ApplySpringBones(State& state, const AnimatorComponent& an
     }
     // バインド姿勢でのボーン間距離（モデル空間）を求めておく。
     const auto bindLength = [&](int bone) {
+        if (bone < 0 || bone >= static_cast<int>(boneCount)) {
+            return 0.0f;
+        }
         const int parent = skeleton.bones[bone].parent;
-        if (parent < 0) {
+        if (parent < 0 || parent >= static_cast<int>(boneCount)) {
             return 0.0f;
         }
         return (Mat4TranslationOf(skeleton.bones[bone].bindWorld) -
@@ -3137,12 +3157,14 @@ void AnimationSystem::ApplySpringBones(State& state, const AnimatorComponent& an
     }
     for (std::size_t i = 0; i < boneCount; ++i) {
         const ModelBone& bone = skeleton.bones[i];
+        const bool parentUsable = HasUsableParent(skeleton, i);
         const Core::Mat4 parentWorld =
-            bone.parent >= 0 ? newWorlds[bone.parent] : Core::Mat4Identity();
+            parentUsable ? newWorlds[static_cast<std::size_t>(bone.parent)]
+                         : Core::Mat4Identity();
         const int chainIndex = runtime.boneChainIndex[i];
         const Core::Mat4 animatedLocal = i < pose.size() ? pose[i].local : bone.bindLocal;
         if (chainIndex < 0 || i >= pose.size()) {
-            newWorlds[i] = bone.parent >= 0
+            newWorlds[i] = parentUsable
                                ? Core::Mat4Multiply(animatedLocal, parentWorld)
                                : animatedLocal;
             continue;
@@ -3240,7 +3262,9 @@ std::vector<SpringBoneChain> DetectSpringBoneChains(const ModelSkeleton& skeleto
             continue;
         }
         // 親も同パターンなら根ではない（チェーンの途中）。
-        if (bone.parent >= 0 && matches(skeleton.bones[bone.parent].name, nullptr)) {
+        if (bone.parent >= 0 &&
+            bone.parent < static_cast<int>(skeleton.bones.size()) &&
+            matches(skeleton.bones[bone.parent].name, nullptr)) {
             continue;
         }
         SpringBoneChain chain;
