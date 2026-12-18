@@ -87,5 +87,6 @@ int main(int argc, char* argv[]) {
 
     return engine.Run(
         [&player](float deltaTime) { player.Update(deltaTime); },
-        [&player]() { player.Render(); });
+        [&player]() { player.Render(); },
+        [&player](float deltaTime) { player.FrameUpdate(deltaTime); });
 }

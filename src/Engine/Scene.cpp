@@ -1834,6 +1834,27 @@ Json EntityToJson(const Entity& entity) {
         }
         item["animator"] = std::move(animatorJson);
     }
+    if (entity.uiElement) {
+        const UiElementComponent& ui = *entity.uiElement;
+        item["ui"] = {
+            {"kind", static_cast<int>(ui.kind)},
+            {"anchor", static_cast<int>(ui.anchor)},
+            {"offset", Vec2ToJson(ui.offset)},
+            {"size", Vec2ToJson(ui.size)},
+            {"sortingOrder", ui.sortingOrder},
+            {"visible", ui.visible},
+            {"texture", ui.texturePath},
+            {"color", ColorToJson(ui.color)},
+            {"hoverColor", ColorToJson(ui.hoverColor)},
+            {"pressedColor", ColorToJson(ui.pressedColor)},
+            {"interactable", ui.interactable},
+            {"text", ui.text},
+            {"font", ui.fontPath},
+            {"fontSize", ui.fontSize},
+            {"textColor", ColorToJson(ui.textColor)},
+            {"alignment", static_cast<int>(ui.alignment)},
+        };
+    }
     return item;
 }
 
@@ -1841,8 +1862,9 @@ Json EntityToJson(const Entity& entity) {
 
 std::string Scene::Serialize() const {
     Json root;
-    root["version"] = 17;
+    root["version"] = 18;
     root["name"] = name;
+    root["uiReference"] = Vec2ToJson({uiReferenceWidth, uiReferenceHeight});
     root["entities"] = Json::array();
 
     for (const Entity& entity : m_entities) {
@@ -2203,6 +2225,38 @@ void EntityFromJson(const Json& item, Entity& entity) {
         }
         entity.animator = animator;
     }
+    if (item.contains("ui") && item["ui"].is_object()) {
+        const Json& uiJson = item["ui"];
+        UiElementComponent ui;
+        const int kind = IntFromJson(uiJson, "kind", 0);
+        ui.kind = kind == 1 ? UiElementKind::Text
+                  : kind == 2 ? UiElementKind::Button
+                              : UiElementKind::Image;
+        ui.anchor = static_cast<UiAnchor>(std::clamp(IntFromJson(uiJson, "anchor", 0), 0, 8));
+        ui.offset = Vec2FromJson(uiJson.value("offset", Json()), {});
+        ui.size = Vec2FromJson(uiJson.value("size", Json()), {100.0f, 40.0f});
+        ui.size = {std::clamp(ui.size.x, 0.0f, 100000.0f),
+                   std::clamp(ui.size.y, 0.0f, 100000.0f)};
+        ui.sortingOrder = IntFromJson(uiJson, "sortingOrder", 0);
+        ui.visible = BoolFromJson(uiJson, "visible", true);
+        ui.texturePath = StringFromJson(uiJson, "texture", std::string{});
+        ui.color = ColorFromJson(uiJson.value("color", Json()), {1.0f, 1.0f, 1.0f, 1.0f});
+        ui.hoverColor =
+            ColorFromJson(uiJson.value("hoverColor", Json()), {0.85f, 0.9f, 1.0f, 1.0f});
+        ui.pressedColor =
+            ColorFromJson(uiJson.value("pressedColor", Json()), {0.6f, 0.7f, 0.9f, 1.0f});
+        ui.interactable = BoolFromJson(uiJson, "interactable", true);
+        ui.text = StringFromJson(uiJson, "text", std::string{});
+        ui.fontPath = StringFromJson(uiJson, "font", std::string{});
+        ui.fontSize = std::clamp(FloatFromJson(uiJson, "fontSize", 24.0f), 1.0f, 1000.0f);
+        ui.textColor =
+            ColorFromJson(uiJson.value("textColor", Json()), {1.0f, 1.0f, 1.0f, 1.0f});
+        const int alignment = IntFromJson(uiJson, "alignment", 0);
+        ui.alignment = alignment == 1 ? TextAlignment::Center
+                       : alignment == 2 ? TextAlignment::Right
+                                        : TextAlignment::Left;
+        entity.uiElement = ui;
+    }
 }
 
 } // namespace
@@ -2280,6 +2334,11 @@ bool Scene::Deserialize(const std::string& jsonText) {
         }
 
         name = root.value("name", std::string("Untitled"));
+        // 画面固定UIのデザイン解像度（v18以降。旧形式は既定の1280x720）。
+        const Core::Vec2 uiReference =
+            Vec2FromJson(root.value("uiReference", Json()), {1280.0f, 720.0f});
+        uiReferenceWidth = std::clamp(uiReference.x, 16.0f, 16384.0f);
+        uiReferenceHeight = std::clamp(uiReference.y, 16.0f, 16384.0f);
         // 次のID候補は最大IDの次にする。最大値そのものがある場合は
         // 1へ戻し、AllocateId が使用中IDを飛ばして発行する。
         std::uint32_t maxId = 0;

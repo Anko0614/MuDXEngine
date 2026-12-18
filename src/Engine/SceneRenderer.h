@@ -21,6 +21,7 @@
 #include "ModelLoader.h"
 #include "ParticleSystem.h"
 #include "Scene.h"
+#include "ScreenUi.h"
 #include "ShadowMapMath.h"
 
 namespace MuDX::Engine {
@@ -40,7 +41,8 @@ public:
     void Render(const Scene& scene, const Core::Mat4& view, const Core::Mat4& projection,
                 const std::vector<std::uint32_t>& selectedIds, bool drawGrid,
                 bool gridOnXY = false, const ParticleSystem* particles = nullptr,
-                const AnimationSystem* animation = nullptr);
+                const AnimationSystem* animation = nullptr,
+                const ScreenUiSystem* screenUi = nullptr);
 
     // エンティティのメッシュのモデル空間バウンディング球を取得する
     // （エディタのフォーカス計算用）。メッシュが無い場合は false。
@@ -227,6 +229,11 @@ private:
     // パーティクル（ビルボード）を描く。スプライトの後に呼ぶ。
     void DrawParticles(const Scene& scene, const ParticleSystem& particles,
                        const Core::Mat4& view, const Core::Mat4& viewProjection);
+    // 画面固定UIを画面空間で描く。シーン描画の後に呼ぶ。
+    // screenUi が nullptr の場合はボタンの通常色で描く（編集プレビュー）。
+    // selectedIds に含まれるUI要素には選択枠を重ねる。
+    void DrawScreenUi(const Scene& scene, const ScreenUiSystem* screenUi,
+                      const std::vector<std::uint32_t>& selectedIds);
 
     struct FontEntry {
         Font font;
@@ -266,6 +273,8 @@ private:
     Graphics::VertexBuffer m_particleVertexBuffer;
     Graphics::IndexBuffer m_particleIndexBuffer;
     Microsoft::WRL::ComPtr<ID3D11DepthStencilState> m_spriteDepthState;
+    // 画面固定UI用（深度テストなし。3D形状に隠されず常に最前面に描く）。
+    Microsoft::WRL::ComPtr<ID3D11DepthStencilState> m_uiDepthState;
     Microsoft::WRL::ComPtr<ID3D11RasterizerState> m_spriteRasterizerState;
     // 既定のラスタライザ（裏面カリング＋MultisampleEnable有効）。
     // Feature Level 10.0 では MultisampleEnable が無効だとMSAA描画先でも

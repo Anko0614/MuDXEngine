@@ -15,6 +15,19 @@ public enum RootMotionMode
     ApplyToEntity = 2,
 }
 
+/// <summary>画面固定UIボタンの見た目状態。</summary>
+public enum UiButtonState
+{
+    /// <summary>通常。</summary>
+    Normal = 0,
+
+    /// <summary>ポインタが乗っている。</summary>
+    Hover = 1,
+
+    /// <summary>押されている。</summary>
+    Pressed = 2,
+}
+
 /// <summary>
 /// シーン内のエンティティへの参照。
 /// 位置・回転・速度などはネイティブ側の実体を直接読み書きする。
@@ -77,7 +90,7 @@ public sealed class Entity : IEquatable<Entity>
     /// <summary>回転を加える（度）。</summary>
     public void Rotate(float x, float y, float z) => Rotate(new Vector3(x, y, z));
 
-    /// <summary>メッシュ/スプライトの色を設定する（各成分0〜1、aは透明度）。</summary>
+    /// <summary>メッシュ/スプライト/画面固定UIの色を設定する（各成分0〜1、aは透明度）。</summary>
     public void SetColor(float r, float g, float b, float a) => Native.SetColor(Id, r, g, b, a);
 
     /// <summary>パーティクルを一度に放出する（ParticleEmitterが必要）。</summary>
@@ -179,6 +192,23 @@ public sealed class Entity : IEquatable<Entity>
         get => Native.GetText(Id);
         set => Native.SetText(Id, value);
     }
+
+    /// <summary>画面固定UIの文字列（UI Text / ボタンラベル）。UI要素が無ければテキスト要素として追加される。</summary>
+    public string UiText
+    {
+        get => Native.GetUiText(Id);
+        set => Native.SetUiText(Id, value);
+    }
+
+    /// <summary>画面固定UI要素の表示・非表示（UI要素が無い場合は false）。</summary>
+    public bool UiVisible
+    {
+        get => Native.GetUiVisible(Id);
+        set => Native.SetUiVisible(Id, value);
+    }
+
+    /// <summary>画面固定UIボタンの見た目状態（ボタンでない場合は Normal）。</summary>
+    public UiButtonState UiButtonState => (UiButtonState)Native.GetUiButtonState(Id);
 
     /// <summary>Rigidbodyの速度に加算する。</summary>
     public void AddVelocity(Vector3 delta) => Velocity += delta;

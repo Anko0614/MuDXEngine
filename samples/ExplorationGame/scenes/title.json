@@ -1,94 +1,199 @@
 {
-  "name": "Title",
-  "version": 14,
   "entities": [
     {
+      "camera": {
+        "fovY": 1.0471974611282349,
+        "isMain": true,
+        "orthoHalfHeight": 3.0,
+        "orthographic": true
+      },
       "id": 1,
       "name": "Main Camera",
       "parent": 0,
       "position": [
-        0,
-        0,
-        -8
+        0.0,
+        0.0,
+        -8.0
       ],
       "rotation": [
-        0,
-        0,
-        0
+        0.0,
+        0.0,
+        0.0
       ],
       "scale": [
-        1,
-        1,
-        1
-      ],
-      "camera": {
-        "fovY": 1.0471975,
-        "isMain": true,
-        "orthographic": true,
-        "orthoHalfHeight": 3.0
-      }
+        1.0,
+        1.0,
+        1.0
+      ]
     },
     {
+      "audio": {
+        "clip": "assets/bgm.wav",
+        "loop": true,
+        "pitch": 1.0,
+        "playOnStart": true,
+        "volume": 0.5
+      },
       "id": 2,
       "name": "Title Panel",
       "parent": 0,
       "position": [
-        0,
-        0,
-        0
+        0.0,
+        0.0,
+        0.0
       ],
       "rotation": [
-        0,
-        0,
-        0
+        0.0,
+        0.0,
+        0.0
       ],
       "scale": [
-        1,
-        1,
-        1
+        1.0,
+        1.0,
+        1.0
       ],
-      "audio": {
-        "clip": "assets/bgm.wav",
-        "volume": 0.5,
-        "pitch": 1.0,
-        "loop": true,
-        "playOnStart": true
-      },
       "script": {
         "path": "assets/Title.cs"
       }
+    },
+    {
+      "id": 6,
+      "mesh": {
+        "checker": false,
+        "color": [
+          0.4000000059604645,
+          0.8500000238418579,
+          1.0,
+          1.0
+        ],
+        "materialMetallic": -1.0,
+        "materialRoughness": -1.0,
+        "model": "",
+        "texture": "",
+        "type": "Sphere",
+        "uvRepeat": 0.0
+      },
+      "name": "Deco Crystal",
+      "parent": 0,
+      "position": [
+        0.0,
+        -1.7999999523162842,
+        0.0
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "rotator": {
+        "degreesPerSecond": [
+          0.0,
+          90.0,
+          0.0
+        ]
+      },
+      "scale": [
+        0.5,
+        0.699999988079071,
+        0.5
+      ]
+    },
+    {
+      "id": 7,
+      "light": {
+        "ambientStrength": 1.0,
+        "castShadow": true,
+        "color": [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "intensity": 1.0,
+        "shadowDistance": 40.0,
+        "shadowMapSize": 2048,
+        "shadowStrength": 1.0
+      },
+      "name": "Directional Light",
+      "parent": 0,
+      "position": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "rotation": [
+        0.8999999761581421,
+        -0.5,
+        0.0
+      ],
+      "scale": [
+        1.0,
+        1.0,
+        1.0
+      ]
     },
     {
       "id": 3,
       "name": "Title Text",
       "parent": 0,
       "position": [
-        0,
-        1.2,
-        0
+        0.0,
+        0.0,
+        0.0
       ],
       "rotation": [
-        0,
-        0,
-        0
+        0.0,
+        0.0,
+        0.0
       ],
       "scale": [
-        1,
-        1,
-        1
+        1.0,
+        1.0,
+        1.0
       ],
-      "text": {
-        "text": "クリスタル探索",
-        "font": "",
-        "size": 0.9,
+      "ui": {
+        "alignment": 1,
+        "anchor": 4,
         "color": [
-          0.6,
-          0.9,
+          1.0,
+          1.0,
           1.0,
           1.0
         ],
-        "alignment": 1,
-        "sortingOrder": 10
+        "font": "",
+        "fontSize": 72.0,
+        "hoverColor": [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "interactable": true,
+        "kind": 1,
+        "offset": [
+          0.0,
+          -120.0
+        ],
+        "pressedColor": [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "size": [
+          720.0,
+          90.0
+        ],
+        "sortingOrder": 10,
+        "text": "クリスタル探索",
+        "textColor": [
+          0.44999998807907104,
+          0.8500000238418579,
+          1.0,
+          1.0
+        ],
+        "texture": "",
+        "visible": true
       }
     },
     {
@@ -96,135 +201,134 @@
       "name": "Sub Text",
       "parent": 0,
       "position": [
-        0,
-        0.2,
-        0
+        0.0,
+        0.0,
+        0.0
       ],
       "rotation": [
-        0,
-        0,
-        0
+        0.0,
+        0.0,
+        0.0
       ],
       "scale": [
-        1,
-        1,
-        1
+        1.0,
+        1.0,
+        1.0
       ],
-      "text": {
-        "text": "クリスタルを5個集めてゴールを目指そう",
-        "font": "",
-        "size": 0.35,
-        "color": [
-          1,
-          1,
-          1,
-          1
-        ],
+      "ui": {
         "alignment": 1,
-        "sortingOrder": 10
+        "anchor": 4,
+        "color": [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "font": "",
+        "fontSize": 30.0,
+        "hoverColor": [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "interactable": true,
+        "kind": 1,
+        "offset": [
+          0.0,
+          -20.0
+        ],
+        "pressedColor": [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "size": [
+          720.0,
+          40.0
+        ],
+        "sortingOrder": 10,
+        "text": "クリスタルを5個集めてゴールを目指そう",
+        "textColor": [
+          0.8500000238418579,
+          0.8999999761581421,
+          0.949999988079071,
+          1.0
+        ],
+        "texture": "",
+        "visible": true
       }
     },
     {
       "id": 5,
-      "name": "Start Text",
+      "name": "Start Button",
       "parent": 0,
       "position": [
-        0,
-        -0.8,
-        0
+        0.0,
+        0.0,
+        0.0
       ],
       "rotation": [
-        0,
-        0,
-        0
+        0.0,
+        0.0,
+        0.0
       ],
       "scale": [
-        1,
-        1,
-        1
+        1.0,
+        1.0,
+        1.0
       ],
-      "text": {
-        "text": "Press Space",
-        "font": "",
-        "size": 0.4,
-        "color": [
-          1.0,
-          1.0,
-          0.6,
-          1.0
-        ],
+      "ui": {
         "alignment": 1,
-        "sortingOrder": 10
-      }
-    },
-    {
-      "id": 6,
-      "name": "Deco Crystal",
-      "parent": 0,
-      "position": [
-        0,
-        -1.8,
-        0
-      ],
-      "rotation": [
-        0,
-        0,
-        0
-      ],
-      "scale": [
-        0.5,
-        0.7,
-        0.5
-      ],
-      "mesh": {
-        "type": "Sphere",
+        "anchor": 4,
         "color": [
-          0.4,
-          0.85,
+          0.1599999964237213,
+          0.3499999940395355,
+          0.6200000047683716,
+          0.949999988079071
+        ],
+        "font": "",
+        "fontSize": 30.0,
+        "hoverColor": [
+          0.25,
+          0.5,
+          0.8500000238418579,
+          1.0
+        ],
+        "interactable": true,
+        "kind": 2,
+        "offset": [
+          0.0,
+          70.0
+        ],
+        "pressedColor": [
+          0.10000000149011612,
+          0.2199999988079071,
+          0.41999998688697815,
+          1.0
+        ],
+        "size": [
+          280.0,
+          56.0
+        ],
+        "sortingOrder": 10,
+        "text": "スタート",
+        "textColor": [
+          1.0,
+          1.0,
           1.0,
           1.0
         ],
-        "checker": false,
-        "uvRepeat": 0.0,
         "texture": "",
-        "model": ""
-      },
-      "rotator": {
-        "degreesPerSecond": [
-          0,
-          90,
-          0
-        ]
-      }
-    },
-    {
-      "id": 7,
-      "name": "Directional Light",
-      "parent": 0,
-      "position": [
-        0,
-        0,
-        0
-      ],
-      "rotation": [
-        0.9,
-        -0.5,
-        0
-      ],
-      "scale": [
-        1,
-        1,
-        1
-      ],
-      "light": {
-        "color": [
-          1,
-          1,
-          1,
-          1
-        ],
-        "intensity": 1.0
+        "visible": true
       }
     }
-  ]
+  ],
+  "name": "Title",
+  "uiReference": [
+    1280.0,
+    720.0
+  ],
+  "version": 18
 }

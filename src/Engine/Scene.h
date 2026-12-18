@@ -314,6 +314,53 @@ struct AnimatorComponent {
     }
 };
 
+// 画面固定UIの種類。
+enum class UiElementKind {
+    Image = 0,  // 画像（テクスチャ表示）
+    Text = 1,   // テキスト
+    Button = 2, // ボタン（クリック判定＋状態で色が変わる背景＋ラベル）
+};
+
+// 画面固定UIのアンカー（画面上の基準点。要素側の同位置が基準点に合う）。
+enum class UiAnchor {
+    TopLeft = 0,
+    TopCenter = 1,
+    TopRight = 2,
+    MiddleLeft = 3,
+    Center = 4,
+    MiddleRight = 5,
+    BottomLeft = 6,
+    BottomCenter = 7,
+    BottomRight = 8,
+};
+
+// 画面固定UI（HUD・メニュー等）。3D/2Dシーン描画の後に画面空間で描かれる。
+// 配置はアンカー方式: アンカー点（画面の四隅・中央等）から offset（デザイン
+// ピクセル、+x右・+y下）だけずらした位置に、要素のアンカー側の点が合う。
+// offset と size はデザイン解像度（Scene の uiReferenceWidth/Height）基準で、
+// 実画面サイズへは「縦横の小さい方の倍率」でスケールする（画面端のアンカーは
+// 画面サイズが変わっても端に留まる）。Transform は使わない。
+struct UiElementComponent {
+    UiElementKind kind = UiElementKind::Image;
+    UiAnchor anchor = UiAnchor::TopLeft;
+    Core::Vec2 offset{};                 // アンカー点からのずれ（デザインピクセル）
+    Core::Vec2 size{100.0f, 40.0f};      // 要素の大きさ（デザインピクセル）
+    int sortingOrder = 0;                // 小さいほど先（奥）に描く
+    bool visible = true;                 // false なら描画も判定もしない
+    // 画像・ボタン背景。
+    std::string texturePath;             // テクスチャ画像の相対パス（空なら色のみ）
+    Core::Color color{1.0f, 1.0f, 1.0f, 1.0f};        // 画像の色／ボタンの通常色
+    Core::Color hoverColor{0.85f, 0.9f, 1.0f, 1.0f};  // ボタンのホバー色
+    Core::Color pressedColor{0.6f, 0.7f, 0.9f, 1.0f}; // ボタンの押下色
+    bool interactable = true;            // ボタンがクリックを受け付けるか
+    // テキスト・ボタンラベル。
+    std::string text;                    // 表示文字列（UTF-8、改行可）
+    std::string fontPath;                // フォントファイルの相対パス（空ならOS標準フォント）
+    float fontSize = 24.0f;              // 文字の大きさ（デザインピクセル、行の高さ目安）
+    Core::Color textColor{1.0f, 1.0f, 1.0f, 1.0f};
+    TextAlignment alignment = TextAlignment::Left; // 要素矩形内での横方向の寄せ
+};
+
 // C#スクリプト（Play時にコンパイルされ、Playerではコンパイル済みDLLが読み込まれる）。
 struct ScriptComponent {
     std::string scriptPath; // .csファイルの相対パス（クラス名はファイル名と一致させる）
@@ -355,11 +402,17 @@ struct Entity {
     std::optional<AudioSourceComponent> audioSource;
     std::optional<ParticleEmitterComponent> particleEmitter;
     std::optional<AnimatorComponent> animator;
+    std::optional<UiElementComponent> uiElement;
 };
 
 class Scene {
 public:
     std::string name = "Untitled";
+    // 画面固定UIのデザイン解像度。UI要素の offset / size / fontSize は
+    // この解像度基準のピクセルで、実画面へは縦横の小さい方の倍率で
+    // スケールする（ScreenUi.h の ComputeUiScale）。
+    float uiReferenceWidth = 1280.0f;
+    float uiReferenceHeight = 720.0f;
 
     Entity& CreateEntity(const std::string& name, std::uint32_t parentId = 0);
     // エンティティとその子孫を削除する。
@@ -424,7 +477,7 @@ public:
     // 直近のUpdateで発生した衝突イベント（スクリプトへの通知用）。
     const std::vector<CollisionEvent>& GetCollisionEvents() const { return m_collisionEvents; }
 
-    // JSON形式で保存・読み込みする（形式バージョン17。旧バージョンも読める）。
+    // JSON形式で保存・読み込みする（形式バージョン18。旧バージョンも読める）。
     std::string Serialize() const;
     bool Deserialize(const std::string& jsonText);
 

@@ -31,4 +31,12 @@ public abstract class ScriptBehaviour
     public virtual void OnTrigger(Entity other)
     {
     }
+
+    /// <summary>
+    /// 画面固定UIのボタンがクリックされたときに呼ばれる（全スクリプトへ通知）。
+    /// button.Name でどのボタンかを判定する。
+    /// </summary>
+    public virtual void OnUiButtonClick(Entity button)
+    {
+    }
 }

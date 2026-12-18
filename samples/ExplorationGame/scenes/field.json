@@ -30,105 +30,6 @@
       }
     },
     {
-      "id": 2,
-      "name": "Score",
-      "parent": 1,
-      "position": [
-        -0.2540000081062317,
-        0.17499999701976776,
-        0.3499999940395355
-      ],
-      "rotation": [
-        0.0,
-        0.0,
-        0.0
-      ],
-      "scale": [
-        1.0,
-        1.0,
-        1.0
-      ],
-      "text": {
-        "alignment": 0,
-        "color": [
-          1.0,
-          1.0,
-          1.0,
-          1.0
-        ],
-        "font": "",
-        "size": 0.01924999989569187,
-        "sortingOrder": 10,
-        "text": "Crystal: 0 / 5"
-      }
-    },
-    {
-      "id": 3,
-      "name": "Message",
-      "parent": 1,
-      "position": [
-        0.0,
-        0.09624999761581421,
-        0.3499999940395355
-      ],
-      "rotation": [
-        0.0,
-        0.0,
-        0.0
-      ],
-      "scale": [
-        1.0,
-        1.0,
-        1.0
-      ],
-      "text": {
-        "alignment": 1,
-        "color": [
-          1.0,
-          0.949999988079071,
-          0.5,
-          1.0
-        ],
-        "font": "",
-        "size": 0.022749999538064003,
-        "sortingOrder": 10,
-        "text": ""
-      }
-    },
-    {
-      "id": 4,
-      "name": "Help",
-      "parent": 1,
-      "position": [
-        -0.2540000081062317,
-        -0.14875000715255737,
-        0.3499999940395355
-      ],
-      "rotation": [
-        0.0,
-        0.0,
-        0.0
-      ],
-      "scale": [
-        1.0,
-        1.0,
-        1.0
-      ],
-      "text": {
-        "alignment": 0,
-        "color": [
-          0.8500000238418579,
-          0.8999999761581421,
-          1.0,
-          1.0
-        ],
-        "font": "",
-        "size": 0.012249999679625034,
-        "sortingOrder": 10,
-        "text": "WASD: Move  Shift: Dash  Space: Jump  Mouse/QE: Camera"
-      }
-    },
-    {
       "id": 5,
       "light": {
         "ambientStrength": 1.0,
@@ -2354,8 +2255,204 @@
       "script": {
         "path": "assets/Crystal.cs"
       }
+    },
+    {
+      "id": 2,
+      "name": "Score",
+      "parent": 0,
+      "position": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "scale": [
+        1.0,
+        1.0,
+        1.0
+      ],
+      "ui": {
+        "alignment": 0,
+        "anchor": 0,
+        "color": [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "font": "",
+        "fontSize": 28.0,
+        "hoverColor": [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "interactable": true,
+        "kind": 1,
+        "offset": [
+          16.0,
+          12.0
+        ],
+        "pressedColor": [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "size": [
+          320.0,
+          36.0
+        ],
+        "sortingOrder": 10,
+        "text": "Crystal: 0 / 5",
+        "textColor": [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "texture": "",
+        "visible": true
+      }
+    },
+    {
+      "id": 3,
+      "name": "Message",
+      "parent": 0,
+      "position": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "scale": [
+        1.0,
+        1.0,
+        1.0
+      ],
+      "ui": {
+        "alignment": 1,
+        "anchor": 1,
+        "color": [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "font": "",
+        "fontSize": 26.0,
+        "hoverColor": [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "interactable": true,
+        "kind": 1,
+        "offset": [
+          0.0,
+          64.0
+        ],
+        "pressedColor": [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "size": [
+          720.0,
+          36.0
+        ],
+        "sortingOrder": 10,
+        "text": "",
+        "textColor": [
+          1.0,
+          0.8500000238418579,
+          0.30000001192092896,
+          1.0
+        ],
+        "texture": "",
+        "visible": true
+      }
+    },
+    {
+      "id": 4,
+      "name": "Help",
+      "parent": 0,
+      "position": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "scale": [
+        1.0,
+        1.0,
+        1.0
+      ],
+      "ui": {
+        "alignment": 0,
+        "anchor": 6,
+        "color": [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "font": "",
+        "fontSize": 20.0,
+        "hoverColor": [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "interactable": true,
+        "kind": 1,
+        "offset": [
+          16.0,
+          -16.0
+        ],
+        "pressedColor": [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "size": [
+          760.0,
+          28.0
+        ],
+        "sortingOrder": 10,
+        "text": "WASD: Move  Shift: Dash  Space: Jump  Mouse/QE: Camera",
+        "textColor": [
+          0.800000011920929,
+          0.8500000238418579,
+          0.8999999761581421,
+          1.0
+        ],
+        "texture": "",
+        "visible": true
+      }
     }
   ],
   "name": "Field",
-  "version": 17
+  "uiReference": [
+    1280.0,
+    720.0
+  ],
+  "version": 18
 }

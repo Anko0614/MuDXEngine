@@ -15,6 +15,7 @@
 #include "AnimationSystem.h"
 #include "AudioSystem.h"
 #include "ParticleSystem.h"
+#include "ScreenUi.h"
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -106,6 +107,13 @@ struct NativeApiTable {
                                         std::uint32_t);
     // 発生源付きログ（level: 0=Info, 1=Warning, 2=Error）。診断・例外のエラージャンプ用。
     void (MUDX_CDECL* LogWithSource)(const char*, const char*, int, int, int);
+    // 画面固定UI（末尾追加。C#側 NativeApi.cs と順序一致させること）。
+    void (MUDX_CDECL* SetUiText)(std::uint32_t, const char*);
+    const char* (MUDX_CDECL* GetUiText)(std::uint32_t);
+    void (MUDX_CDECL* SetUiVisible)(std::uint32_t, int);
+    int (MUDX_CDECL* GetUiVisible)(std::uint32_t);
+    // ボタンの見た目状態（0=通常、1=ホバー、2=押下）。
+    int (MUDX_CDECL* GetUiButtonState)(std::uint32_t);
 };
 
 // ネイティブAPIが参照する実行中コンテキスト（単一スレッドのゲームループ前提）。
@@ -114,6 +122,7 @@ struct ScriptContext {
     AudioSystem* audio = nullptr;
     ParticleSystem* particles = nullptr;
     AnimationSystem* animation = nullptr;
+    ScreenUiSystem* screenUi = nullptr;
     const Platform::Input* input = nullptr;
     std::vector<std::uint32_t>* pendingDestroy = nullptr;
     std::string* pendingSceneLoad = nullptr;
@@ -237,6 +246,9 @@ void MUDX_CDECL NativeSetColor(std::uint32_t id, float r, float g, float b, floa
         if (entity->spriteRenderer) {
             entity->spriteRenderer->color = {r, g, b, a};
         }
+        if (entity->uiElement) {
+            entity->uiElement->color = {r, g, b, a};
+        }
     }
 }
 
@@ -320,6 +332,46 @@ const char* MUDX_CDECL NativeGetText(std::uint32_t id) {
     thread_local std::string buffer;
     buffer = entity->textRenderer->text;
     return buffer.c_str();
+}
+
+void MUDX_CDECL NativeSetUiText(std::uint32_t id, const char* text) {
+    Entity* entity = ResolveEntity(id);
+    if (!entity) {
+        return;
+    }
+    if (!entity->uiElement) {
+        // TextRenderer の SetText と同じく、無ければテキスト要素として追加する。
+        entity->uiElement = MakeDefaultUiText();
+    }
+    entity->uiElement->text = text ? text : "";
+}
+
+const char* MUDX_CDECL NativeGetUiText(std::uint32_t id) {
+    Entity* entity = ResolveEntity(id);
+    if (!entity || !entity->uiElement) {
+        return "";
+    }
+    thread_local std::string buffer;
+    buffer = entity->uiElement->text;
+    return buffer.c_str();
+}
+
+void MUDX_CDECL NativeSetUiVisible(std::uint32_t id, int visible) {
+    if (Entity* entity = ResolveEntity(id); entity && entity->uiElement) {
+        entity->uiElement->visible = visible != 0;
+    }
+}
+
+int MUDX_CDECL NativeGetUiVisible(std::uint32_t id) {
+    const Entity* entity = ResolveEntity(id);
+    return entity && entity->uiElement && entity->uiElement->visible ? 1 : 0;
+}
+
+int MUDX_CDECL NativeGetUiButtonState(std::uint32_t id) {
+    if (!g_context.screenUi) {
+        return 0;
+    }
+    return static_cast<int>(g_context.screenUi->GetButtonVisualState(id));
 }
 
 void MUDX_CDECL NativePlaySound(const char* path, float volume, int loop, float pitch) {
@@ -696,6 +748,11 @@ NativeApiTable MakeNativeApiTable() {
     table.GetMouseDeltaY = &NativeGetMouseDeltaY;
     table.RaycastDistance = &NativeRaycastDistance;
     table.LogWithSource = &NativeLogWithSource;
+    table.SetUiText = &NativeSetUiText;
+    table.GetUiText = &NativeGetUiText;
+    table.SetUiVisible = &NativeSetUiVisible;
+    table.GetUiVisible = &NativeGetUiVisible;
+    table.GetUiButtonState = &NativeGetUiButtonState;
     return table;
 }
 
@@ -910,6 +967,7 @@ struct HostFunctions {
     int (MUDX_CDECL* CallStart)(int) = nullptr;
     int (MUDX_CDECL* CallUpdate)(int, float) = nullptr;
     int (MUDX_CDECL* CallCollision)(int, std::uint32_t, int) = nullptr;
+    int (MUDX_CDECL* CallUiClick)(int, std::uint32_t) = nullptr;
     void (MUDX_CDECL* DestroyBehaviour)(int) = nullptr;
     void (MUDX_CDECL* UnloadScripts)() = nullptr;
 };
@@ -1012,6 +1070,7 @@ struct RuntimeHost {
         ok = loadMethod("CallStart", reinterpret_cast<void**>(&host.CallStart)) && ok;
         ok = loadMethod("CallUpdate", reinterpret_cast<void**>(&host.CallUpdate)) && ok;
         ok = loadMethod("CallCollision", reinterpret_cast<void**>(&host.CallCollision)) && ok;
+        ok = loadMethod("CallUiClick", reinterpret_cast<void**>(&host.CallUiClick)) && ok;
         ok = loadMethod("DestroyBehaviour", reinterpret_cast<void**>(&host.DestroyBehaviour)) && ok;
         ok = loadMethod("UnloadScripts", reinterpret_cast<void**>(&host.UnloadScripts)) && ok;
         if (!ok) {
@@ -1075,6 +1134,7 @@ struct ScriptSystem::Impl {
     AudioSystem* audio = nullptr;
     ParticleSystem* particles = nullptr;
     AnimationSystem* animation = nullptr;
+    ScreenUiSystem* screenUi = nullptr;
     std::vector<Instance> instances;
     std::vector<std::uint32_t> pendingDestroy;
     std::string pendingSceneLoad;
@@ -1236,6 +1296,7 @@ struct ScriptSystem::Impl {
         g_context.audio = audio;
         g_context.particles = particles;
         g_context.animation = animation;
+        g_context.screenUi = screenUi;
         g_context.input = input;
         g_context.pendingDestroy = &pendingDestroy;
         g_context.pendingSceneLoad = &pendingSceneLoad;
@@ -1261,6 +1322,10 @@ void ScriptSystem::SetParticleSystem(ParticleSystem* particles) {
 
 void ScriptSystem::SetAnimationSystem(AnimationSystem* animation) {
     m_impl->animation = animation;
+}
+
+void ScriptSystem::SetScreenUiSystem(ScreenUiSystem* screenUi) {
+    m_impl->screenUi = screenUi;
 }
 
 void ScriptSystem::SetAssetBaseDirectory(const std::wstring& directory) {
@@ -1386,6 +1451,33 @@ void ScriptSystem::DispatchCollisions(Scene& scene) {
             instance && !instance->disabled && instance->handle >= 0) {
             if (runtime.host.CallCollision(instance->handle, event.entityA,
                                            event.isTrigger ? 1 : 0) != 0) {
+                instance->disabled = true;
+            }
+        }
+    }
+    m_impl->ProcessPendingDestroy();
+}
+
+void ScriptSystem::DispatchUiClicks(Scene& scene,
+                                    const std::vector<std::uint32_t>& clickedButtonIds) {
+    if (!m_impl->scriptsLoaded || clickedButtonIds.empty()) {
+        return;
+    }
+    m_impl->scene = &scene;
+    RuntimeHost& runtime = GetRuntimeHost();
+    // クリックは全スクリプトへ通知する（ボタン名で振り分ける想定）。
+    // 通知中にスクリプトがエンティティを削除しても安全なよう、ID列で回す。
+    std::vector<std::uint32_t> ids;
+    for (const Impl::Instance& instance : m_impl->instances) {
+        ids.push_back(instance.entityId);
+    }
+    for (const std::uint32_t buttonId : clickedButtonIds) {
+        for (const std::uint32_t id : ids) {
+            Impl::Instance* instance = m_impl->FindInstance(id);
+            if (!instance || instance->disabled || instance->handle < 0) {
+                continue;
+            }
+            if (runtime.host.CallUiClick(instance->handle, buttonId) != 0) {
                 instance->disabled = true;
             }
         }

@@ -28,7 +28,7 @@ public class GameManager : ScriptBehaviour
             Entity message = Entity.Find("Message");
             if (message != null)
             {
-                message.Text = "ゴールが開いた！北の祠へ行こう";
+                message.UiText = "ゴールが開いた！北の祠へ行こう";
             }
             Entity goal = Entity.Find("Goal");
             if (goal != null)
@@ -46,7 +46,7 @@ public class GameManager : ScriptBehaviour
         Entity score = Entity.Find("Score");
         if (score != null)
         {
-            score.Text = "Crystal: " + CrystalsCollected + " / " + TotalCrystals;
+            score.UiText = "Crystal: " + CrystalsCollected + " / " + TotalCrystals;
         }
     }
 }

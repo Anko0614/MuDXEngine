@@ -50,6 +50,7 @@ bool PlayerApp::Initialize(Engine::Engine& engine, const std::wstring& baseDirec
     m_scriptSystem.SetAudioSystem(&engine.GetAudio());
     m_scriptSystem.SetParticleSystem(&m_particleSystem);
     m_scriptSystem.SetAnimationSystem(&m_animationSystem);
+    m_scriptSystem.SetScreenUiSystem(&m_screenUi);
     // Playerではルートモーションをエンティティへ適用する。
     m_animationSystem.SetApplyRootMotionToEntities(true);
     // Playerはコンパイル済み GameScripts.dll を読む（.csのコンパイルはエディタ側で行う）。
@@ -84,6 +85,8 @@ bool PlayerApp::LoadScene(const std::string& relativePath) {
     const std::string text((std::istreambuf_iterator<char>(stream)),
                            std::istreambuf_iterator<char>());
     m_scriptSystem.Stop();
+    m_screenUi.Reset();
+    m_engine->GetInput().SetUiMouseConsumed(false);
     m_engine->GetAudio().StopAll();
     // 前シーンの入力（遷移のきっかけになったキー押下やマウス移動量）が
     // 新シーンの Start / 最初のステップへ混入しないよう破棄する。
@@ -100,6 +103,28 @@ bool PlayerApp::LoadScene(const std::string& relativePath) {
     m_engine->GetAudio().PlaySceneSources(m_scene);
     m_scriptSystem.Start(m_scene, &m_engine->GetInput());
     return true;
+}
+
+void PlayerApp::FrameUpdate(float deltaTime) {
+    (void)deltaTime;
+    Platform::Input& input = m_engine->GetInput();
+    const Core::Vec2 mouse = input.GetMousePosition();
+    const float screenWidth = static_cast<float>(m_engine->GetGraphics().GetWidth());
+    const float screenHeight = static_cast<float>(m_engine->GetGraphics().GetHeight());
+    const bool mouseInside =
+        mouse.x >= 0.0f && mouse.y >= 0.0f && mouse.x < screenWidth && mouse.y < screenHeight;
+    m_screenUi.Update(m_scene, screenWidth, screenHeight, mouse.x, mouse.y, mouseInside,
+                      input.IsMouseButtonPhysicallyDown(Platform::MouseButton::Left),
+                      input.IsMouseButtonPressed(Platform::MouseButton::Left),
+                      input.IsMouseButtonReleased(Platform::MouseButton::Left));
+    // ボタン押下が始まったフレームは、蓄積済みのステップ入力も捨てる
+    // （押下前の移動量やボタン状態がゲーム側へ漏れないように）。
+    if (m_screenUi.PressStartedThisFrame()) {
+        input.SuppressMouseUntilRelease();
+    }
+    input.SetUiMouseConsumed(m_screenUi.ConsumedMouse());
+    // クリックはフレーム単位で通知する（シーン遷移はステップ側で処理される）。
+    m_scriptSystem.DispatchUiClicks(m_scene, m_screenUi.ConsumeClicks());
 }
 
 void PlayerApp::Update(float deltaTime) {
@@ -138,7 +163,7 @@ void PlayerApp::Render() {
         projection = Core::Mat4PerspectiveFovLH(1.0471975f, aspect, 0.1f, 200.0f);
     }
     m_sceneRenderer.Render(m_scene, view, projection, {}, false, false, &m_particleSystem,
-                           &m_animationSystem);
+                           &m_animationSystem, &m_screenUi);
 }
 
 } // namespace MuDX::Player

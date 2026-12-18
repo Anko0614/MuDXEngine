@@ -133,6 +133,15 @@ void Input::ConsumeStepEdges() {
     m_stepMouseDelta = {};
 }
 
+void Input::SetUiMouseConsumed(bool consumed) {
+    m_uiMouseConsumed = consumed;
+    if (consumed) {
+        // 消費が始まった時点で蓄積済みのステップ用移動量も捨てる
+        // （消費解除後に、消費中の移動がまとめて届くのを防ぐ）。
+        m_stepMouseDelta = {};
+    }
+}
+
 void Input::SuppressMouseUntilRelease() {
     // 蓄積済みのステップ用状態を捨て、押下中なら離上まで抑止を続ける。
     ClearStepState();
@@ -456,6 +465,11 @@ Core::Vec2 Input::GetMouseDelta() const {
 }
 
 Core::Vec2 Input::GetMouseDeltaStep() const {
+    // 画面固定UIが消費中は移動量をゲーム側へ渡さない
+    // （ボタン上でのマウス移動でカメラが回らないように）。
+    if (m_uiMouseConsumed) {
+        return {};
+    }
     return m_stepMouseDelta;
 }
 
@@ -464,11 +478,16 @@ float Input::GetMouseWheelDelta() const {
 }
 
 bool Input::IsMouseButtonDown(MouseButton button) const {
-    // UI操作のクリック抑止中は、物理的に押されていても押下として見せない
-    // （コマ送りボタンの押し続けがスクリプトのマウス押下にならないように）。
-    if (m_mouseSuppressed) {
+    // UI操作のクリック抑止中と画面固定UIの消費中は、物理的に押されて
+    // いても押下として見せない（コマ送りボタンやUIボタンの押し続けが
+    // スクリプトのマウス押下にならないように）。
+    if (m_mouseSuppressed || m_uiMouseConsumed) {
         return false;
     }
+    return m_down[MouseButtonToVirtualKey(button)];
+}
+
+bool Input::IsMouseButtonPhysicallyDown(MouseButton button) const {
     return m_down[MouseButtonToVirtualKey(button)];
 }
 

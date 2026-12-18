@@ -29,6 +29,7 @@
 #include "../Engine/Project.h"
 #include "../Engine/Scene.h"
 #include "../Engine/SceneRenderer.h"
+#include "../Engine/ScreenUi.h"
 #include "../Engine/ScriptSystem.h"
 
 namespace MuDX::Editor {
@@ -88,6 +89,7 @@ private:
         Rigidbody,
         Script,
         Prefab,
+        UiElement,
         Count,
     };
     // コンポーネント欄のヘッダーを描く。開いていて本文を描くべき場合に true を返す。
@@ -254,6 +256,9 @@ private:
     float GetEditorMouseWheel() const;
     bool IsEditorMouseDown(Platform::MouseButton button) const;
     bool IsEditorMousePressed(Platform::MouseButton button) const;
+    bool IsEditorMouseReleased(Platform::MouseButton button) const;
+    // 抑止・UI消費の影響を受けない物理的な押下状態（画面固定UIの判定用）。
+    bool IsEditorMousePhysicallyDown(Platform::MouseButton button) const;
     bool IsEditorKeyDown(Platform::Key key) const;
     // メインウィンドウがOSフォーカスを持っているか。
     bool IsMainWindowForeground() const;
@@ -300,6 +305,13 @@ private:
     void CopySelectionToEditScene();
     // マウスがViewport画像の範囲内にあるか。
     bool IsMouseInViewport() const;
+    // Play中の画面固定UI更新（ボタン判定・入力消費・クリック通知）。
+    // FrameUpdate のPlay分岐で、ピッキングより前に呼ぶ。
+    void UpdateScreenUiPlay();
+    // 編集モードでViewport上のUI要素を掴んだ場合に選択とドラッグを開始し、
+    // ドラッグ中は offset を更新する。UI要素を掴んだ（3Dピッキングを
+    // 行わない）場合は true を返す。
+    bool HandleUiElementPickingAndDrag();
 
     // アセット関連。
     std::wstring GetSceneDirectory() const;
@@ -392,6 +404,7 @@ private:
     Engine::ScriptSystem m_scriptSystem;
     Engine::ParticleSystem m_particleSystem;
     Engine::AnimationSystem m_animationSystem;
+    Engine::ScreenUiSystem m_screenUi; // 画面固定UIの実行時状態（Play中のみ更新）
     Engine::Camera m_editorCamera;
 
     bool m_initialized = false;
@@ -510,6 +523,13 @@ private:
     float m_viewportHeight = 0.0f;
     bool m_viewportHovered = false;
     bool m_viewportFocused = false; // Viewportパネルにフォーカスがあるか（Play入力転送用）
+
+    // 編集モードでのUI要素ドラッグ（Viewport上のUI要素を掴んで offset を変える）。
+    bool m_uiDragActive = false;
+    std::uint32_t m_uiDragEntityId = 0;
+    float m_uiDragStartMouseX = 0.0f; // ドラッグ開始時のViewport内マウス座標（ピクセル）
+    float m_uiDragStartMouseY = 0.0f;
+    Core::Vec2 m_uiDragStartOffset{}; // ドラッグ開始時の offset（デザインピクセル）
 
     // 2D表示モードのカメラ（XY平面の中心と平行投影の半分の高さ）。
     bool m_viewport2D = false;
