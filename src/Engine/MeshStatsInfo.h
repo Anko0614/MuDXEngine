@@ -18,6 +18,11 @@ struct MeshTextureStatsRef {
     std::uint32_t width = 0;      // 解決できた場合の寸法
     std::uint32_t height = 0;
     bool resolved = false;        // 寸法が取得できたか（読み込み失敗時は false）
+    // GPU形式（TextureFormatKind の値）とミップ数、GPUバイト数。
+    // byteSize が0の場合は寸法から推定する（フォント等の旧経路）。
+    int formatKind = 0;
+    std::uint32_t mipLevels = 1;
+    std::uint64_t byteSize = 0;
 };
 
 // メッシュ1件分の統計情報。
@@ -33,10 +38,18 @@ struct MeshStatsInfo {
 };
 
 // テクスチャの推定メモリ量（バイト）。
-// 本エンジンのテクスチャは RGBA8・ミップ1レベルで作成されるため、
-// 幅×高さ×4バイトで見積もる（GPU側のアライメント等は含まない推定値）。
+// 参照に実バイト数（圧縮後の全ミップ合計）があればそれを使い、
+// 無ければ RGBA8・ミップ1レベルとして幅×高さ×4バイトで見積もる
+// （GPU側のアライメント等は含まない推定値）。
 inline std::uint64_t EstimateTextureBytes(std::uint32_t width, std::uint32_t height) {
     return static_cast<std::uint64_t>(width) * static_cast<std::uint64_t>(height) * 4u;
+}
+
+inline std::uint64_t EstimateTextureBytes(const MeshTextureStatsRef& ref) {
+    if (ref.byteSize > 0) {
+        return ref.byteSize;
+    }
+    return EstimateTextureBytes(ref.width, ref.height);
 }
 
 } // namespace MuDX::Engine

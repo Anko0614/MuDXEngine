@@ -21,6 +21,7 @@
 #include "HelpWindow.h"
 #include "HierarchyDrag.h"
 #include "HierarchySearch.h"
+#include "ImportSettingsPanel.h"
 #include "MaterialEditing.h"
 #include "PlayEditCopy.h"
 #include "RecentItems.h"
@@ -125,6 +126,10 @@ private:
     // 保留中の作成・削除を実行する（描画中のリスト変更を避けるため）。
     void ExecutePendingHierarchyAction();
     void DrawInspectorPanel();
+    // 選択アセットのインポート設定欄をInspectorへ描く（テクスチャ/モデル時のみ）。
+    void DrawImportSettingsSection();
+    // インポート設定を保存して再インポートする。
+    void ApplyImportSettings();
 
     // 生成済みサムネイル1件（画像・フォントはTexture、モデルはレンダーターゲット）。
     struct AssetThumbnail {
@@ -729,6 +734,7 @@ private:
     std::vector<std::string> m_cachedAssetPaths; // ツリー再構築の判定用
     AssetTreeNode m_assetTree;
     std::string m_selectedAssetPath;
+    ImportSettingsPanelState m_importSettings; // 選択アセットのインポート設定編集状態
     std::string m_pendingAssetPath; // 描画後に適用するアセット（空ならなし）
     bool m_pendingAssetCreate = false; // true: エンティティ作成、false: 選択中へ適用
     AssetOperationUiState m_assetOpUi; // アセット操作ダイアログと実行要求

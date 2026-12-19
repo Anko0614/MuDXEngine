@@ -165,6 +165,14 @@ inline constexpr HelpEntry kHelpAssetsPrefabs[] = {
      "View > Asset References、またはProjectで右クリック > Show References",
      "選択中のアセットが、どのシーン・プレハブ・エンティティで使われているかを表示します。項目をクリックすると、その場所へ移動して選択できます。",
      nullptr},
+    {"インポート設定（圧縮・LOD）",
+     "Projectでテクスチャ/モデルを選択し、Inspectorの Import Settings 欄",
+     "テクスチャの圧縮形式（BC7/BC5等）・最大サイズ・色空間・ミップ生成と、モデルのLOD生成を設定できます。設定はアセット名+.meta.json に保存され、変換結果は .mudx/import/ にキャッシュされます。Apply & Reimport で反映され、Build Gameでは変換済みデータが同梱されます。",
+     nullptr},
+    {"LOD（距離で形状を軽くする）",
+     "モデルの Import Settings で生成。Mesh Renderer 欄の LOD Bias / Forced LOD で調整",
+     "遠くのモデルは三角形を減らした形状（LOD1/LOD2）で描かれ、描画負荷を下げます。LOD Biasを上げると遠くまで細かい形状で描きます。影は常に元の形状（LOD0）で描かれます。",
+     nullptr},
 };
 
 inline constexpr HelpEntry kHelpPlayDebug[] = {

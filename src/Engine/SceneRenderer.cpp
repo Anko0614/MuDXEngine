@@ -68,7 +68,7 @@ cbuffer Scene : register(b0)
     float2 skinningPadding;
     float4 cameraPosition; // xyz: カメラのワールド位置
     float4 materialParams; // x: 粗さ、y: 金属感、z: 法線マップの強さ、w: 法線マップ有効
-    float4 ambientParams;  // x: 半球環境光の強さ、y: リムライトの強さ、z: AOの強さ
+    float4 ambientParams;  // x: 半球環境光の強さ、y: リムライトの強さ、z: AOの強さ、w: 法線がBC5（Z再構成）
     float4 morphWeights[128];
     float4 postParams; // x: HDR出力（1でリニア色のまま出す）
     float4 iblParams;  // x: IBL有効、y: IBLの強さ、z: 鏡面用マップの最大ミップ
@@ -458,6 +458,10 @@ float4 PSMain(VSOutput input, bool isFrontFace : SV_IsFrontFace) : SV_TARGET
         float3 tangent = normalize(input.tangent.xyz - normal * dot(normal, input.tangent.xyz));
         float3 bitangent = cross(normal, tangent) * input.tangent.w;
         float3 tsNormal = normalTexture.Sample(meshSampler, input.uv).xyz * 2.0f - 1.0f;
+        if (ambientParams.w > 0.5f) {
+            // BC5法線はXYだけを持つため、Z成分を再構成する。
+            tsNormal.z = sqrt(saturate(1.0f - dot(tsNormal.xy, tsNormal.xy)));
+        }
         tsNormal.xy *= materialParams.z;
         normal = normalize(tangent * tsNormal.x + bitangent * tsNormal.y + normal * tsNormal.z);
     }
@@ -1430,9 +1434,182 @@ struct SavedRenderState {
 
 } // namespace
 
+SceneRenderer::~SceneRenderer() {
+    {
+        std::lock_guard<std::mutex> lock(m_lodMutex);
+        m_lodThreadStop = true;
+    }
+    m_lodCondition.notify_all();
+    if (m_lodThread.joinable()) {
+        m_lodThread.join();
+    }
+}
+
+void SceneRenderer::RequestLodGeneration(const std::string& relativePath,
+                                         std::vector<ModelVertex> vertices,
+                                         std::vector<std::uint32_t> indices,
+                                         std::vector<ModelSubMesh> subMeshes,
+                                         ModelSkeleton skeleton,
+                                         std::vector<char> morphReferenced,
+                                         const ModelImportSettings& settings,
+                                         std::uint64_t contentHash,
+                                         std::uint64_t fingerprint) {
+    LodJob job;
+    job.path = relativePath;
+    job.vertices = std::move(vertices);
+    job.indices = std::move(indices);
+    job.subMeshes = std::move(subMeshes);
+    job.skeleton = std::move(skeleton);
+    job.morphReferenced = std::move(morphReferenced);
+    job.settings = settings;
+    job.contentHash = contentHash;
+    job.fingerprint = fingerprint;
+    {
+        std::lock_guard<std::mutex> lock(m_lodMutex);
+        job.generation = ++m_lodGenerationByPath[relativePath];
+        m_lodJobs.push_back(std::move(job));
+        if (!m_lodThreadStarted) {
+            m_lodThreadStarted = true;
+            m_lodThread = std::thread(&SceneRenderer::LodWorkerLoop, this);
+        }
+    }
+    m_lodCondition.notify_one();
+}
+
+void SceneRenderer::LodWorkerLoop() {
+    for (;;) {
+        LodJob job;
+        {
+            std::unique_lock<std::mutex> lock(m_lodMutex);
+            m_lodCondition.wait(lock, [this] {
+                return m_lodThreadStop || !m_lodJobs.empty();
+            });
+            if (m_lodThreadStop) {
+                return;
+            }
+            job = std::move(m_lodJobs.front());
+            m_lodJobs.pop_front();
+        }
+        LodResult result;
+        result.path = job.path;
+        result.generation = job.generation;
+        try {
+            result.lods = GenerateMeshLods(job.vertices, job.indices, job.subMeshes,
+                                           job.settings, job.morphReferenced);
+            // クック済みモデルを書き出す（次回から高速読み込み）。
+            if (m_lodCacheWriteEnabled && !result.lods.empty()) {
+                CookedModelData cooked;
+                cooked.vertices = job.vertices;
+                cooked.indices = job.indices;
+                cooked.subMeshes = job.subMeshes;
+                cooked.skeleton = job.skeleton;
+                cooked.lods = result.lods;
+                const std::vector<std::uint8_t> bytes =
+                    SerializeCookedModel(cooked, job.contentHash, job.fingerprint);
+                if (!bytes.empty()) {
+                    WriteFileBytesAtomically(
+                        ModelCacheFilePath(m_assetBaseDirectory, job.path, job.contentHash,
+                                           job.fingerprint),
+                        bytes);
+                }
+            }
+        } catch (const std::exception&) {
+            result.lods.clear(); // 生成失敗時はLOD0のみで描く
+        }
+        {
+            std::lock_guard<std::mutex> lock(m_lodMutex);
+            m_lodResults.push_back(std::move(result));
+        }
+    }
+}
+
+int SceneRenderer::UploadLodLevels(Mesh& mesh, const std::vector<LodMeshData>& lods) {
+    int uploaded = 0;
+    for (const LodMeshData& lod : lods) {
+        if (!lod.IsValid()) {
+            break;
+        }
+        // サブメッシュ範囲は本体と同数であること（生成側の前提）。
+        if (!mesh.subMeshes.empty() &&
+            lod.subMeshOffsets.size() != mesh.subMeshes.size()) {
+            break;
+        }
+        Mesh::LodLevel level;
+        if (!level.indexBuffer.Create(m_graphics->GetDevice(), lod.indices.data(),
+                                      static_cast<std::uint32_t>(lod.indices.size()))) {
+            break;
+        }
+        level.subMeshOffsets = lod.subMeshOffsets;
+        level.subMeshCounts = lod.subMeshCounts;
+        level.triangleCount = lod.triangleCount;
+        mesh.lodLevels.push_back(std::move(level));
+        ++uploaded;
+    }
+    return uploaded;
+}
+
+void SceneRenderer::ProcessLodResults() {
+    std::deque<LodResult> results;
+    {
+        std::lock_guard<std::mutex> lock(m_lodMutex);
+        results.swap(m_lodResults);
+    }
+    for (LodResult& result : results) {
+        const auto generationIt = m_lodGenerationByPath.find(result.path);
+        if (generationIt == m_lodGenerationByPath.end() ||
+            generationIt->second != result.generation) {
+            continue; // ForgetAsset等で古くなった結果は捨てる
+        }
+        const auto meshIt = m_modelCache.find(result.path);
+        if (meshIt == m_modelCache.end()) {
+            continue;
+        }
+        if (UploadLodLevels(meshIt->second, result.lods) > 0) {
+            Core::LogInfo("LOD generated: " + result.path);
+        }
+    }
+}
+
+int SceneRenderer::SelectEntityLod(const Entity& entity, const Mesh& mesh,
+                                   const Core::Mat4& world,
+                                   const Core::Mat4& projection) {
+    const int available = mesh.AvailableLodLevels();
+    if (available <= 1 || !entity.meshRenderer) {
+        return 0;
+    }
+    // ワールド空間のバウンディング球（中心と最大スケール）。
+    const Core::Vec3 center = Core::Mat4TransformPoint(world, mesh.boundsCenter);
+    const float scaleX = Core::Vec3{world.m[0][0], world.m[0][1], world.m[0][2]}.Length();
+    const float scaleY = Core::Vec3{world.m[1][0], world.m[1][1], world.m[1][2]}.Length();
+    const float scaleZ = Core::Vec3{world.m[2][0], world.m[2][1], world.m[2][2]}.Length();
+    const float worldRadius =
+        mesh.boundsRadius * std::max(scaleX, std::max(scaleY, scaleZ));
+    const float distance = (center - m_cameraPosition).Length();
+    const bool perspective = projection.m[3][3] == 0.0f;
+    const float fraction =
+        ComputeScreenFraction(worldRadius, distance, projection.m[1][1], perspective);
+    const int current = m_lodStateByEntity[entity.id];
+    const int selected = SelectLodLevel(fraction, current, entity.meshRenderer->lodBias,
+                                        entity.meshRenderer->forcedLod, available);
+    m_lodStateByEntity[entity.id] = selected;
+    return selected;
+}
+
 bool SceneRenderer::Initialize(Graphics::GraphicsDevice& graphics) {
     m_graphics = &graphics;
     ID3D11Device* device = graphics.GetDevice();
+
+    // BC圧縮形式のGPU対応を調べる（使えない形式はインポート側で下位形式へ落とす）。
+    m_formatSupport.bc7 =
+        Graphics::IsDxgiTextureFormatSupported(device, DXGI_FORMAT_BC7_UNORM);
+    m_formatSupport.bc5 =
+        Graphics::IsDxgiTextureFormatSupported(device, DXGI_FORMAT_BC5_UNORM);
+    m_formatSupport.bc4 =
+        Graphics::IsDxgiTextureFormatSupported(device, DXGI_FORMAT_BC4_UNORM);
+    m_formatSupport.bc3 =
+        Graphics::IsDxgiTextureFormatSupported(device, DXGI_FORMAT_BC3_UNORM);
+    m_formatSupport.bc1 =
+        Graphics::IsDxgiTextureFormatSupported(device, DXGI_FORMAT_BC1_UNORM);
 
     const D3D11_INPUT_ELEMENT_DESC layout[] = {
         {"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0},
@@ -2690,10 +2867,21 @@ void SceneRenderer::DrawSelectionOutline(const std::vector<RenderItem*>& items,
         constants.world = item->world;
         constants.mvp = Core::Mat4Multiply(item->world, viewProjection);
         BindSkinning(mesh, item->hasSkinning ? &item->skinning : nullptr, constants);
+        // 輪郭は本体と同じLODで描く（シルエットを一致させる）。
+        const Mesh::LodLevel* lod =
+            (item->lodLevel > 0 &&
+             item->lodLevel <= static_cast<int>(mesh.lodLevels.size()))
+                ? &mesh.lodLevels[static_cast<std::size_t>(item->lodLevel - 1)]
+                : nullptr;
         mesh.vertexBuffer.Bind(context);
-        mesh.indexBuffer.Bind(context);
+        if (lod != nullptr) {
+            lod->indexBuffer.Bind(context);
+        } else {
+            mesh.indexBuffer.Bind(context);
+        }
         if (item->useSubMeshTextures && !mesh.subMeshes.empty()) {
-            for (Mesh::SubMesh& subMesh : mesh.subMeshes) {
+            for (std::size_t subIndex = 0; subIndex < mesh.subMeshes.size(); ++subIndex) {
+                Mesh::SubMesh& subMesh = mesh.subMeshes[subIndex];
                 Graphics::Texture* subTexture = item->texture;
                 if (subMesh.hasEmbeddedTexture) {
                     subTexture = &subMesh.embeddedTexture;
@@ -2717,8 +2905,14 @@ void SceneRenderer::DrawSelectionOutline(const std::vector<RenderItem*>& items,
                 }
                 context->OMSetBlendState(blendState, nullptr, 0xFFFFFFFF);
                 m_constantBuffer.Update(context, &constants, sizeof(constants));
-                context->DrawIndexed(subMesh.indexCount, subMesh.indexOffset, 0);
-                CountDrawCall(DrawCallKind::Outline);
+                const std::uint32_t drawCount =
+                    lod != nullptr ? lod->subMeshCounts[subIndex] : subMesh.indexCount;
+                const std::uint32_t drawOffset =
+                    lod != nullptr ? lod->subMeshOffsets[subIndex] : subMesh.indexOffset;
+                if (drawCount > 0) {
+                    context->DrawIndexed(drawCount, drawOffset, 0);
+                    CountDrawCall(DrawCallKind::Outline);
+                }
             }
         } else {
             ID3D11ShaderResourceView* view = item->texture->GetView();
@@ -2727,7 +2921,9 @@ void SceneRenderer::DrawSelectionOutline(const std::vector<RenderItem*>& items,
             context->OMSetBlendState(maskPass ? m_noColorBlendState.Get() : nullptr, nullptr,
                                      0xFFFFFFFF);
             m_constantBuffer.Update(context, &constants, sizeof(constants));
-            context->DrawIndexed(mesh.indexBuffer.GetCount(), 0, 0);
+            context->DrawIndexed(lod != nullptr ? lod->indexBuffer.GetCount()
+                                                : mesh.indexBuffer.GetCount(),
+                                 0, 0);
             CountDrawCall(DrawCallKind::Outline);
         }
     };
@@ -2770,7 +2966,7 @@ void SceneRenderer::DrawMesh(Mesh& mesh, const Core::Mat4& world, const Core::Ma
                              D3D11_PRIMITIVE_TOPOLOGY topology, bool useSubMeshTextures,
                              bool transparentPass, const SkinningData* skinning,
                              bool receiveShadow, const MeshMaterialParams& material,
-                             DrawCallKind drawCallKind) {
+                             DrawCallKind drawCallKind, int lodLevel) {
     ID3D11DeviceContext* context = m_graphics->GetContext();
 
     SceneConstants constants;
@@ -2855,41 +3051,53 @@ void SceneRenderer::DrawMesh(Mesh& mesh, const Core::Mat4& world, const Core::Ma
     // マテリアル用テクスチャ（法線・粗さ・金属感・AO・発光）をバインドする。
     // スロットごとに上書き指定があればそれを使い、無ければサブメッシュ側、
     // それも無ければ平坦な法線・白テクスチャを使い値だけで質感が決まる。
+    // 法線テクスチャがBC5形式か（シェーダでZ成分を再構成するために使う）。
+    bool normalIsBc5 = false;
     const auto bindMaterialTextures = [this, context, &normalOverridePath,
                                        &roughnessOverridePath, &metallicOverridePath,
-                                       &ambientOcclusionOverridePath](Mesh::SubMesh* subMesh) {
+                                       &ambientOcclusionOverridePath,
+                                       &normalIsBc5](Mesh::SubMesh* subMesh) {
         ID3D11ShaderResourceView* normalView = m_flatNormalTexture.GetView();
         ID3D11ShaderResourceView* roughnessView = m_whiteTexture.GetView();
         ID3D11ShaderResourceView* metallicView = m_whiteTexture.GetView();
         ID3D11ShaderResourceView* ambientOcclusionView = m_whiteTexture.GetView();
         ID3D11ShaderResourceView* emissiveView = m_whiteTexture.GetView();
+        normalIsBc5 = false;
+        const auto setNormal = [&normalView, &normalIsBc5](Graphics::Texture& texture) {
+            normalView = texture.GetView();
+            normalIsBc5 = texture.GetDxgiFormat() == DXGI_FORMAT_BC5_UNORM;
+        };
         if (!normalOverridePath.empty()) {
-            normalView = GetTexture(normalOverridePath).GetView();
+            setNormal(GetTexture(normalOverridePath, TextureUsage::Normal));
         } else if (subMesh != nullptr && subMesh->hasEmbeddedNormalTexture) {
-            normalView = subMesh->embeddedNormalTexture.GetView();
+            setNormal(subMesh->embeddedNormalTexture);
         } else if (subMesh != nullptr && !subMesh->normalTexturePath.empty()) {
-            normalView = GetTexture(subMesh->normalTexturePath).GetView();
+            setNormal(GetTexture(subMesh->normalTexturePath, TextureUsage::Normal));
         }
         if (!roughnessOverridePath.empty()) {
-            roughnessView = GetTexture(roughnessOverridePath).GetView();
+            roughnessView = GetTexture(roughnessOverridePath, TextureUsage::Data).GetView();
         } else if (subMesh != nullptr && subMesh->hasEmbeddedRoughnessTexture) {
             roughnessView = subMesh->embeddedRoughnessTexture.GetView();
         } else if (subMesh != nullptr && !subMesh->roughnessTexturePath.empty()) {
-            roughnessView = GetTexture(subMesh->roughnessTexturePath).GetView();
+            roughnessView =
+                GetTexture(subMesh->roughnessTexturePath, TextureUsage::Data).GetView();
         }
         if (!metallicOverridePath.empty()) {
-            metallicView = GetTexture(metallicOverridePath).GetView();
+            metallicView = GetTexture(metallicOverridePath, TextureUsage::Data).GetView();
         } else if (subMesh != nullptr && subMesh->hasEmbeddedMetallicTexture) {
             metallicView = subMesh->embeddedMetallicTexture.GetView();
         } else if (subMesh != nullptr && !subMesh->metallicTexturePath.empty()) {
-            metallicView = GetTexture(subMesh->metallicTexturePath).GetView();
+            metallicView =
+                GetTexture(subMesh->metallicTexturePath, TextureUsage::Data).GetView();
         }
         if (!ambientOcclusionOverridePath.empty()) {
-            ambientOcclusionView = GetTexture(ambientOcclusionOverridePath).GetView();
+            ambientOcclusionView =
+                GetTexture(ambientOcclusionOverridePath, TextureUsage::Data).GetView();
         } else if (subMesh != nullptr && subMesh->hasEmbeddedAmbientOcclusionTexture) {
             ambientOcclusionView = subMesh->embeddedAmbientOcclusionTexture.GetView();
         } else if (subMesh != nullptr && !subMesh->ambientOcclusionTexturePath.empty()) {
-            ambientOcclusionView = GetTexture(subMesh->ambientOcclusionTexturePath).GetView();
+            ambientOcclusionView =
+                GetTexture(subMesh->ambientOcclusionTexturePath, TextureUsage::Data).GetView();
         }
         if (subMesh != nullptr) {
             if (subMesh->hasEmbeddedEmissiveTexture) {
@@ -2956,8 +3164,17 @@ void SceneRenderer::DrawMesh(Mesh& mesh, const Core::Mat4& world, const Core::Ma
                            hasNormalMap ? 1.0f : 0.0f};
     };
 
+    // LOD段のインデックスバッファを選ぶ（範囲外はLOD0）。
+    const Mesh::LodLevel* lod =
+        (lodLevel > 0 && lodLevel <= static_cast<int>(mesh.lodLevels.size()))
+            ? &mesh.lodLevels[static_cast<std::size_t>(lodLevel - 1)]
+            : nullptr;
     mesh.vertexBuffer.Bind(context);
-    mesh.indexBuffer.Bind(context);
+    if (lod != nullptr) {
+        lod->indexBuffer.Bind(context);
+    } else {
+        mesh.indexBuffer.Bind(context);
+    }
     context->IASetPrimitiveTopology(topology);
     if (useSubMeshTextures && !mesh.subMeshes.empty()) {
         // 呼び出し側が設定したブレンドステート（半透明パスの合成など）を
@@ -2968,7 +3185,8 @@ void SceneRenderer::DrawMesh(Mesh& mesh, const Core::Mat4& world, const Core::Ma
         context->OMGetBlendState(savedBlendState.GetAddressOf(), savedBlendFactor,
                                  &savedSampleMask);
         // サブメッシュごとにテクスチャを切り替えて描く。
-        for (Mesh::SubMesh& subMesh : mesh.subMeshes) {
+        for (std::size_t subIndex = 0; subIndex < mesh.subMeshes.size(); ++subIndex) {
+            Mesh::SubMesh& subMesh = mesh.subMeshes[subIndex];
             const int alphaMode = SubMeshAlphaMode(subMesh, texture);
             const bool isTransparent = alphaMode == 2;
             if (isTransparent != transparentPass) {
@@ -2986,6 +3204,7 @@ void SceneRenderer::DrawMesh(Mesh& mesh, const Core::Mat4& world, const Core::Ma
             float aoStrength = 1.0f;
             constants.materialParams = materialParamsOf(&subMesh, aoStrength);
             constants.ambientParams.b = aoStrength;
+            constants.ambientParams.a = normalIsBc5 ? 1.0f : 0.0f;
             constants.emissiveParams = emissiveParamsOf(&subMesh);
             // 切り抜きはMSAA有効時のみAlphaToCoverage、無効時はdiscard。
             // 半透明はブレンド（呼び出し側の設定をそのまま使う）。どちらも両面描画する。
@@ -2997,8 +3216,15 @@ void SceneRenderer::DrawMesh(Mesh& mesh, const Core::Mat4& world, const Core::Ma
             if (useAlphaToCoverage) {
                 context->OMSetBlendState(m_alphaToCoverageBlendState.Get(), nullptr, 0xFFFFFFFF);
             }
-            context->DrawIndexed(subMesh.indexCount, subMesh.indexOffset, 0);
-            CountDrawCall(drawCallKind);
+            // LOD使用時は段ごとのサブメッシュ範囲で描く。
+            const std::uint32_t drawCount =
+                lod != nullptr ? lod->subMeshCounts[subIndex] : subMesh.indexCount;
+            const std::uint32_t drawOffset =
+                lod != nullptr ? lod->subMeshOffsets[subIndex] : subMesh.indexOffset;
+            if (drawCount > 0) {
+                context->DrawIndexed(drawCount, drawOffset, 0);
+                CountDrawCall(drawCallKind);
+            }
             if (useAlphaToCoverage) {
                 context->OMSetBlendState(savedBlendState.Get(), savedBlendFactor,
                                          savedSampleMask);
@@ -3017,11 +3243,14 @@ void SceneRenderer::DrawMesh(Mesh& mesh, const Core::Mat4& world, const Core::Ma
     float aoStrength = 1.0f;
     constants.materialParams = materialParamsOf(nullptr, aoStrength);
     constants.ambientParams.b = aoStrength;
+    constants.ambientParams.a = normalIsBc5 ? 1.0f : 0.0f;
     constants.emissiveParams = emissiveParamsOf(nullptr);
     m_constantBuffer.Update(context, &constants, sizeof(constants));
     ID3D11ShaderResourceView* view = texture.GetView();
     context->PSSetShaderResources(0, 1, &view);
-    context->DrawIndexed(mesh.indexBuffer.GetCount(), 0, 0);
+    context->DrawIndexed(lod != nullptr ? lod->indexBuffer.GetCount()
+                                        : mesh.indexBuffer.GetCount(),
+                         0, 0);
     CountDrawCall(drawCallKind);
 }
 
@@ -3106,7 +3335,7 @@ void SceneRenderer::DrawSprites(const Scene& scene, const Core::Mat4& view,
                 Core::Mat4Scaling(sprite.size.x, sprite.size.y, 1.0f), draw.world);
             Graphics::Texture& texture = sprite.texturePath.empty()
                                              ? m_whiteTexture
-                                             : GetTexture(sprite.texturePath);
+                                             : GetTexture(sprite.texturePath, TextureUsage::Sprite);
             drawQuad(model, viewProjection, sprite.color, sprite.flipX ? -1.0f : 1.0f,
                      sprite.flipY ? -1.0f : 1.0f, sprite.flipX ? 1.0f : 0.0f,
                      sprite.flipY ? 1.0f : 0.0f, texture.GetView());
@@ -3253,7 +3482,7 @@ void SceneRenderer::DrawParticles(const Scene& scene, const ParticleSystem& part
         m_spriteConstantBuffer.Update(context, &constants, sizeof(constants));
         Graphics::Texture& texture = emitter.texturePath.empty()
                                          ? m_particleTexture
-                                         : GetTexture(emitter.texturePath);
+                                         : GetTexture(emitter.texturePath, TextureUsage::Sprite);
         ID3D11ShaderResourceView* view2 = texture.GetView();
         context->PSSetShaderResources(0, 1, &view2);
         m_particleVertexBuffer.Update(context, vertices.data(),
@@ -3898,7 +4127,7 @@ void SceneRenderer::DrawScreenUi(const Scene& scene, const ScreenUiSystem* scree
         }
         Graphics::Texture& texture = element.texturePath.empty()
                                          ? m_whiteTexture
-                                         : GetTexture(element.texturePath);
+                                         : GetTexture(element.texturePath, TextureUsage::Sprite);
         Core::Color tint = element.color;
         if (element.kind == UiElementKind::Button) {
             if (!element.interactable) {
@@ -4010,6 +4239,8 @@ void SceneRenderer::Render(const Scene& scene, const Core::Mat4& view,
 
     // 非同期読み込みが完了したテクスチャを描画前に反映する。
     ProcessCompletedTextureLoads();
+    // 完了したLOD生成を描画前に反映する。
+    ProcessLodResults();
     // マテリアルファイルの外部編集を描画前に反映する。
     RefreshMaterialCache();
 
@@ -4137,6 +4368,10 @@ void SceneRenderer::Render(const Scene& scene, const Core::Mat4& view,
         item.material.emissiveTexturePath = renderer.emissiveTexturePath;
         item.hasSkinning = PrepareSkinning(entity, *item.mesh, item.world, animation,
                                            item.skinning, &scene);
+        // LOD段を決める（カスタムモデルのみ。影はLOD0固定、輪郭は本体と同じ段）。
+        if (entity.meshRenderer->mesh == MeshType::Custom) {
+            item.lodLevel = SelectEntityLod(entity, *item.mesh, item.world, projection);
+        }
         renderItems.push_back(std::move(item));
     }
 
@@ -4300,7 +4535,8 @@ void SceneRenderer::Render(const Scene& scene, const Core::Mat4& view,
         DrawMesh(*item.mesh, item.world, viewProjection, *item.texture, item.tint,
                  item.uvRepeat, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
                  item.useSubMeshTextures, false,
-                 item.hasSkinning ? &item.skinning : nullptr, true, item.material);
+                 item.hasSkinning ? &item.skinning : nullptr, true, item.material,
+                 DrawCallKind::Main, item.lodLevel);
         if (item.hasTransparentSubMesh) {
             transparentItems.push_back(&item);
         }
@@ -4330,7 +4566,8 @@ void SceneRenderer::Render(const Scene& scene, const Core::Mat4& view,
             DrawMesh(*item->mesh, item->world, viewProjection, *item->texture, item->tint,
                      item->uvRepeat, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
                      item->useSubMeshTextures, true,
-                     item->hasSkinning ? &item->skinning : nullptr, true, item->material);
+                     item->hasSkinning ? &item->skinning : nullptr, true, item->material,
+                     DrawCallKind::Main, item->lodLevel);
         }
         context->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
         context->OMSetDepthStencilState(nullptr, 0);
@@ -4604,25 +4841,31 @@ void SceneRenderer::CountDrawCall(DrawCallKind kind) {
     }
 }
 
-bool SceneRenderer::GetTextureStatsInfo(const std::string& relativePath, bool modelTexture,
+bool SceneRenderer::GetTextureStatsInfo(const std::string& relativePath, TextureUsage usage,
                                         MeshTextureStatsRef& out) {
     if (relativePath.empty()) {
         return false;
     }
-    // 非同期読み込みを依頼し、完了していれば実寸法を返す。読み込み中は
-    // resolved=true のまま寸法0とし、完了後の再計算（世代番号の変化）で
-    // 実寸法に更新される。
+    // 非同期読み込みを依頼し、完了していれば実寸法と実バイト数を返す。
+    // 読み込み中は resolved=true のまま寸法0とし、完了後の再計算
+    // （世代番号の変化）で実値に更新される。
+    const bool modelTexture = usage == TextureUsage::Color;
     if (modelTexture) {
         GetModelTexture(relativePath);
     } else {
-        GetTexture(relativePath);
+        GetTexture(relativePath, usage);
     }
-    out.key = (modelTexture ? "model:" : "linear:") + relativePath;
-    out.resolved = m_failedAssets.count(relativePath) == 0;
-    const auto& cache = modelTexture ? m_modelTextureCache : m_textureCache;
-    const auto it = cache.find(relativePath);
-    out.width = it != cache.end() ? it->second.GetWidth() : 0;
-    out.height = it != cache.end() ? it->second.GetHeight() : 0;
+    const TextureProcessOptions options =
+        OptionsForTexture(relativePath, usage, modelTexture);
+    const std::string key = ImportedTextureKey(relativePath, options);
+    out.key = key;
+    out.formatKind = static_cast<int>(options.format);
+    out.resolved = m_failedTextureKeys.count(key) == 0;
+    const auto it = m_importedTextures.find(key);
+    out.width = it != m_importedTextures.end() ? it->second.GetWidth() : 0;
+    out.height = it != m_importedTextures.end() ? it->second.GetHeight() : 0;
+    out.mipLevels = it != m_importedTextures.end() ? it->second.GetMipLevels() : 1;
+    out.byteSize = it != m_importedTextures.end() ? it->second.GetByteSize() : 0;
     return true;
 }
 
@@ -4697,9 +4940,9 @@ bool SceneRenderer::GetMeshStatsInfo(const Entity& entity, MeshStatsInfo& out) {
 
     // テクスチャは描画時と同じ解決方法で集める。
     out.textures.clear();
-    const auto addPathTexture = [this, &out](const std::string& path, bool modelTexture) {
+    const auto addPathTexture = [this, &out](const std::string& path, TextureUsage usage) {
         MeshTextureStatsRef ref;
-        if (GetTextureStatsInfo(path, modelTexture, ref)) {
+        if (GetTextureStatsInfo(path, usage, ref)) {
             out.textures.push_back(ref);
         }
     };
@@ -4725,7 +4968,7 @@ bool SceneRenderer::GetMeshStatsInfo(const Entity& entity, MeshStatsInfo& out) {
                                  : renderer.emissiveTexturePath;
     // エンティティ側の発光テクスチャ（描画では常にバインドされる）。
     if (!emissiveTexturePath.empty()) {
-        addPathTexture(emissiveTexturePath, true);
+        addPathTexture(emissiveTexturePath, TextureUsage::Color);
     }
     const bool baseOverridden =
         materialAsset != nullptr ? !materialAsset->baseColorTexturePath.empty()
@@ -4734,27 +4977,29 @@ bool SceneRenderer::GetMeshStatsInfo(const Entity& entity, MeshStatsInfo& out) {
         // 基本色テクスチャの上書き時は単一描画となり、PBRスロットは
         // 上書き指定だけが使われる（サブメッシュ側は使われない）。
         if (materialAsset != nullptr) {
-            addPathTexture(materialAsset->baseColorTexturePath, true);
+            addPathTexture(materialAsset->baseColorTexturePath, TextureUsage::Color);
         } else if (renderer.checkerTexture) {
             MeshTextureStatsRef ref;
             ref.key = "builtin:checker";
             ref.width = m_checkerTexture.GetWidth();
             ref.height = m_checkerTexture.GetHeight();
             ref.resolved = true;
+            ref.byteSize = m_checkerTexture.GetByteSize();
             out.textures.push_back(ref);
         } else {
-            addPathTexture(renderer.texturePath, true);
+            addPathTexture(renderer.texturePath, TextureUsage::Color);
         }
-        addPathTexture(normalOverridePath, false);
-        addPathTexture(roughnessOverridePath, false);
-        addPathTexture(metallicOverridePath, false);
-        addPathTexture(ambientOcclusionOverridePath, false);
+        addPathTexture(normalOverridePath, TextureUsage::Normal);
+        addPathTexture(roughnessOverridePath, TextureUsage::Data);
+        addPathTexture(metallicOverridePath, TextureUsage::Data);
+        addPathTexture(ambientOcclusionOverridePath, TextureUsage::Data);
         return true;
     }
     // テクスチャ未指定時はサブメッシュごとのテクスチャを使う。
     // PBRスロットは上書き指定があればそちらを数える。
     const auto addSubTexture = [this, &out, &renderer](
-                                   const std::string& path, bool embedded, bool modelTexture,
+                                   const std::string& path, bool embedded,
+                                   TextureUsage usage,
                                    const Graphics::Texture& embeddedTexture,
                                    std::size_t subMeshIndex, const char* slot) {
         MeshTextureStatsRef ref;
@@ -4764,43 +5009,47 @@ bool SceneRenderer::GetMeshStatsInfo(const Entity& entity, MeshStatsInfo& out) {
             ref.width = embeddedTexture.GetWidth();
             ref.height = embeddedTexture.GetHeight();
             ref.resolved = true;
+            ref.mipLevels = embeddedTexture.GetMipLevels();
+            ref.byteSize = embeddedTexture.GetByteSize();
             out.textures.push_back(ref);
             return;
         }
-        if (GetTextureStatsInfo(path, modelTexture, ref)) {
+        if (GetTextureStatsInfo(path, usage, ref)) {
             out.textures.push_back(ref);
         }
     };
     const auto addSlotTexture = [&addPathTexture, &addSubTexture](
                                     const std::string& overridePath, const std::string& path,
                                     bool embedded, const Graphics::Texture& embeddedTexture,
-                                    std::size_t subMeshIndex, const char* slot) {
+                                    std::size_t subMeshIndex, const char* slot,
+                                    TextureUsage usage) {
         if (!overridePath.empty()) {
-            addPathTexture(overridePath, false);
+            addPathTexture(overridePath, usage);
             return;
         }
-        addSubTexture(path, embedded, false, embeddedTexture, subMeshIndex, slot);
+        addSubTexture(path, embedded, usage, embeddedTexture, subMeshIndex, slot);
     };
     for (std::size_t i = 0; i < mesh->subMeshes.size(); ++i) {
         const Mesh::SubMesh& subMesh = mesh->subMeshes[i];
-        addSubTexture(subMesh.texturePath, subMesh.hasEmbeddedTexture, true,
+        addSubTexture(subMesh.texturePath, subMesh.hasEmbeddedTexture, TextureUsage::Color,
                       subMesh.embeddedTexture, i, "diffuse");
         addSlotTexture(normalOverridePath, subMesh.normalTexturePath,
                        subMesh.hasEmbeddedNormalTexture, subMesh.embeddedNormalTexture, i,
-                       "normal");
+                       "normal", TextureUsage::Normal);
         addSlotTexture(roughnessOverridePath, subMesh.roughnessTexturePath,
                        subMesh.hasEmbeddedRoughnessTexture, subMesh.embeddedRoughnessTexture,
-                       i, "roughness");
+                       i, "roughness", TextureUsage::Data);
         addSlotTexture(metallicOverridePath, subMesh.metallicTexturePath,
                        subMesh.hasEmbeddedMetallicTexture, subMesh.embeddedMetallicTexture, i,
-                       "metallic");
+                       "metallic", TextureUsage::Data);
         addSlotTexture(ambientOcclusionOverridePath, subMesh.ambientOcclusionTexturePath,
                        subMesh.hasEmbeddedAmbientOcclusionTexture,
-                       subMesh.embeddedAmbientOcclusionTexture, i, "ambientOcclusion");
+                       subMesh.embeddedAmbientOcclusionTexture, i, "ambientOcclusion",
+                       TextureUsage::Data);
         // モデル側の発光テクスチャ（強さがある場合だけ描画で使われる）。
         if (subMesh.emissiveIntensity > 0.0f) {
             addSubTexture(subMesh.emissiveTexturePath, subMesh.hasEmbeddedEmissiveTexture,
-                          true, subMesh.embeddedEmissiveTexture, i, "emissive");
+                          TextureUsage::Color, subMesh.embeddedEmissiveTexture, i, "emissive");
         }
     }
     return true;
@@ -4833,79 +5082,109 @@ SceneRenderer::FontEntry& SceneRenderer::GetFont(const std::string& relativePath
     return entry;
 }
 
-// テクスチャの非同期読み込みキー（用途ごとにキャッシュと色空間が違うため分ける）。
 namespace {
-std::string TextureLoadKey(const std::string& relativePath, bool srgb) {
-    return (srgb ? "model:" : "linear:") + relativePath;
+
+// 処理済みテクスチャの形式をDXGI形式へ対応付ける。
+DXGI_FORMAT DxgiFormatOf(const ProcessedTexture& texture) {
+    switch (texture.format) {
+    case TextureFormatKind::Bc1:
+        return texture.srgb ? DXGI_FORMAT_BC1_UNORM_SRGB : DXGI_FORMAT_BC1_UNORM;
+    case TextureFormatKind::Bc3:
+        return texture.srgb ? DXGI_FORMAT_BC3_UNORM_SRGB : DXGI_FORMAT_BC3_UNORM;
+    case TextureFormatKind::Bc4:
+        return DXGI_FORMAT_BC4_UNORM;
+    case TextureFormatKind::Bc5:
+        return DXGI_FORMAT_BC5_UNORM;
+    case TextureFormatKind::Bc7:
+        return texture.srgb ? DXGI_FORMAT_BC7_UNORM_SRGB : DXGI_FORMAT_BC7_UNORM;
+    case TextureFormatKind::Rgba8:
+        return texture.srgb ? DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+                            : DXGI_FORMAT_R8G8B8A8_UNORM;
+    }
+    return DXGI_FORMAT_R8G8B8A8_UNORM;
 }
+
+// キャッシュキーからパス部分を取り出す（区切りは '\x1f'）。
+std::string PathFromImportedKey(const std::string& key) {
+    const std::size_t separator = key.find('\x1f');
+    return separator == std::string::npos ? key : key.substr(0, separator);
+}
+
 } // namespace
 
+TextureProcessOptions SceneRenderer::OptionsForTexture(const std::string& relativePath,
+                                                       TextureUsage usage,
+                                                       bool defaultSrgb) {
+    const auto it = m_importSettingsCache.find(relativePath);
+    TextureImportSettings settings;
+    if (it != m_importSettingsCache.end()) {
+        settings = it->second;
+    } else {
+        settings = LoadTextureImportSettings(m_assetBaseDirectory, relativePath);
+        m_importSettingsCache.emplace(relativePath, settings);
+    }
+    return ResolveTextureProcessOptions(settings, usage, defaultSrgb, m_formatSupport);
+}
+
+std::string SceneRenderer::ImportedTextureKey(const std::string& relativePath,
+                                              const TextureProcessOptions& options) {
+    return relativePath + '\x1f' +
+           std::to_string(TextureSettingsFingerprint(options));
+}
+
+bool SceneRenderer::UploadImportedTexture(const std::string& key,
+                                          const std::string& relativePath,
+                                          ProcessedTexture&& processed) {
+    Graphics::Texture texture;
+    if (!texture.CreateFromMipData(m_graphics->GetDevice(), DxgiFormatOf(processed),
+                                   processed.width, processed.height, processed.mipData,
+                                   processed.hasAlpha, processed.midAlphaRatio)) {
+        Core::LogError("Texture load failed: " + relativePath);
+        m_failedTextureKeys.insert(key);
+        return false;
+    }
+    Core::LogInfo("Texture loaded: " + relativePath);
+    m_importedTextures.emplace(key, std::move(texture));
+    return true;
+}
+
 void SceneRenderer::ProcessCompletedTextureLoads() {
-    // 完了した読み込みをキャッシュへ反映する。デコードはワーカースレッドで
+    // 完了したインポートをキャッシュへ反映する。変換はワーカースレッドで
     // 終わっているため、ここではGPUへのアップロードだけを行う。
     int uploadsThisFrame = 0;
-    const auto processOne = [this, &uploadsThisFrame](
-                                const std::string& key, bool srgb,
-                                std::map<std::string, Graphics::Texture>& cache) {
-        const std::size_t separator = key.find(':');
-        if (separator == std::string::npos) {
-            return; // 想定外のキーは無視する
-        }
-        const std::string relativePath = key.substr(separator + 1);
+    for (const std::string& key : m_pendingTextureKeys) {
+        const std::string relativePath = PathFromImportedKey(key);
         // 同期読み込みで既に確定している場合は、非同期の結果を捨てる。
-        if (cache.count(relativePath) > 0 || m_failedAssets.count(relativePath) > 0) {
-            Graphics::DecodedImage discard;
-            m_textureDecoder.Take(key, discard);
-            return;
+        if (m_importedTextures.count(key) > 0 || m_failedTextureKeys.count(key) > 0) {
+            ProcessedTexture discard;
+            m_textureImporter.Take(key, discard);
+            continue;
         }
-        const Graphics::AsyncImageDecoder::State state = m_textureDecoder.GetState(key);
-        if (state == Graphics::AsyncImageDecoder::State::Failed) {
-            m_textureDecoder.Forget(key);
+        const TextureImporter::State state = m_textureImporter.GetState(key);
+        if (state == TextureImporter::State::Failed) {
+            m_textureImporter.Forget(key);
             Core::LogError("Texture load failed: " + relativePath);
-            m_failedAssets.insert(relativePath);
-            return;
+            m_failedTextureKeys.insert(key);
+            continue;
         }
-        if (state != Graphics::AsyncImageDecoder::State::Ready) {
-            return;
+        if (state != TextureImporter::State::Ready) {
+            continue;
         }
         // 巨大テクスチャのアップロードが1フレームに集中しないよう上限を設ける。
         constexpr int kMaxUploadsPerFrame = 4;
         if (uploadsThisFrame >= kMaxUploadsPerFrame) {
-            return;
+            continue;
         }
-        Graphics::DecodedImage image;
-        if (!m_textureDecoder.Take(key, image)) {
-            return;
+        ProcessedTexture processed;
+        if (!m_textureImporter.Take(key, processed)) {
+            continue;
         }
         ++uploadsThisFrame;
-        Graphics::Texture texture;
-        if (!texture.CreateFromPixels(m_graphics->GetDevice(), image.rgbaPixels.data(),
-                                      image.width, image.height, srgb)) {
-            Core::LogError("Texture load failed: " + relativePath);
-            m_failedAssets.insert(relativePath);
-            return;
-        }
-        Core::LogInfo("Texture loaded: " + relativePath);
-        cache.emplace(relativePath, std::move(texture));
-    };
-    // 依頼中のキーを列挙する手段がないため、キャッシュ未登録の既知キーだけを見る
-    // のではなく、依頼時に控えた一覧を走査する。
-    for (const std::string& key : m_pendingTextureKeys) {
-        if (key.rfind("model:", 0) == 0) {
-            processOne(key, true, m_modelTextureCache);
-        } else {
-            processOne(key, false, m_textureCache);
-        }
+        UploadImportedTexture(key, relativePath, std::move(processed));
     }
     std::erase_if(m_pendingTextureKeys, [this](const std::string& key) {
-        const std::size_t separator = key.find(':');
-        if (separator == std::string::npos) {
-            return true; // 想定外のキーは掃除する
-        }
-        const std::string relativePath = key.substr(separator + 1);
-        const auto& cache =
-            key.rfind("model:", 0) == 0 ? m_modelTextureCache : m_textureCache;
-        return cache.count(relativePath) > 0 || m_failedAssets.count(relativePath) > 0;
+        return m_importedTextures.count(key) > 0 ||
+               m_failedTextureKeys.count(key) > 0;
     });
 
     // スカイボックス用パノラマ画像。
@@ -4934,73 +5213,83 @@ void SceneRenderer::ProcessCompletedTextureLoads() {
     }
 }
 
-bool SceneRenderer::LoadTextureSync(const std::string& relativePath, bool srgb) {
-    auto& cache = srgb ? m_modelTextureCache : m_textureCache;
-    if (cache.count(relativePath) > 0) {
+bool SceneRenderer::LoadTextureSync(const std::string& relativePath, TextureUsage usage,
+                                    bool defaultSrgb) {
+    const TextureProcessOptions options = OptionsForTexture(relativePath, usage, defaultSrgb);
+    const std::string key = ImportedTextureKey(relativePath, options);
+    if (m_importedTextures.count(key) > 0) {
         return true;
     }
-    if (m_failedAssets.count(relativePath) > 0) {
+    if (m_failedTextureKeys.count(key) > 0) {
         return false;
     }
-    Graphics::Texture texture;
-    if (!texture.LoadFromFile(m_graphics->GetDevice(), ResolveAssetPath(relativePath), srgb)) {
+    ProcessedTexture processed;
+    if (!m_textureImporter.ImportSync(relativePath, ResolveAssetPath(relativePath),
+                                      m_assetBaseDirectory, options, processed)) {
         Core::LogError("Texture load failed: " + relativePath);
-        m_failedAssets.insert(relativePath);
+        m_failedTextureKeys.insert(key);
         return false;
     }
-    Core::LogInfo("Texture loaded: " + relativePath);
-    cache.emplace(relativePath, std::move(texture));
-    return true;
+    return UploadImportedTexture(key, relativePath, std::move(processed));
 }
 
-Graphics::Texture& SceneRenderer::GetTexture(const std::string& relativePath) {
-    const auto it = m_textureCache.find(relativePath);
-    if (it != m_textureCache.end()) {
+Graphics::Texture& SceneRenderer::GetTexture(const std::string& relativePath,
+                                             TextureUsage usage) {
+    const TextureProcessOptions options =
+        OptionsForTexture(relativePath, usage, DefaultTextureSrgb(usage));
+    const std::string key = ImportedTextureKey(relativePath, options);
+    const auto it = m_importedTextures.find(key);
+    if (it != m_importedTextures.end()) {
         return it->second;
     }
-    if (m_failedAssets.count(relativePath) > 0) {
+    if (m_failedTextureKeys.count(key) > 0) {
         return m_whiteTexture;
     }
     if (m_syncTextureLoads) {
-        return LoadTextureSync(relativePath, false) ? m_textureCache.at(relativePath)
-                                                    : m_whiteTexture;
+        return LoadTextureSync(relativePath, usage, DefaultTextureSrgb(usage))
+                   ? m_importedTextures.at(key)
+                   : m_whiteTexture;
     }
-    // 大きな画像の同期デコードで固まらないよう、読み込みは非同期に行い
+    // 大きな画像の同期変換で固まらないよう、インポートは非同期に行い
     // 完了するまでは白テクスチャで描く。
-    const std::string key = TextureLoadKey(relativePath, false);
-    m_textureDecoder.Request(key, ResolveAssetPath(relativePath), 0);
+    m_textureImporter.Request(key, relativePath, ResolveAssetPath(relativePath),
+                              m_assetBaseDirectory, options);
     if (std::find(m_pendingTextureKeys.begin(), m_pendingTextureKeys.end(), key) ==
         m_pendingTextureKeys.end()) {
         m_pendingTextureKeys.push_back(key);
     }
     ProcessCompletedTextureLoads();
-    const auto loaded = m_textureCache.find(relativePath);
-    return loaded != m_textureCache.end() ? loaded->second : m_whiteTexture;
+    const auto loaded = m_importedTextures.find(key);
+    return loaded != m_importedTextures.end() ? loaded->second : m_whiteTexture;
 }
 
 // モデル用テクスチャはsRGBとして読み、サンプル時にリニアへ変換される。
 // スプライト等の2Dテクスチャ（GetTexture）は従来どおりリニア形式で読む。
 Graphics::Texture& SceneRenderer::GetModelTexture(const std::string& relativePath) {
-    const auto it = m_modelTextureCache.find(relativePath);
-    if (it != m_modelTextureCache.end()) {
+    const TextureProcessOptions options =
+        OptionsForTexture(relativePath, TextureUsage::Color, true);
+    const std::string key = ImportedTextureKey(relativePath, options);
+    const auto it = m_importedTextures.find(key);
+    if (it != m_importedTextures.end()) {
         return it->second;
     }
-    if (m_failedAssets.count(relativePath) > 0) {
+    if (m_failedTextureKeys.count(key) > 0) {
         return m_whiteTexture;
     }
     if (m_syncTextureLoads) {
-        return LoadTextureSync(relativePath, true) ? m_modelTextureCache.at(relativePath)
-                                                   : m_whiteTexture;
+        return LoadTextureSync(relativePath, TextureUsage::Color, true)
+                   ? m_importedTextures.at(key)
+                   : m_whiteTexture;
     }
-    const std::string key = TextureLoadKey(relativePath, true);
-    m_textureDecoder.Request(key, ResolveAssetPath(relativePath), 0);
+    m_textureImporter.Request(key, relativePath, ResolveAssetPath(relativePath),
+                              m_assetBaseDirectory, options);
     if (std::find(m_pendingTextureKeys.begin(), m_pendingTextureKeys.end(), key) ==
         m_pendingTextureKeys.end()) {
         m_pendingTextureKeys.push_back(key);
     }
     ProcessCompletedTextureLoads();
-    const auto loaded = m_modelTextureCache.find(relativePath);
-    return loaded != m_modelTextureCache.end() ? loaded->second : m_whiteTexture;
+    const auto loaded = m_importedTextures.find(key);
+    return loaded != m_importedTextures.end() ? loaded->second : m_whiteTexture;
 }
 
 namespace {
@@ -5129,8 +5418,28 @@ void SceneRenderer::ForgetAsset(const std::string& relativePath) {
     if (relativePath.empty()) {
         return;
     }
-    m_textureCache.erase(relativePath);
-    m_modelTextureCache.erase(relativePath);
+    // テクスチャキャッシュは「パス＋条件指紋」キーのため、パスが一致する
+    // 全キーを忘れる。インポート設定キャッシュも忘れて meta を読み直させる。
+    const auto eraseTextureKeys = [this, &relativePath](auto& container) {
+        for (auto it = container.begin(); it != container.end();) {
+            if (PathFromImportedKey(it->first) == relativePath) {
+                m_textureImporter.Forget(it->first);
+                it = container.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    };
+    eraseTextureKeys(m_importedTextures);
+    for (auto it = m_failedTextureKeys.begin(); it != m_failedTextureKeys.end();) {
+        if (PathFromImportedKey(*it) == relativePath) {
+            m_textureImporter.Forget(*it);
+            it = m_failedTextureKeys.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    m_importSettingsCache.erase(relativePath);
     m_fontCache.erase(relativePath);
     m_failedAssets.erase(relativePath);
     // マテリアルアセットのキャッシュと編集中プレビューも忘れる。
@@ -5139,15 +5448,11 @@ void SceneRenderer::ForgetAsset(const std::string& relativePath) {
         ++m_materialGeneration;
     }
     // 非同期デコードの状態と完了反映の走査対象も忘れる。
-    const std::string linearKey = TextureLoadKey(relativePath, false);
-    const std::string modelKey = TextureLoadKey(relativePath, true);
-    m_textureDecoder.Forget(linearKey);
-    m_textureDecoder.Forget(modelKey);
     m_textureDecoder.Forget("sky:" + relativePath);
     m_pendingTextureKeys.erase(
         std::remove_if(m_pendingTextureKeys.begin(), m_pendingTextureKeys.end(),
-                       [&linearKey, &modelKey](const std::string& key) {
-                           return key == linearKey || key == modelKey;
+                       [&relativePath](const std::string& key) {
+                           return PathFromImportedKey(key) == relativePath;
                        }),
         m_pendingTextureKeys.end());
     // モデル自体と、そのパスを外部テクスチャとして参照するモデルを作り直させる。
@@ -5181,10 +5486,17 @@ void SceneRenderer::ForgetAsset(const std::string& relativePath) {
             }
         }
         if (references) {
+            // 進行中のLOD生成結果を無効化する（古い結果で上書きしない）。
+            std::lock_guard<std::mutex> lock(m_lodMutex);
+            ++m_lodGenerationByPath[it->first];
             it = m_modelCache.erase(it);
         } else {
             ++it;
         }
+    }
+    {
+        std::lock_guard<std::mutex> lock(m_lodMutex);
+        ++m_lodGenerationByPath[relativePath];
     }
     if (normalizeForCompare(m_skyTexturePath) == normalizedTarget) {
         m_skyTexturePath.clear();
@@ -5358,21 +5670,61 @@ SceneRenderer::Mesh& SceneRenderer::GetModelMesh(const std::string& relativePath
     std::vector<std::uint32_t> indices;
     std::vector<ModelSubMesh> modelSubMeshes;
     ModelSkeleton skeleton;
-    const bool isFbx = Core::Utf8ExtensionLower(relativePath) == ".fbx";
-    const bool loaded =
-        isFbx ? LoadFbxModel(ResolveAssetPath(relativePath), modelVertices, indices,
-                             modelSubMeshes, skeleton)
-              : LoadObjModel(ResolveAssetPath(relativePath), modelVertices, indices);
-    if (!loaded) {
-        Core::LogError("Model load failed: " + relativePath);
-        m_failedAssets.insert(relativePath);
-        return m_cubeMesh;
+    std::vector<LodMeshData> cookedLods;
+    // クック済みモデル（LOD付き）が有効なら高速に読み込む。
+    // 壊れている・古い場合は原本から読み直す。
+    const ModelImportSettings modelSettings =
+        LoadModelImportSettings(m_assetBaseDirectory, relativePath);
+    std::vector<std::uint8_t> fileBytes;
+    const bool haveBytes = ReadFileBytes(ResolveAssetPath(relativePath), fileBytes);
+    const std::uint64_t contentHash = haveBytes ? HashBytes(fileBytes) : 0;
+    const std::uint64_t modelFingerprint = ModelSettingsFingerprint(modelSettings);
+    bool fromCooked = false;
+    if (haveBytes) {
+        std::vector<std::uint8_t> cookedBytes;
+        if (ReadFileBytes(ModelCacheFilePath(m_assetBaseDirectory, relativePath,
+                                             contentHash, modelFingerprint),
+                          cookedBytes)) {
+            CookedModelData cooked;
+            if (ParseCookedModel(cookedBytes, contentHash, modelFingerprint, cooked) &&
+                SanitizeLoadedModel(cooked.vertices, cooked.indices, cooked.subMeshes,
+                                    cooked.skeleton)) {
+                modelVertices = std::move(cooked.vertices);
+                indices = std::move(cooked.indices);
+                modelSubMeshes = std::move(cooked.subMeshes);
+                skeleton = std::move(cooked.skeleton);
+                cookedLods = std::move(cooked.lods);
+                fromCooked = true;
+            }
+        }
     }
-    // 壊れたモデルデータで描画経路が範囲外アクセスしないよう検証・補正する。
-    if (!SanitizeLoadedModel(modelVertices, indices, modelSubMeshes, skeleton)) {
-        Core::LogError("Model data is invalid: " + relativePath);
-        m_failedAssets.insert(relativePath);
-        return m_cubeMesh;
+    if (!fromCooked) {
+        const bool isFbx = Core::Utf8ExtensionLower(relativePath) == ".fbx";
+        const bool loaded =
+            isFbx ? LoadFbxModel(ResolveAssetPath(relativePath), modelVertices, indices,
+                                 modelSubMeshes, skeleton)
+                  : LoadObjModel(ResolveAssetPath(relativePath), modelVertices, indices);
+        if (!loaded) {
+            Core::LogError("Model load failed: " + relativePath);
+            m_failedAssets.insert(relativePath);
+            return m_cubeMesh;
+        }
+        // 壊れたモデルデータで描画経路が範囲外アクセスしないよう検証・補正する。
+        if (!SanitizeLoadedModel(modelVertices, indices, modelSubMeshes, skeleton)) {
+            Core::LogError("Model data is invalid: " + relativePath);
+            m_failedAssets.insert(relativePath);
+            return m_cubeMesh;
+        }
+    }
+    // LOD生成依頼用の控え（骨格は後でメッシュへ移動するため先に取る）。
+    ModelSkeleton skeletonCopy = skeleton;
+    std::vector<char> morphReferenced(modelVertices.size(), 0);
+    for (const ModelBlendShapeChannel& channel : skeleton.blendShapes) {
+        for (const ModelBlendShapeChannel::Entry& entry : channel.entries) {
+            if (entry.vertex < morphReferenced.size()) {
+                morphReferenced[entry.vertex] = 1;
+            }
+        }
     }
     std::vector<Vertex> vertices;
     vertices.reserve(modelVertices.size());
@@ -5467,17 +5819,31 @@ SceneRenderer::Mesh& SceneRenderer::GetModelMesh(const std::string& relativePath
     }
     // サブメッシュごとにテクスチャを解決する（埋め込み優先、次にモデルと同じフォルダのファイル）。
     // 拡散テクスチャはsRGB、法線・粗さ・金属感はリニアで読む。
-    const auto resolveTexture = [this, &relativePath](const ModelTextureInfo& info, bool srgb,
+    const auto resolveTexture = [this, &relativePath](const ModelTextureInfo& info,
+                                                      TextureUsage usage, bool srgb,
                                                       Graphics::Texture& embeddedTexture,
                                                       bool& hasEmbeddedTexture,
                                                       std::string& outPath) {
         hasEmbeddedTexture = false;
         outPath.clear();
         if (!info.embedded.empty()) {
-            if (embeddedTexture.LoadFromMemory(m_graphics->GetDevice(), info.embedded.data(),
-                                               info.embedded.size(), srgb)) {
-                hasEmbeddedTexture = true;
-                return;
+            // 埋め込みテクスチャもファイルと同じインポート処理
+            // （ミップ生成・圧縮）を通す。設定は用途の既定を使う。
+            Graphics::DecodedImage image;
+            if (Graphics::DecodeImageMemory(info.embedded.data(), info.embedded.size(),
+                                            image)) {
+                const TextureProcessOptions options = ResolveTextureProcessOptions(
+                    TextureImportSettings{}, usage, srgb, m_formatSupport);
+                const ProcessedTexture processed = ProcessTexturePixels(
+                    image.rgbaPixels.data(), image.width, image.height, options);
+                if (processed.IsValid() &&
+                    embeddedTexture.CreateFromMipData(
+                        m_graphics->GetDevice(), DxgiFormatOf(processed), processed.width,
+                        processed.height, processed.mipData, processed.hasAlpha,
+                        processed.midAlphaRatio)) {
+                    hasEmbeddedTexture = true;
+                    return;
+                }
             }
         }
         if (info.fileName.empty()) {
@@ -5509,15 +5875,19 @@ SceneRenderer::Mesh& SceneRenderer::GetModelMesh(const std::string& relativePath
         subMesh.metallic = modelSubMesh.metallic;
         subMesh.ambientOcclusion = modelSubMesh.ambientOcclusion;
         subMesh.normalScale = modelSubMesh.normalScale;
-        resolveTexture(modelSubMesh.texture, true, subMesh.embeddedTexture,
-                       subMesh.hasEmbeddedTexture, subMesh.texturePath);
-        resolveTexture(modelSubMesh.normalTexture, false, subMesh.embeddedNormalTexture,
-                       subMesh.hasEmbeddedNormalTexture, subMesh.normalTexturePath);
-        resolveTexture(modelSubMesh.roughnessTexture, false, subMesh.embeddedRoughnessTexture,
-                       subMesh.hasEmbeddedRoughnessTexture, subMesh.roughnessTexturePath);
-        resolveTexture(modelSubMesh.metallicTexture, false, subMesh.embeddedMetallicTexture,
-                       subMesh.hasEmbeddedMetallicTexture, subMesh.metallicTexturePath);
-        resolveTexture(modelSubMesh.ambientOcclusionTexture, false,
+        resolveTexture(modelSubMesh.texture, TextureUsage::Color, true,
+                       subMesh.embeddedTexture, subMesh.hasEmbeddedTexture,
+                       subMesh.texturePath);
+        resolveTexture(modelSubMesh.normalTexture, TextureUsage::Normal, false,
+                       subMesh.embeddedNormalTexture, subMesh.hasEmbeddedNormalTexture,
+                       subMesh.normalTexturePath);
+        resolveTexture(modelSubMesh.roughnessTexture, TextureUsage::Data, false,
+                       subMesh.embeddedRoughnessTexture, subMesh.hasEmbeddedRoughnessTexture,
+                       subMesh.roughnessTexturePath);
+        resolveTexture(modelSubMesh.metallicTexture, TextureUsage::Data, false,
+                       subMesh.embeddedMetallicTexture, subMesh.hasEmbeddedMetallicTexture,
+                       subMesh.metallicTexturePath);
+        resolveTexture(modelSubMesh.ambientOcclusionTexture, TextureUsage::Data, false,
                        subMesh.embeddedAmbientOcclusionTexture,
                        subMesh.hasEmbeddedAmbientOcclusionTexture,
                        subMesh.ambientOcclusionTexturePath);
@@ -5526,12 +5896,27 @@ SceneRenderer::Mesh& SceneRenderer::GetModelMesh(const std::string& relativePath
         subMesh.emissiveColor = modelSubMesh.emissiveColor;
         subMesh.emissiveIntensity = modelSubMesh.emissiveIntensity;
         if (subMesh.emissiveIntensity > 0.0f) {
-            resolveTexture(modelSubMesh.emissiveTexture, true, subMesh.embeddedEmissiveTexture,
+            resolveTexture(modelSubMesh.emissiveTexture, TextureUsage::Color, true,
+                           subMesh.embeddedEmissiveTexture,
                            subMesh.hasEmbeddedEmissiveTexture, subMesh.emissiveTexturePath);
         }
         mesh.subMeshes.push_back(std::move(subMesh));
     }
-    return m_modelCache.emplace(relativePath, std::move(mesh)).first->second;
+    mesh.triangleCount = static_cast<std::uint32_t>(indices.size() / 3);
+    // クック済みから読んだ場合はLODバッファも同時に作る。
+    if (fromCooked && !cookedLods.empty()) {
+        UploadLodLevels(mesh, cookedLods);
+    }
+    Mesh& inserted = m_modelCache.emplace(relativePath, std::move(mesh)).first->second;
+    // 原本から読んだ場合はLOD生成を非同期で依頼する
+    // （完了まではLOD0で描き、完了後にバッファが追加される）。
+    if (!fromCooked && haveBytes && modelSettings.lodEnabled &&
+        modelSettings.lodLevels > 0) {
+        RequestLodGeneration(relativePath, modelVertices, indices, modelSubMeshes,
+                             std::move(skeletonCopy), std::move(morphReferenced),
+                             modelSettings, contentHash, modelFingerprint);
+    }
+    return inserted;
     } catch (const std::exception& error) {
         Core::LogError("Model load failed: " + relativePath + " (" + error.what() + ")");
         m_failedAssets.insert(relativePath);

@@ -1,5 +1,8 @@
 #include "EditorScene.h"
 
+#include "../Engine/MeshLod.h"
+#include "../Engine/TextureImporter.h"
+
 #include "BuildAssetCollect.h"
 #include "BuildAssetScan.h"
 #include "EditorSettings.h"
@@ -3119,8 +3122,12 @@ void EditorScene::BuildGame() {
     // ビルド対象シーンと、参照アセット・スクリプトを集める。
     std::set<std::string> assetPaths;
     std::vector<std::string> scriptPaths;
-    const auto collectFromScene = [&assetPaths, &scriptPaths](const Engine::Scene& scene) {
+    // クッキング用にテクスチャの用途も集める。
+    std::map<std::string, std::set<Engine::TextureUsage>> textureUsages;
+    const auto collectFromScene = [&assetPaths, &scriptPaths,
+                                   &textureUsages](const Engine::Scene& scene) {
         CollectSceneAssetPaths(scene, assetPaths, scriptPaths);
+        CollectSceneTextureUsages(scene, textureUsages);
     };
 
     std::vector<fs::path> sceneFiles;
@@ -3198,11 +3205,84 @@ void EditorScene::BuildGame() {
             }
             const std::set<std::string> before = assetPaths;
             CollectMaterialTexturePaths(materialText, assetPaths);
+            CollectMaterialTextureUsages(materialText, textureUsages);
             for (const std::string& added : assetPaths) {
                 if (before.count(added) == 0) {
                     pending.push_back(added);
                 }
             }
+        }
+    }
+
+    // モデルが参照する外部テクスチャも集める（FBXのテクスチャ参照は
+    // シーン走査だけでは漏れるため、モデルを読み込んで展開する）。
+    // 読み込んだモデルデータは後段のクッキングでも使う。
+    std::map<std::string, Engine::CookedModelData> loadedModels;
+    {
+        std::vector<std::string> modelPaths;
+        for (const std::string& path : assetPaths) {
+            if (ClassifyAssetPath(path) == AssetKind::Model) {
+                modelPaths.push_back(path);
+            }
+        }
+        for (const std::string& modelPath : modelPaths) {
+            const fs::path relative(std::u8string(modelPath.begin(), modelPath.end()));
+            const fs::path fullPath = projectDir / relative;
+            Engine::CookedModelData model;
+            const bool isFbx = Core::Utf8ExtensionLower(modelPath) == ".fbx";
+            const bool loaded =
+                isFbx ? Engine::LoadFbxModel(fullPath.wstring(), model.vertices,
+                                             model.indices, model.subMeshes,
+                                             model.skeleton)
+                      : Engine::LoadObjModel(fullPath.wstring(), model.vertices,
+                                             model.indices);
+            if (!loaded ||
+                !Engine::SanitizeLoadedModel(model.vertices, model.indices,
+                                             model.subMeshes, model.skeleton)) {
+                continue; // 不足・不正はコピー段階で失敗として数えられる
+            }
+            // サブメッシュの外部テクスチャを解決して収集する
+            // （描画側と同じ解決規則: モデルと同じフォルダ基準）。
+            const std::string modelDir = Core::Utf8ParentPath(modelPath);
+            const auto addTexture = [&](const Engine::ModelTextureInfo& info,
+                                        Engine::TextureUsage usage) {
+                if (!info.embedded.empty() || info.fileName.empty()) {
+                    return;
+                }
+                std::string normalized = info.fileName;
+                std::replace(normalized.begin(), normalized.end(), '\\', '/');
+                const std::string candidate = Core::JoinUtf8Path(modelDir, normalized);
+                const std::string candidateByName =
+                    Core::JoinUtf8Path(modelDir, Core::Utf8FileName(normalized));
+                const auto exists = [&projectDir](const std::string& path) {
+                    std::error_code ec;
+                    return !path.empty() &&
+                           fs::exists(projectDir / fs::path(std::u8string(
+                                                       path.begin(), path.end())),
+                                      ec);
+                };
+                std::string resolved;
+                if (exists(candidate)) {
+                    resolved = candidate;
+                } else if (exists(candidateByName)) {
+                    resolved = candidateByName;
+                }
+                if (!resolved.empty()) {
+                    assetPaths.insert(resolved);
+                    textureUsages[resolved].insert(usage);
+                }
+            };
+            for (const Engine::ModelSubMesh& sub : model.subMeshes) {
+                addTexture(sub.texture, Engine::TextureUsage::Color);
+                addTexture(sub.normalTexture, Engine::TextureUsage::Normal);
+                addTexture(sub.roughnessTexture, Engine::TextureUsage::Data);
+                addTexture(sub.metallicTexture, Engine::TextureUsage::Data);
+                addTexture(sub.ambientOcclusionTexture, Engine::TextureUsage::Data);
+                if (sub.emissiveIntensity > 0.0f) {
+                    addTexture(sub.emissiveTexture, Engine::TextureUsage::Color);
+                }
+            }
+            loadedModels.emplace(modelPath, std::move(model));
         }
     }
 
@@ -3289,12 +3369,127 @@ void EditorScene::BuildGame() {
         }
     }
 
+    // アセットのクッキング: インポート設定（.meta.json）と変換済みデータ
+    // （圧縮テクスチャ）を同梱し、Playerが変換なしで読めるようにする。
+    // 変換に失敗したテクスチャは原本から読まれるため、ビルド自体は止めない。
+    int cookedTextures = 0;
+    {
+        Engine::TextureImporter cooker;
+        const Engine::TextureFormatSupport support =
+            m_sceneRenderer.GetTextureFormatSupport();
+        const auto cookTexture = [&](const std::string& path,
+                                     Engine::TextureUsage usage) {
+            const fs::path relative(std::u8string(path.begin(), path.end()));
+            const fs::path fullPath = projectDir / relative;
+            const Engine::TextureImportSettings settings =
+                Engine::LoadTextureImportSettings(GetProjectDirectory(), path);
+            const Engine::TextureProcessOptions options =
+                Engine::ResolveTextureProcessOptions(settings, usage,
+                                                     Engine::DefaultTextureSrgb(usage),
+                                                     support);
+            Engine::ProcessedTexture processed;
+            if (!cooker.ImportSync(path, fullPath.wstring(), GetProjectDirectory(),
+                                   options, processed)) {
+                Core::LogWarning("Build: texture cooking failed: " + path);
+                return;
+            }
+            // キャッシュファイルの場所を再計算して出力先へコピーする。
+            std::vector<std::uint8_t> bytes;
+            if (!Engine::ReadFileBytes(fullPath.wstring(), bytes)) {
+                return;
+            }
+            const fs::path cacheFile(Engine::TextureCacheFilePath(
+                GetProjectDirectory(), path, Engine::HashBytes(bytes),
+                Engine::TextureSettingsFingerprint(options)));
+            std::error_code error;
+            fs::create_directories(outputDir / L".mudx" / L"import", error);
+            if (CopyFileW(cacheFile.wstring().c_str(),
+                          (outputDir / L".mudx" / L"import" / cacheFile.filename())
+                              .wstring()
+                              .c_str(),
+                          FALSE)) {
+                ++cookedTextures;
+            }
+        };
+        for (const auto& [path, usages] : textureUsages) {
+            for (const Engine::TextureUsage usage : usages) {
+                cookTexture(path, usage);
+            }
+        }
+        // 用途不明のテクスチャ（スクリプト参照・スカイ等）も
+        // 色と2Dの両用途でクックしておく。
+        for (const std::string& path : assetPaths) {
+            if (ClassifyAssetPath(path) == AssetKind::Texture &&
+                textureUsages.count(path) == 0) {
+                cookTexture(path, Engine::TextureUsage::Color);
+                cookTexture(path, Engine::TextureUsage::Sprite);
+            }
+        }
+        // モデルもクックする（LOD付きメッシュを同梱する）。
+        for (auto& [modelPath, model] : loadedModels) {
+            const fs::path relative(std::u8string(modelPath.begin(), modelPath.end()));
+            const fs::path fullPath = projectDir / relative;
+            std::vector<std::uint8_t> bytes;
+            if (!Engine::ReadFileBytes(fullPath.wstring(), bytes)) {
+                continue;
+            }
+            const Engine::ModelImportSettings settings =
+                Engine::LoadModelImportSettings(GetProjectDirectory(), modelPath);
+            std::vector<char> morphReferenced(model.vertices.size(), 0);
+            for (const Engine::ModelBlendShapeChannel& channel :
+                 model.skeleton.blendShapes) {
+                for (const Engine::ModelBlendShapeChannel::Entry& entry :
+                     channel.entries) {
+                    if (entry.vertex < morphReferenced.size()) {
+                        morphReferenced[entry.vertex] = 1;
+                    }
+                }
+            }
+            model.lods = Engine::GenerateMeshLods(model.vertices, model.indices,
+                                                  model.subMeshes, settings,
+                                                  morphReferenced);
+            const std::uint64_t contentHash = Engine::HashBytes(bytes);
+            const std::uint64_t fingerprint =
+                Engine::ModelSettingsFingerprint(settings);
+            const std::vector<std::uint8_t> cooked =
+                Engine::SerializeCookedModel(model, contentHash, fingerprint);
+            if (cooked.empty()) {
+                continue;
+            }
+            const fs::path cacheFile(Engine::ModelCacheFilePath(
+                GetProjectDirectory(), modelPath, contentHash, fingerprint));
+            if (Engine::WriteFileBytesAtomically(cacheFile.wstring(), cooked)) {
+                std::error_code error;
+                fs::create_directories(outputDir / L".mudx" / L"import", error);
+                if (CopyFileW(cacheFile.wstring().c_str(),
+                              (outputDir / L".mudx" / L"import" / cacheFile.filename())
+                                  .wstring()
+                                  .c_str(),
+                              FALSE)) {
+                    ++cookedTextures; // クック済みアセット数として数える
+                }
+            }
+        }
+        // インポート設定ファイルもアセットの隣へコピーする。
+        for (const std::string& path : assetPaths) {
+            const std::string metaRelative = Engine::ImportMetaPath(path);
+            const fs::path metaRelativePath(
+                std::u8string(metaRelative.begin(), metaRelative.end()));
+            const fs::path metaSource = projectDir / metaRelativePath;
+            if (fs::exists(metaSource)) {
+                CopyFileW(metaSource.wstring().c_str(),
+                          (outputDir / metaRelativePath).wstring().c_str(), FALSE);
+            }
+        }
+    }
+
     Core::LogInfo("Editor: game built");
     std::string message =
         "The game was built to the selected folder.\n"
         "Run the .exe there to play. Keep the other files next to it.\n"
         "Assets copied: " +
-        std::to_string(copiedAssets);
+        std::to_string(copiedAssets) +
+        "\nCooked assets: " + std::to_string(cookedTextures);
     if (projectMode) {
         message += "\nScenes: " + std::to_string(sceneFiles.size()) +
                    " (starts from " + m_projectSettings.startScene + ")";
@@ -7089,6 +7284,85 @@ void EditorScene::CreateMaterialFromSelection() {
     Core::LogInfo("Editor: material created: " + normalized);
 }
 
+void EditorScene::DrawImportSettingsSection() {
+    if (m_selectedAssetPath.empty()) {
+        m_importSettings.loaded = false;
+        m_importSettings.assetPath.clear();
+        return;
+    }
+    const AssetKind kind = ClassifyAssetPath(m_selectedAssetPath);
+    if (kind != AssetKind::Texture && kind != AssetKind::Model) {
+        return;
+    }
+    // 選択が変わったら設定を読み直す。
+    if (!m_importSettings.loaded || m_importSettings.assetPath != m_selectedAssetPath) {
+        m_importSettings.assetPath = m_selectedAssetPath;
+        m_importSettings.texture =
+            Engine::LoadTextureImportSettings(GetProjectDirectory(), m_selectedAssetPath);
+        m_importSettings.model =
+            Engine::LoadModelImportSettings(GetProjectDirectory(), m_selectedAssetPath);
+        m_importSettings.loaded = true;
+        m_importSettings.dirty = false;
+    }
+
+    if (!ImGui::CollapsingHeader("Import Settings", ImGuiTreeNodeFlags_DefaultOpen)) {
+        return;
+    }
+    ItemTip(kTipImportSettingsHeader);
+    ImGui::TextWrapped("%s", m_selectedAssetPath.c_str());
+
+    bool changed = false;
+    if (kind == AssetKind::Texture) {
+        changed = DrawTextureImportSettingsFields(m_importSettings.texture, m_playing);
+    } else {
+        changed = DrawModelImportSettingsFields(m_importSettings.model, m_playing);
+    }
+    if (changed) {
+        m_importSettings.dirty = true;
+    }
+
+    ImGui::BeginDisabled(m_playing || !m_importSettings.dirty);
+    if (ImGui::Button("Apply & Reimport")) {
+        ApplyImportSettings();
+    }
+    ImGui::EndDisabled();
+    ItemTipWithReason(m_playing, kTipImportApply, kTipImportPlayReason);
+    if (m_importSettings.dirty && !m_playing) {
+        ImGui::SameLine();
+        ImGui::TextUnformatted("(unsaved changes)");
+    }
+    ImGui::Separator();
+}
+
+void EditorScene::ApplyImportSettings() {
+    if (!m_importSettings.loaded || m_importSettings.assetPath.empty()) {
+        return;
+    }
+    const AssetKind kind = ClassifyAssetPath(m_importSettings.assetPath);
+    bool saved = false;
+    if (kind == AssetKind::Texture) {
+        saved = Engine::SaveTextureImportSettings(GetProjectDirectory(),
+                                                  m_importSettings.assetPath,
+                                                  m_importSettings.texture);
+    } else if (kind == AssetKind::Model) {
+        saved = Engine::SaveModelImportSettings(GetProjectDirectory(),
+                                                m_importSettings.assetPath,
+                                                m_importSettings.model);
+    }
+    if (!saved) {
+        Core::LogWarning("Editor: failed to save import settings for " +
+                         m_importSettings.assetPath);
+        return;
+    }
+    m_importSettings.dirty = false;
+    // キャッシュを捨てて新しい設定で再インポートさせる。
+    m_sceneRenderer.ForgetAsset(m_importSettings.assetPath);
+    if (kind == AssetKind::Texture) {
+        m_thumbnailQueue.Invalidate(m_importSettings.assetPath);
+    }
+    Core::LogInfo("Editor: reimported " + m_importSettings.assetPath);
+}
+
 void EditorScene::DrawInspectorPanel() {
     ImGui::Begin("Inspector");
     if (m_playing) {
@@ -7121,6 +7395,9 @@ void EditorScene::DrawInspectorPanel() {
         }
         ImGui::Separator();
     }
+    // Projectパネルでテクスチャ/モデルを選択している場合は、
+    // インポート設定欄をInspectorの先頭に出す。
+    DrawImportSettingsSection();
     Engine::Entity* entity = m_scene.FindEntity(PrimarySelectedId());
     if (!entity) {
         ImGui::TextDisabled("No entity selected");
@@ -7669,6 +7946,18 @@ void EditorScene::DrawInspectorPanel() {
                 DrawTextureSlotField("EmissiveTexture", "Emissive Texture",
                                      entity->meshRenderer->emissiveTexturePath,
                                      kTipEmissiveTexture);
+                // LOD（距離で形状を軽くする）。カスタムモデルのみ意味を持つ。
+                if (entity->meshRenderer->mesh == Engine::MeshType::Custom) {
+                    SliderFloatField("LOD Bias", &entity->meshRenderer->lodBias, 0.1f,
+                                     4.0f);
+                    NumericItemTip(kTipMeshLodBias);
+                    const char* lodLabels[] = {"Auto", "LOD0", "LOD1", "LOD2"};
+                    int lodChoice = entity->meshRenderer->forcedLod + 1;
+                    if (ImGui::Combo("Forced LOD", &lodChoice, lodLabels, 4)) {
+                        entity->meshRenderer->forcedLod = lodChoice - 1;
+                    }
+                    ItemTip(kTipMeshForcedLod);
+                }
             }
         }
         if (removeMeshRenderer) {
@@ -9234,7 +9523,10 @@ void EditorScene::RefreshSceneStats() {
             return m_sceneRenderer.GetSkyTextureStatsInfo(path, out);
         }
         return m_sceneRenderer.GetTextureStatsInfo(
-            path, kind == SceneStatsTextureKind::Model, out);
+            path,
+            kind == SceneStatsTextureKind::Model ? Engine::TextureUsage::Color
+                                                 : Engine::TextureUsage::Sprite,
+            out);
     };
     const auto fontResolver = [this](const std::string& fontPath,
                                      Engine::MeshTextureStatsRef& out) {

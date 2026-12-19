@@ -186,6 +186,13 @@ inline bool PathIsRegularFile(const std::filesystem::path& path) {
     return std::filesystem::is_regular_file(path, error) && !error;
 }
 
+// アセットのインポート設定ファイル（<アセット名>.meta.json）のフルパス。
+inline std::filesystem::path ImportMetaFullPath(const std::filesystem::path& assetFullPath) {
+    std::filesystem::path meta = assetFullPath;
+    meta += L".meta.json";
+    return meta;
+}
+
 // フォルダ配下の全ファイル（プロジェクト基準相対）を列挙する。
 inline std::vector<std::string> ListFilesUnder(const std::filesystem::path& baseDir,
                                                const std::string& folderRelative) {
@@ -1225,6 +1232,26 @@ inline AssetOperationResult ExecuteRenameOrMove(const AssetOperationContext& ctx
     }
     result.targetAtNewLocation = true;
 
+    // インポート設定（.meta.json）も追随させる（フォルダ移動では配下の
+    // metaが一緒に移動するため、ファイル単体の場合だけ）。
+    bool metaMoved = false;
+    if (!isFolder) {
+        const fs::path oldMeta = ImportMetaFullPath(oldFull);
+        const fs::path newMeta = ImportMetaFullPath(newFull);
+        if (PathIsRegularFile(oldMeta)) {
+            // 移動先に残った孤児metaは上書きする（古い設定を残さない）。
+            if (PathExists(newMeta)) {
+                std::error_code removeError;
+                fs::remove(newMeta, removeError);
+            }
+            metaMoved = moveTarget(oldMeta, newMeta);
+            if (!metaMoved) {
+                result.warnings.push_back(
+                    "The import settings (.meta.json) could not be moved.");
+            }
+        }
+    }
+
     // ---- 書き換えの反映（失敗したらロールバック） ----
     std::size_t writtenCount = 0;
     std::string failedFile;
@@ -1239,6 +1266,9 @@ inline AssetOperationResult ExecuteRenameOrMove(const AssetOperationContext& ctx
         // ロールバック: 対象を戻してから書き換え済みファイルの原文を復元する。
         const bool movedBack = moveTarget(newFull, oldFull);
         result.targetAtNewLocation = !movedBack;
+        if (metaMoved && movedBack) {
+            moveTarget(ImportMetaFullPath(newFull), ImportMetaFullPath(oldFull));
+        }
         std::vector<std::string> restoreFailures;
         for (std::size_t i = 0; i < writtenCount; ++i) {
             if (!WriteFileAtomically(rewrites[i].fullPathOld, rewrites[i].originalText)) {
@@ -1567,6 +1597,20 @@ inline AssetOperationResult ExecuteAssetDelete(const AssetOperationContext& ctx,
     }
     if (error) {
         result.warnings.push_back("Deletion reported an error, but the item is gone.");
+    }
+
+    // インポート設定（.meta.json）も一緒に削除する
+    // （フォルダ削除では配下のmetaが一緒に消える）。
+    if (!isFolder) {
+        const fs::path metaPath = assetops_detail::ImportMetaFullPath(oldFull);
+        if (assetops_detail::PathExists(metaPath)) {
+            std::error_code removeError;
+            fs::remove(metaPath, removeError);
+            if (removeError) {
+                result.warnings.push_back(
+                    "The import settings (.meta.json) could not be removed.");
+            }
+        }
     }
 
     // 削除されたシーンの自動保存ファイルも片付ける。

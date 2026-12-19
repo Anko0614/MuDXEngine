@@ -44,6 +44,9 @@ bool PlayerApp::Initialize(Engine::Engine& engine, const std::wstring& baseDirec
     }
     // アセットの相対パスはプロジェクトフォルダを基準に解決する。
     m_sceneRenderer.SetAssetBaseDirectory(baseDirectory);
+    // Playerは配布フォルダへキャッシュを書かない（同梱済みの
+    // クックデータを読むだけにする。無ければ原本から変換する）。
+    m_sceneRenderer.SetImportCacheWriteEnabled(false);
     m_scriptSystem.SetAssetBaseDirectory(baseDirectory);
     m_animationSystem.SetAssetBaseDirectory(baseDirectory);
     engine.GetAudio().SetAssetBaseDirectory(baseDirectory);

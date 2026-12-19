@@ -38,8 +38,18 @@ inline bool AssetPathHasExtension(const std::string& path, const char* extension
            lower.compare(lower.size() - ext.size(), ext.size(), ext) == 0;
 }
 
+// パスがインポート設定ファイル（.meta.json）か。
+// 一覧表示やシーン判定から除外するために使う。
+inline bool IsImportMetaAssetPath(const std::string& path) {
+    return AssetPathHasExtension(path, ".meta.json");
+}
+
 // パスの拡張子からアセットの種類を判定する（大文字小文字を区別しない）。
 inline AssetKind ClassifyAssetPath(const std::string& path) {
+    // インポート設定は通常アセットとして表示しない（.json のシーン判定より先）。
+    if (IsImportMetaAssetPath(path)) {
+        return AssetKind::Other;
+    }
     if (AssetPathHasExtension(path, ".obj") || AssetPathHasExtension(path, ".fbx")) {
         return AssetKind::Model;
     }

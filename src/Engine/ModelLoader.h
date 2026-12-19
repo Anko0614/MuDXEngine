@@ -110,6 +110,20 @@ struct ModelSubMesh {
     float emissiveIntensity = 0.0f;    // 発光の強さ倍率（0〜16）
 };
 
+// LOD1段分のデータ。頂点バッファはLOD0と共有し、インデックス列だけを
+// 差し替える（スキニング・モーフ・境界がそのまま使える）。
+struct LodMeshData {
+    std::vector<std::uint32_t> indices;        // 全サブメッシュ連結
+    std::vector<std::uint32_t> subMeshOffsets; // サブメッシュごとの開始位置
+    std::vector<std::uint32_t> subMeshCounts;  // サブメッシュごとの個数
+    float maxError = 0.0f; // 簡略化誤差の上限（モデル空間の距離換算）
+    std::uint32_t triangleCount = 0;
+
+    bool IsValid() const {
+        return !indices.empty() && subMeshOffsets.size() == subMeshCounts.size();
+    }
+};
+
 // FBXマテリアルの発光色と発光倍率から、取り込む発光の強さを決める。
 // 発光は「色×倍率×テクスチャ」で効くため、色が黒（全成分0以下）または
 // 倍率が0以下の場合は発光なし（0）として扱う。拡散画像が発光スロットへ
