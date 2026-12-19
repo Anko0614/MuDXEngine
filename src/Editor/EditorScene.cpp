@@ -5374,6 +5374,10 @@ void EditorScene::DrawCreateEntityMenuItems(std::uint32_t parentId) {
     ItemTip(kTipCreateCamera);
     if (ImGui::MenuItem("Create Light")) request(10);
     ItemTip(kTipCreateLight);
+    if (ImGui::MenuItem("Create Point Light")) request(14);
+    ItemTip(kTipCreatePointLight);
+    if (ImGui::MenuItem("Create Spot Light")) request(15);
+    ItemTip(kTipCreateSpotLight);
     if (ImGui::MenuItem("Create UI Image")) request(11);
     ItemTip(kTipCreateUiImage);
     if (ImGui::MenuItem("Create UI Text")) request(12);
@@ -5493,6 +5497,21 @@ void EditorScene::ExecutePendingHierarchyAction() {
     case 10:
         entity = &m_scene.CreateEntity("Light");
         entity->light = Engine::LightComponent{};
+        break;
+    case 14:
+        entity = &m_scene.CreateEntity("Point Light");
+        entity->transform.position = {0.0f, 2.0f, 0.0f};
+        entity->light = Engine::LightComponent{};
+        entity->light->type = Engine::LightType::Point;
+        entity->light->castShadow = false; // 局所ライトの影は既定で無効
+        break;
+    case 15:
+        entity = &m_scene.CreateEntity("Spot Light");
+        entity->transform.position = {0.0f, 3.0f, 0.0f};
+        entity->transform.rotation = {1.5707963f, 0.0f, 0.0f}; // 下向き
+        entity->light = Engine::LightComponent{};
+        entity->light->type = Engine::LightType::Spot;
+        entity->light->castShadow = false;
         break;
     case 11:
         entity = &m_scene.CreateEntity("UI Image");
@@ -8779,37 +8798,82 @@ void EditorScene::DrawInspectorPanel() {
     if (entity->light) {
         bool removeLight = false;
         if (DrawInspectorSection(InspectorSection::Light, "Light", true, removeLight)) {
-            ColorEdit3Field("Light Color", &entity->light->color.r);
+            Engine::LightComponent& light = *entity->light;
+            static const char* kLightTypeLabels[] = {"Directional", "Point", "Spot"};
+            const int lightTypeIndex = static_cast<int>(light.type);
+            if (ImGui::BeginCombo("Type", kLightTypeLabels[lightTypeIndex])) {
+                for (int i = 0; i < 3; ++i) {
+                    if (ImGui::Selectable(kLightTypeLabels[i], i == lightTypeIndex)) {
+                        Engine::ApplyLightTypeChange(
+                            light, static_cast<Engine::LightType>(i));
+                    }
+                }
+                ImGui::EndCombo();
+            }
+            ItemTip(kTipLightType);
+            ColorEdit3Field("Light Color", &light.color.r);
             ItemTip(kTipLightColor);
-            SliderFloatField("Intensity", &entity->light->intensity, 0.0f, 10.0f);
+            SliderFloatField("Intensity", &light.intensity, 0.0f, 10.0f);
             NumericItemTip(kTipLightIntensity);
-            SliderFloatField("Ambient Strength", &entity->light->ambientStrength, 0.0f,
-                             2.0f);
+            if (light.type != Engine::LightType::Directional) {
+                DragFloatField("Range", &light.range, 0.1f, 0.1f, 1000.0f);
+                NumericItemTip(kTipLightRange);
+                // 上限で落とされた局所ライトは理由を表示する。
+                if (m_sceneRenderer.GetLightFrameStats().droppedLocalLightIds.count(
+                        entity->id) > 0) {
+                    ImGui::TextColored(ImVec4(1.0f, 0.6f, 0.3f, 1.0f),
+                                       "ライトの上限（256灯）を超えているため、"
+                                       "このライトは描画に使われません。");
+                }
+            }
+            if (light.type == Engine::LightType::Spot) {
+                SliderFloatField("Spot Inner Angle", &light.spotInnerAngle, 0.0f, 179.0f);
+                NumericItemTip(kTipLightSpotInnerAngle);
+                SliderFloatField("Spot Outer Angle", &light.spotOuterAngle, 1.0f, 179.0f);
+                NumericItemTip(kTipLightSpotOuterAngle);
+                // 内側半角が外側半角を超えないようにする。
+                light.spotInnerAngle =
+                    std::min(light.spotInnerAngle, light.spotOuterAngle);
+            }
+            SliderFloatField("Ambient Strength", &light.ambientStrength, 0.0f, 2.0f);
             NumericItemTip(kTipLightAmbientStrength);
-            ImGui::Checkbox("Cast Shadow", &entity->light->castShadow);
+            ImGui::Checkbox("Cast Shadow", &light.castShadow);
             ItemTip(kTipLightCastShadow);
-            if (entity->light->castShadow) {
-                SliderFloatField("Shadow Strength", &entity->light->shadowStrength, 0.0f, 1.0f);
+            if (light.castShadow) {
+                SliderFloatField("Shadow Strength", &light.shadowStrength, 0.0f, 1.0f);
                 NumericItemTip(kTipLightShadowStrength);
-                DragFloatField("Shadow Distance", &entity->light->shadowDistance, 0.5f, 1.0f,
-                                 500.0f);
-                NumericItemTip(kTipLightShadowDistance);
+                if (light.type == Engine::LightType::Directional) {
+                    DragFloatField("Shadow Distance", &light.shadowDistance, 0.5f, 1.0f,
+                                     500.0f);
+                    NumericItemTip(kTipLightShadowDistance);
+                }
                 static const int kShadowMapSizes[] = {1024, 2048, 4096};
                 static const char* kShadowMapSizeLabels[] = {"1024", "2048", "4096"};
-                int shadowMapSizeIndex = entity->light->shadowMapSize <= 1024 ? 0
-                                         : entity->light->shadowMapSize <= 2048 ? 1
-                                                                                : 2;
+                int shadowMapSizeIndex = light.shadowMapSize <= 1024 ? 0
+                                         : light.shadowMapSize <= 2048 ? 1
+                                                                        : 2;
                 if (ImGui::BeginCombo("Shadow Map Size",
                                       kShadowMapSizeLabels[shadowMapSizeIndex])) {
                     for (int i = 0; i < 3; ++i) {
                         if (ImGui::Selectable(kShadowMapSizeLabels[i],
                                               i == shadowMapSizeIndex)) {
-                            entity->light->shadowMapSize = kShadowMapSizes[i];
+                            light.shadowMapSize = kShadowMapSizes[i];
                         }
                     }
                     ImGui::EndCombo();
                 }
                 ItemTip(kTipLightShadowMapSize);
+                // 影が描かれない場合は理由を表示する（上限超過・強さ0・作成失敗）。
+                const auto& shadowStatuses =
+                    m_sceneRenderer.GetLightFrameStats().shadowStatusByEntity;
+                const auto statusIt = shadowStatuses.find(entity->id);
+                if (statusIt != shadowStatuses.end()) {
+                    const char* message =
+                        Engine::ShadowStatusMessage(statusIt->second, light.type);
+                    if (message[0] != '\0') {
+                        ImGui::TextColored(ImVec4(1.0f, 0.6f, 0.3f, 1.0f), "%s", message);
+                    }
+                }
             }
         }
         if (removeLight) {
@@ -9210,6 +9274,16 @@ void EditorScene::DrawSceneStatsPanel() {
     runtime.drawCallsTotal = drawCalls.total;
     runtime.drawCallsShadow = drawCalls.shadow;
     runtime.drawCallsOutline = drawCalls.outline;
+    const Engine::SceneRenderer::LightFrameStats& lightStats =
+        m_sceneRenderer.GetLightFrameStats();
+    runtime.lightCount = lightStats.totalLights;
+    runtime.localLightCount = lightStats.localLights;
+    runtime.droppedLightCount =
+        lightStats.droppedLocalLights + lightStats.droppedDirectionalLights;
+    runtime.clusterMaxLights = lightStats.maxLightsPerCluster;
+    runtime.clusterAssignments = lightStats.clusterAssignments;
+    runtime.shadowLightCount = lightStats.directionalShadowCount +
+                               lightStats.spotShadowCount + lightStats.pointShadowCount;
     runtime.aliveParticles = m_particleSystem.GetTotalParticleCount();
 
     const SceneStatsPanelResult result =

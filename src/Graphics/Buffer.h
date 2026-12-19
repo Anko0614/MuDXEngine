@@ -48,7 +48,10 @@ public:
     bool CreateDynamic(ID3D11Device* device, std::uint32_t stride, std::uint32_t capacity);
     void Update(ID3D11DeviceContext* context, const void* data, std::uint32_t count);
     void BindVertexShader(ID3D11DeviceContext* context, std::uint32_t slot) const;
+    // ピクセルシェーダ側の StructuredBuffer へバインドする。
+    void BindPixelShader(ID3D11DeviceContext* context, std::uint32_t slot) const;
     std::uint32_t GetCount() const { return m_count; }
+    std::uint32_t GetCapacity() const { return m_capacity; }
 
 private:
     Microsoft::WRL::ComPtr<ID3D11Buffer> m_buffer;

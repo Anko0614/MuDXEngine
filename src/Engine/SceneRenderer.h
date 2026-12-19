@@ -20,6 +20,7 @@
 #include "FogMath.h"
 #include "Font.h"
 #include "IblMath.h"
+#include "LightMath.h"
 #include "MeshStatsInfo.h"
 #include "Material.h"
 #include "ModelLoader.h"
@@ -81,6 +82,29 @@ public:
         std::uint32_t outline = 0;
     };
     DrawCallStats GetDrawCallStats() const { return m_lastDrawCallStats; }
+
+    // 直近の Render() でのライト統計（Scene Stats と Inspector の理由表示用）。
+    struct LightFrameStats {
+        std::uint32_t totalLights = 0;
+        std::uint32_t directionalLights = 0;
+        std::uint32_t localLights = 0;          // 描画に使った局所ライト数
+        std::uint32_t droppedLocalLights = 0;   // 上限で落とした局所ライト数
+        std::uint32_t droppedDirectionalLights = 0;
+        std::uint32_t clusterCount = 0;
+        std::uint32_t activeClusters = 0;
+        std::uint32_t maxLightsPerCluster = 0;
+        std::uint32_t clusterAssignments = 0;
+        std::uint32_t truncatedClusterAssignments = 0;
+        std::uint32_t directionalShadowCount = 0;
+        std::uint32_t spotShadowCount = 0;
+        std::uint32_t pointShadowCount = 0;
+        std::uint32_t droppedShadowLights = 0;
+        // エンティティIDごとの影の状態（Inspectorの理由表示用）。
+        std::map<std::uint32_t, ShadowLightStatus> shadowStatusByEntity;
+        // 上限で落とした局所ライトのエンティティID。
+        std::unordered_set<std::uint32_t> droppedLocalLightIds;
+    };
+    const LightFrameStats& GetLightFrameStats() const { return m_lightFrameStats; }
 
     // テクスチャの非同期読み込みが完了するたびに増える世代番号。
     // 統計表示などの再計算判定に使う（読み込み完了後に数値が変わるため）。
@@ -223,6 +247,18 @@ private:
         Core::Color fogColor{0.0f, 0.0f, 0.0f, 0.0f};
         // x: 開始距離、y: 終了距離、z: 密度、w: 方式（0: 線形、1: 指数）
         Core::Color fogParams{0.0f, 0.0f, 0.0f, 0.0f};
+        // Forward+ クラスタ。x: タイルX数、y: タイルY数、z: 深度スライス数、
+        // w: 平行投影（1で線形分割、0で対数分割）
+        Core::Color clusterParams{0.0f, 0.0f, 0.0f, 0.0f};
+        // x: 近平面、y: 遠平面、z: 対数分割の倍率、w: 対数分割の偏り
+        Core::Color clusterDepthParams{0.0f, 0.0f, 0.0f, 0.0f};
+        // x: 主方向性ライトが影を持つ（1で影係数を掛ける）、
+        // y: 追加の方向性ライト数、z: 局所ライト数、w: クラスタ評価有効
+        Core::Color directionalParams{0.0f, 0.0f, 0.0f, 0.0f};
+        // 深度パス用。x: 深度方式（1で距離÷rangeの線形深度）、y: range
+        Core::Color shadowDepthParams{0.0f, 0.0f, 0.0f, 0.0f};
+        // 深度パス用。xyz: ポイントライトの位置（線形深度の計算用）
+        Core::Color shadowLightPosition{0.0f, 0.0f, 0.0f, 0.0f};
     };
     // スキニング入力をシェーダへ渡す（定数とStructuredBufferのバインド）。
     void BindSkinning(const Mesh& mesh, const SkinningData* skinning,
@@ -290,10 +326,84 @@ private:
     };
     // シャドウマップ（深度テクスチャ）を指定解像度で用意する。失敗時は false。
     bool EnsureShadowMap(std::uint32_t mapSize);
-    // 全メッシュの深度をシャドウマップへ描く（半透明サブメッシュは影を落とさない）。
-    void DrawShadowMap(std::vector<RenderItem>& items, const ShadowCamera& shadowCamera);
+    // スポット影用の深度テクスチャ配列（kMaxSpotShadows 枚）を用意する。
+    bool EnsureSpotShadowMaps(std::uint32_t mapSize);
+    // ポイント影用のキューブ配列（kMaxPointShadows 個）を用意する。
+    bool EnsurePointShadowMaps(std::uint32_t mapSize);
+    // 深度パス1回分の条件（描画先・カメラ・深度方式）。
+    struct ShadowPassParams {
+        ID3D11DepthStencilView* depthView = nullptr;
+        std::uint32_t mapSize = 0;
+        Core::Mat4 view = Core::Mat4Identity();
+        Core::Mat4 projection = Core::Mat4Identity();
+        Core::Mat4 viewProjection = Core::Mat4Identity();
+        float depthMode = 0.0f; // 1で距離÷rangeの線形深度（ポイント影用）
+        Core::Vec3 lightPosition{};
+        float range = 1.0f;
+    };
+    // 全メッシュの深度を指定の深度ビューへ描く（半透明サブメッシュは影を落とさない）。
+    void DrawShadowPass(std::vector<RenderItem>& items, const ShadowPassParams& params);
     // 深度パスでメッシュ1件を描く（スキニング＋モーフ適用後の形で影を落とす）。
-    void DrawShadowMesh(RenderItem& item, const ShadowCamera& shadowCamera);
+    void DrawShadowMesh(RenderItem& item, const ShadowPassParams& params);
+    // GPUへ渡す局所ライト（HLSL側の LocalLight とレイアウト一致）。
+    struct GpuLocalLight {
+        Core::Color positionRange;    // xyz: 位置、w: range
+        Core::Color colorType;        // rgb: リニア色×強さ、w: 種類（1: ポイント、2: スポット）
+        Core::Color directionCosOuter; // xyz: スポットの進行方向、w: 外側半角のcos
+        Core::Color spotShadow;       // x: 内側半角のcos、y: 影データ添字（-1: なし）
+    };
+    // GPUへ渡す追加の方向性ライト（HLSL側の DirectionalLight と一致）。
+    struct GpuDirectionalLight {
+        Core::Color directionIntensity; // xyz: 光源への方向、w: 強さ
+        Core::Color colorShadow;        // rgb: 色（表示用sRGB）、w: 影を持つ（1で有効）
+    };
+    // GPUへ渡す影ライト（HLSL側の ShadowLight と一致）。
+    struct GpuShadowLight {
+        Core::Mat4 viewProjection;
+        Core::Color params;        // x: 影の強さ、y: 1テクセル分のUV、z: 深度バイアス、w: 法線バイアス
+        Core::Color positionRange; // xyz: ライト位置、w: range（ポイント影用）
+        Core::Color kindIndex;     // x: 種類（0: スポット、1: ポイント）、y: テクスチャ添字、z: 解像度
+    };
+    // GPUへ渡すクラスタ範囲（HLSL側の uint2 と一致）。
+    struct GpuClusterRange {
+        std::uint32_t offset = 0;
+        std::uint32_t count = 0;
+    };
+    // HLSL側の構造体とレイアウトが一致することを保証する。
+    static_assert(sizeof(GpuLocalLight) == 64, "GpuLocalLight layout mismatch");
+    static_assert(sizeof(GpuDirectionalLight) == 32, "GpuDirectionalLight layout mismatch");
+    static_assert(sizeof(GpuShadowLight) == 112, "GpuShadowLight layout mismatch");
+    static_assert(sizeof(GpuClusterRange) == 8, "GpuClusterRange layout mismatch");
+    // 1フレーム分のライト準備結果（影パスの実行と定数設定に使う）。
+    struct PreparedLights {
+        std::uint32_t primaryDirectionalId = 0; // 主方向性ライト（0: なし＝既定光）
+        bool hasPrimaryDirectional = false;
+        bool hasShadowDirectional = false;
+        std::uint32_t shadowDirectionalId = 0;
+        Core::Vec3 shadowDirectionalToLight{0.4f, 0.8f, -0.3f};
+        float shadowDirectionalStrength = 0.0f;
+        std::uint32_t shadowDirectionalMapSize = 2048;
+        float shadowDirectionalDistance = 40.0f;
+        // スポット影パス（影添字順）。
+        std::vector<SpotShadowCamera> spotCameras;
+        // ポイント影パス（影添字順）。面カメラは実行時に作る。
+        struct PointShadowEntry {
+            Core::Vec3 position{};
+            float range = 10.0f;
+            std::uint32_t mapSize = 1024;
+        };
+        std::vector<PointShadowEntry> pointEntries;
+    };
+    // シーンのライトを集め、クラスタ割り当てと影選択を行い、GPUバッファへ送る。
+    // 主方向性ライトの定数（m_lightDirection 等）もここで設定する。
+    void PrepareLights(const Scene& scene, const Core::Mat4& view,
+                       const Core::Mat4& projection, std::uint32_t viewportWidth,
+                       std::uint32_t viewportHeight);
+    // ライト用バッファと影テクスチャをピクセルシェーダへバインドする。
+    void BindLightingBuffers(ID3D11DeviceContext* context);
+    // 動的構造化バッファの容量が足りなければ作り直す。成功時 true。
+    bool EnsureStructuredCapacity(Graphics::StructuredBuffer& buffer, std::uint32_t slot,
+                                  std::uint32_t stride, std::uint32_t needed);
     // ステンシル方式で選択輪郭を描く（本体の内側には描かれない）。
     // 全対象のシルエットをステンシルに書き、画面上で少しずらして描くことで
     // シルエットに沿った一定の太さの輪郭を作る。
@@ -444,6 +554,7 @@ private:
     Mesh m_sphereMesh;
     Mesh m_wireCubeMesh;
     Mesh m_wireSphereMesh;
+    Mesh m_wireConeMesh; // スポットライトの範囲表示用（頂点が原点、+Zへ開く）
     Mesh m_gridMesh;
     Mesh m_gridXYMesh;
     Mesh m_spriteQuadMesh;
@@ -466,6 +577,36 @@ private:
     bool m_shadowEnabled = false;            // 今フレーム影を描いたか
     Core::Mat4 m_shadowViewProjection = Core::Mat4Identity();
     Core::Color m_shadowParams{0.0f, 0.0f, 0.0f, 0.0f};
+
+    // マルチライト（Forward+）用。バッファは Initialize で作り、
+    // PrepareLights が毎フレーム書き換える。
+    Graphics::StructuredBuffer m_localLightBuffer;
+    Graphics::StructuredBuffer m_directionalLightBuffer;
+    Graphics::StructuredBuffer m_clusterRangeBuffer;
+    Graphics::StructuredBuffer m_clusterIndexBuffer;
+    Graphics::StructuredBuffer m_shadowLightBuffer;
+    bool m_lightBuffersReady = false; // ライト用バッファが使えるか
+    // スポット影（深度テクスチャ配列）。
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> m_spotShadowTexture;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> m_spotShadowView;
+    std::vector<Microsoft::WRL::ComPtr<ID3D11DepthStencilView>> m_spotShadowDepthViews;
+    std::uint32_t m_spotShadowMapSize = 0;
+    std::uint32_t m_spotShadowFailedSize = 0;
+    // ポイント影（深度キューブ配列。面ごとに深度ビューを持つ）。
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> m_pointShadowTexture;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> m_pointShadowView;
+    std::vector<Microsoft::WRL::ComPtr<ID3D11DepthStencilView>> m_pointShadowDepthViews;
+    std::uint32_t m_pointShadowMapSize = 0;
+    std::uint32_t m_pointShadowFailedSize = 0;
+    // PrepareLights が設定する今フレームのライト状態（DrawMesh の定数用）。
+    PreparedLights m_preparedLights;
+    Core::Color m_clusterParams{0.0f, 0.0f, 0.0f, 0.0f};
+    Core::Color m_clusterDepthParams{0.0f, 0.0f, 0.0f, 0.0f};
+    Core::Color m_directionalParams{0.0f, 0.0f, 0.0f, 0.0f};
+    bool m_clustersReady = false;    // クラスタ評価が使えるか
+    bool m_primaryHasShadow = false; // 主方向性ライトが影を持つか
+    LightFrameStats m_lightFrameStats;
+    std::uint64_t m_lastLightDropSignature = ~std::uint64_t{0}; // ログ連発防止用
 
     // ドローコール計測（Render() の開始でリセットし、終了で確定する）。
     DrawCallStats m_currentDrawCallStats;

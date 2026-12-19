@@ -62,12 +62,24 @@ struct MeshRendererComponent {
     std::string materialPath;
 };
 
+// ライトの種類。方向性ライトは全体を照らし、ポイント／スポットは
+// 位置と範囲を持つ局所ライトとして Forward+ のクラスタで評価される。
+enum class LightType {
+    Directional, // 方向性ライト（向きはエンティティの前方）
+    Point,       // ポイントライト（全方向へ放射）
+    Spot,        // スポットライト（前方へ円錐状に放射）
+};
+
 struct LightComponent {
+    LightType type = LightType::Directional;
     Core::Color color{1.0f, 1.0f, 1.0f, 1.0f};
     float intensity = 1.0f;
+    float range = 10.0f; // ポイント／スポットの届く距離（ワールド単位）
+    float spotInnerAngle = 25.0f; // スポットの内側の半角（度。この内側は最大の明るさ）
+    float spotOuterAngle = 40.0f; // スポットの外側の半角（度。この外側は光らない）
     bool castShadow = true;      // このライトでシャドウマップを描くか
     float shadowStrength = 1.0f; // 影の濃さ（0: 影なし、1: 完全に暗くする）
-    float shadowDistance = 40.0f; // 影を描く範囲の半径（カメラ中心、ワールド単位）
+    float shadowDistance = 40.0f; // 影を描く範囲の半径（方向性ライト用。カメラ中心、ワールド単位）
     int shadowMapSize = 2048;     // シャドウマップ解像度（1024 / 2048 / 4096）
     float ambientStrength = 1.0f; // 半球環境光の強さ（0で環境光なし）
 };
@@ -552,7 +564,10 @@ public:
     const Entity* FindMainCamera() const;
     // ライトエンティティ（複数あれば最小ID。なければ nullptr）。
     const Entity* FindLight() const;
-    // 影を有効にしたライトエンティティ（複数あれば最小ID。なければ nullptr）。
+    // 最初の方向性ライト（最小ID）を返す。全体光と太陽の向きに使う。
+    const Entity* FindDirectionalLight() const;
+    // 影を有効にした方向性ライトエンティティ（複数あれば最小ID。なければ nullptr）。
+    // 方向性ライトの影は1灯だけ描くため、その選択に使う。
     const Entity* FindShadowLight() const;
     // メインカメラのビュー行列と投影行列を取得する。メインカメラがなければ false。
     // 投影はカメラの透視/平行設定と画面アスペクト比から作る。

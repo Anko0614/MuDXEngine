@@ -11,6 +11,7 @@
 #include "../Core/Log.h"
 #include "FogMath.h"
 #include "IblMath.h"
+#include "LightMath.h"
 #include "PostProcessMath.h"
 #include "ShadingMath.h"
 #include "nlohmann/json.hpp"
@@ -24,7 +25,7 @@ using Json = nlohmann::json;
 // シーンJSONの現在の形式バージョン。保存時に書き、読み込み時に
 // これより新しい形式は失敗として扱う（未知キーを落として旧形式へ
 // 書き換えてしまう事故を防ぐため）。
-constexpr int kSceneFormatVersion = 24;
+constexpr int kSceneFormatVersion = 25;
 
 // 非有限の成分は0として書き出す（NaN/InfをJSONへ混ぜない）。
 float FiniteOrZero(float value) {
@@ -216,6 +217,22 @@ const char* ColliderShapeToString(ColliderShape shape) {
 
 ColliderShape ColliderShapeFromString(const std::string& text) {
     return text == "Sphere" ? ColliderShape::Sphere : ColliderShape::Box;
+}
+
+const char* LightTypeToString(LightType type) {
+    switch (type) {
+    case LightType::Point: return "Point";
+    case LightType::Spot: return "Spot";
+    case LightType::Directional: return "Directional";
+    }
+    return "Directional";
+}
+
+// 未知の文字列は方向性ライトとして読む（旧形式のライトは方向性ライト）。
+LightType LightTypeFromString(const std::string& text) {
+    if (text == "Point") return LightType::Point;
+    if (text == "Spot") return LightType::Spot;
+    return LightType::Directional;
 }
 
 // JSONテキストの事前検査。深すぎるネストはパーサの再帰で落ちるため弾き、
@@ -1029,11 +1046,22 @@ const Entity* Scene::FindLight() const {
     return best;
 }
 
+const Entity* Scene::FindDirectionalLight() const {
+    const Entity* best = nullptr;
+    for (const Entity& entity : m_entities) {
+        if (entity.light && entity.light->type == LightType::Directional &&
+            (!best || entity.id < best->id)) {
+            best = &entity;
+        }
+    }
+    return best;
+}
+
 const Entity* Scene::FindShadowLight() const {
     const Entity* best = nullptr;
     for (const Entity& entity : m_entities) {
-        if (entity.light && entity.light->castShadow &&
-            (!best || entity.id < best->id)) {
+        if (entity.light && entity.light->type == LightType::Directional &&
+            entity.light->castShadow && (!best || entity.id < best->id)) {
             best = &entity;
         }
     }
@@ -1978,14 +2006,20 @@ Json EntityToJson(const Entity& entity) {
         };
     }
     if (entity.light) {
+        // 保存時にも有効範囲へ丸める（壊れた値がファイルへ残らないようにする）。
+        const LightComponent light = SanitizeLightComponent(*entity.light);
         item["light"] = {
-            {"color", ColorToJson(entity.light->color)},
-            {"intensity", entity.light->intensity},
-            {"castShadow", entity.light->castShadow},
-            {"shadowStrength", entity.light->shadowStrength},
-            {"shadowDistance", entity.light->shadowDistance},
-            {"shadowMapSize", entity.light->shadowMapSize},
-            {"ambientStrength", entity.light->ambientStrength},
+            {"type", LightTypeToString(light.type)},
+            {"color", ColorToJson(light.color)},
+            {"intensity", light.intensity},
+            {"range", light.range},
+            {"spotInnerAngle", light.spotInnerAngle},
+            {"spotOuterAngle", light.spotOuterAngle},
+            {"castShadow", light.castShadow},
+            {"shadowStrength", light.shadowStrength},
+            {"shadowDistance", light.shadowDistance},
+            {"shadowMapSize", light.shadowMapSize},
+            {"ambientStrength", light.ambientStrength},
         };
     }
     if (entity.camera) {
@@ -2366,23 +2400,25 @@ void EntityFromJson(const Json& item, Entity& entity) {
     if (item.contains("light") && item["light"].is_object()) {
         const Json& lightJson = item["light"];
         LightComponent light;
+        // v24以前のシーンには種類が無いため、方向性ライトとして読む。
+        light.type =
+            LightTypeFromString(StringFromJson(lightJson, "type", std::string("Directional")));
         light.color = ColorFromJson(
             lightJson.is_object() ? lightJson.value("color", Json()) : Json(),
             {1.0f, 1.0f, 1.0f, 1.0f});
-        light.intensity = std::clamp(FloatFromJson(lightJson, "intensity", 1.0f), 0.0f, 5.0f);
-        // v14以前のシーンには影設定が無いため、既定値（影あり）で読む。
-        light.castShadow = BoolFromJson(lightJson, "castShadow", true);
-        light.shadowStrength =
-            std::clamp(FloatFromJson(lightJson, "shadowStrength", 1.0f), 0.0f, 1.0f);
-        light.shadowDistance =
-            std::clamp(FloatFromJson(lightJson, "shadowDistance", 40.0f), 1.0f, 500.0f);
-        const int requestedMapSize = IntFromJson(lightJson, "shadowMapSize", 2048);
-        light.shadowMapSize = requestedMapSize <= 1024 ? 1024
-                              : requestedMapSize <= 2048 ? 2048
-                                                         : 4096;
-        light.ambientStrength =
-            std::clamp(FloatFromJson(lightJson, "ambientStrength", 1.0f), 0.0f, 3.0f);
-        entity.light = light;
+        light.intensity = FloatFromJson(lightJson, "intensity", 1.0f);
+        light.range = FloatFromJson(lightJson, "range", 10.0f);
+        light.spotInnerAngle = FloatFromJson(lightJson, "spotInnerAngle", 25.0f);
+        light.spotOuterAngle = FloatFromJson(lightJson, "spotOuterAngle", 40.0f);
+        // v14以前のシーンには影設定が無いため、既定値で読む。
+        // ポイント／スポットは影の描画コストが高いため、指定が無ければ無効にする。
+        light.castShadow = BoolFromJson(lightJson, "castShadow",
+                                        light.type == LightType::Directional);
+        light.shadowStrength = FloatFromJson(lightJson, "shadowStrength", 1.0f);
+        light.shadowDistance = FloatFromJson(lightJson, "shadowDistance", 40.0f);
+        light.shadowMapSize = IntFromJson(lightJson, "shadowMapSize", 2048);
+        light.ambientStrength = FloatFromJson(lightJson, "ambientStrength", 1.0f);
+        entity.light = SanitizeLightComponent(light);
     }
     if (item.contains("camera") && item["camera"].is_object()) {
         const Json& cameraJson = item["camera"];

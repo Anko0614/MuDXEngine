@@ -61,6 +61,83 @@ inline Core::Vec3 GgxSpecular(Core::Vec3 normal, Core::Vec3 lightDir, Core::Vec3
     return {fresnel.x * scale, fresnel.y * scale, fresnel.z * scale};
 }
 
+// 局所ライト（ポイント／スポット）の距離減衰。
+// range の外側では0、内側では窓関数（1-(d/range)^4 の2乗）で滑らかに
+// 落としつつ、距離の2乗に反比例させる（1未満の距離では1で止める）。
+// シェーダ側（SceneRendererのHLSL）と同じ式。
+inline float ComputeDistanceAttenuation(float distance, float range) {
+    const float d = std::max(std::isfinite(distance) ? distance : 0.0f, 0.0f);
+    const float r = std::isfinite(range) ? range : 0.0f;
+    if (r <= 0.0f || d >= r) {
+        return 0.0f;
+    }
+    const float ratio = d / r;
+    const float ratio2 = ratio * ratio;
+    const float window = std::clamp(1.0f - ratio2 * ratio2, 0.0f, 1.0f);
+    return window * window / std::max(d * d, 1.0f);
+}
+
+// スポットライトの円錐減衰。cosAngle は「光源への方向」と
+// 「スポットの進行方向の逆」の内積。内側半角の内側では1、
+// 外側半角の外側では0、その間は滑らかに落とす。
+// シェーダ側（SceneRendererのHLSL）と同じ式。
+inline float ComputeSpotAttenuation(float cosAngle, float cosInner, float cosOuter) {
+    if (cosOuter >= cosInner) {
+        return cosAngle >= cosInner ? 1.0f : 0.0f;
+    }
+    const float t = std::clamp((cosAngle - cosOuter) / (cosInner - cosOuter), 0.0f, 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+}
+
+// 直接光の寄与（拡散＋GGX鏡面）。lightColorLinear は減衰と影係数を
+// 掛ける前のリニア色×強さ。シェーダの直接光計算と同じ式。
+inline Core::Vec3 EvaluateDirectLight(Core::Vec3 normal, Core::Vec3 lightDir,
+                                      Core::Vec3 viewDir, Core::Vec3 albedo,
+                                      float roughness, float metallic,
+                                      Core::Vec3 lightColorLinear) {
+    const float ndl = std::clamp(Core::Vec3Dot(normal, lightDir), 0.0f, 1.0f);
+    if (ndl <= 0.0f) {
+        return {};
+    }
+    const Core::Vec3 specular =
+        GgxSpecular(normal, lightDir, viewDir, roughness, metallic, albedo);
+    const float diffuseScale = ndl * (1.0f - metallic);
+    return {lightColorLinear.x * (albedo.x * diffuseScale + specular.x),
+            lightColorLinear.y * (albedo.y * diffuseScale + specular.y),
+            lightColorLinear.z * (albedo.z * diffuseScale + specular.z)};
+}
+
+// 局所ライト1灯の寄与（影係数を掛ける前）。
+// spotDirection はスポットの進行方向（isSpot が false の場合は使わない）。
+inline Core::Vec3 EvaluateLocalLight(Core::Vec3 normal, Core::Vec3 worldPosition,
+                                     Core::Vec3 viewDir, Core::Vec3 albedo,
+                                     float roughness, float metallic,
+                                     Core::Vec3 lightPosition,
+                                     Core::Vec3 lightColorLinear, float range,
+                                     bool isSpot, Core::Vec3 spotDirection,
+                                     float cosInner, float cosOuter) {
+    const Core::Vec3 toLight = lightPosition - worldPosition;
+    const float distance = toLight.Length();
+    const float attenuation = ComputeDistanceAttenuation(distance, range);
+    if (attenuation <= 0.0f) {
+        return {};
+    }
+    const Core::Vec3 lightDir =
+        distance > 1e-4f ? toLight * (1.0f / distance) : Core::Vec3{0.0f, 1.0f, 0.0f};
+    float spotFactor = 1.0f;
+    if (isSpot) {
+        const float cosAngle = Core::Vec3Dot(lightDir * -1.0f, spotDirection.Normalized());
+        spotFactor = ComputeSpotAttenuation(cosAngle, cosInner, cosOuter);
+        if (spotFactor <= 0.0f) {
+            return {};
+        }
+    }
+    const float scale = attenuation * spotFactor;
+    return EvaluateDirectLight(normal, lightDir, viewDir, albedo, roughness, metallic,
+                               {lightColorLinear.x * scale, lightColorLinear.y * scale,
+                                lightColorLinear.z * scale});
+}
+
 // PBRテクスチャのチャンネル規約と、スカラー×テクスチャの合成。
 // AOはR成分、粗さはG成分、金属度はB成分を使う（グレースケール単体でも
 // ORMパックでも同じ式で働く）。シェーダ側（SceneRendererのHLSL）と同じ式。

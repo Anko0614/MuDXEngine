@@ -140,6 +140,9 @@
     <ClInclude Include="src\Engine\MeshStatsInfo.h">
       <Filter>src\Engine</Filter>
     </ClInclude>
+    <ClInclude Include="src\Engine\LightMath.h">
+      <Filter>src\Engine</Filter>
+    </ClInclude>
     <ClInclude Include="src\Engine\ShadowMapMath.h">
       <Filter>src\Engine</Filter>
     </ClInclude>
