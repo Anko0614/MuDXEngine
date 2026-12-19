@@ -43,10 +43,21 @@ public:
                         bool srgb = false);
     bool CreateFromPixels(ID3D11Device* device, const std::uint8_t* rgbaPixels,
                           std::uint32_t width, std::uint32_t height, bool srgb = false);
+    // 処理済みデータ（ミップチェーン付き、BC圧縮可）から作成する。
+    // mipData はレベルごとのデータ（BC形式はブロック列、RGBA8はピクセル列）。
+    // hasAlpha / midAlphaRatio はレベル0の元ピクセルから集計済みの値を渡す。
+    bool CreateFromMipData(ID3D11Device* device, DXGI_FORMAT format, std::uint32_t width,
+                           std::uint32_t height,
+                           const std::vector<std::vector<std::uint8_t>>& mipData,
+                           bool hasAlpha, float midAlphaRatio);
 
     ID3D11ShaderResourceView* GetView() const { return m_view.Get(); }
     std::uint32_t GetWidth() const { return m_width; }
     std::uint32_t GetHeight() const { return m_height; }
+    DXGI_FORMAT GetDxgiFormat() const { return m_format; }
+    std::uint32_t GetMipLevels() const { return m_mipLevels; }
+    // GPU上のバイト数（アップロードした全ミップの合計）。
+    std::uint64_t GetByteSize() const { return m_byteSize; }
     // アルファ情報（読み込み時に集計）。半透明・切り抜き判定に使う。
     bool HasAlpha() const { return m_hasAlpha; }          // 透明・半透明ピクセルがある
     float MidAlphaRatio() const { return m_midAlphaRatio; } // 中間アルファ（0/255以外）の割合
@@ -58,9 +69,16 @@ private:
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> m_view;
     std::uint32_t m_width = 0;
     std::uint32_t m_height = 0;
+    DXGI_FORMAT m_format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    std::uint32_t m_mipLevels = 1;
+    std::uint64_t m_byteSize = 0;
     bool m_hasAlpha = false;
     float m_midAlphaRatio = 0.0f;
 };
+
+// DXGI形式がテクスチャ作成とシェーダサンプルに対応しているか調べる。
+// BC7等が使えない古い環境ではインポート側が下位形式へ落とすために使う。
+bool IsDxgiTextureFormatSupported(ID3D11Device* device, DXGI_FORMAT format);
 
 // デコード済みのRGBAピクセル（GPUへはまだ送っていない）。
 // デコードはCPU処理のみで、ワーカースレッドで実行できる。

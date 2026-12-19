@@ -1,5 +1,6 @@
 #pragma once
 
+#include <map>
 #include <set>
 #include <string>
 #include <vector>
@@ -7,6 +8,7 @@
 #include "../Engine/IblMath.h"
 #include "../Engine/Material.h"
 #include "../Engine/Scene.h"
+#include "../Engine/TextureProcessing.h"
 
 namespace MuDX::Editor {
 
@@ -116,6 +118,59 @@ inline void CollectMaterialTexturePaths(const std::string& materialJsonText,
     add(material.metallicTexturePath);
     add(material.ambientOcclusionTexturePath);
     add(material.emissiveTexturePath);
+}
+
+// クッキング用に、テクスチャごとの用途（色/法線/データ/2D）を集める。
+// 用途で圧縮形式とsRGBが変わるため、参照スロットごとに記録する。
+inline void CollectSceneTextureUsages(
+    const Engine::Scene& scene,
+    std::map<std::string, std::set<Engine::TextureUsage>>& usages) {
+    const auto add = [&usages](const std::string& path, Engine::TextureUsage usage) {
+        if (!path.empty()) {
+            usages[path].insert(usage);
+        }
+    };
+    for (const Engine::Entity& entity : scene.GetEntities()) {
+        if (entity.meshRenderer) {
+            add(entity.meshRenderer->texturePath, Engine::TextureUsage::Color);
+            add(entity.meshRenderer->emissiveTexturePath, Engine::TextureUsage::Color);
+            add(entity.meshRenderer->normalTexturePath, Engine::TextureUsage::Normal);
+            add(entity.meshRenderer->roughnessTexturePath, Engine::TextureUsage::Data);
+            add(entity.meshRenderer->metallicTexturePath, Engine::TextureUsage::Data);
+            add(entity.meshRenderer->ambientOcclusionTexturePath,
+                Engine::TextureUsage::Data);
+        }
+        if (entity.spriteRenderer) {
+            add(entity.spriteRenderer->texturePath, Engine::TextureUsage::Sprite);
+        }
+        if (entity.particleEmitter) {
+            add(entity.particleEmitter->texturePath, Engine::TextureUsage::Sprite);
+        }
+        if (entity.uiElement) {
+            add(entity.uiElement->texturePath, Engine::TextureUsage::Sprite);
+        }
+    }
+}
+
+// マテリアルアセット内のテクスチャ用途を集める（クッキング用）。
+inline void CollectMaterialTextureUsages(
+    const std::string& materialJsonText,
+    std::map<std::string, std::set<Engine::TextureUsage>>& usages) {
+    Engine::MaterialData material;
+    if (!Engine::ParseMaterialJson(materialJsonText, material)) {
+        return;
+    }
+    const auto add = [&usages](const std::string& path, Engine::TextureUsage usage) {
+        if (!path.empty()) {
+            usages[path].insert(usage);
+        }
+    };
+    add(material.baseColorTexturePath, Engine::TextureUsage::Color);
+    add(material.emissiveTexturePath, Engine::TextureUsage::Color);
+    add(material.normalTexturePath, Engine::TextureUsage::Normal);
+    add(material.roughnessTexturePath, Engine::TextureUsage::Data);
+    add(material.metallicTexturePath, Engine::TextureUsage::Data);
+    add(material.ambientOcclusionTexturePath, Engine::TextureUsage::Data);
 }
 
 } // namespace MuDX::Editor

@@ -309,8 +309,7 @@ inline SceneStats ComputeSceneStats(const Engine::Scene& scene,
     for (const auto& [key, ref] : uniqueTextures) {
         (void)key;
         if (ref.resolved) {
-            stats.estimatedTextureBytes +=
-                Engine::EstimateTextureBytes(ref.width, ref.height);
+            stats.estimatedTextureBytes += Engine::EstimateTextureBytes(ref);
         } else {
             ++stats.unresolvedTextureCount;
         }

@@ -25,7 +25,7 @@ using Json = nlohmann::json;
 // シーンJSONの現在の形式バージョン。保存時に書き、読み込み時に
 // これより新しい形式は失敗として扱う（未知キーを落として旧形式へ
 // 書き換えてしまう事故を防ぐため）。
-constexpr int kSceneFormatVersion = 25;
+constexpr int kSceneFormatVersion = 26;
 
 // 非有限の成分は0として書き出す（NaN/InfをJSONへ混ぜない）。
 float FiniteOrZero(float value) {
@@ -84,6 +84,11 @@ float FloatFromJson(const Json& json, const char* key, float fallback) {
 // -1 は「モデル側の値を使う」印のため、下限は -1 まで許す。
 float ClampMaterialOverride(float value, float maxValue, float fallback) {
     return std::isfinite(value) ? std::clamp(value, -1.0f, maxValue) : fallback;
+}
+
+// LODバイアスの保存時クランプ（非有限値は既定の1へ）。
+float ClampLodBias(float value) {
+    return std::isfinite(value) ? std::clamp(value, 0.1f, 10.0f) : 1.0f;
 }
 
 // 整数値を型確認付きで読む（型違いの手書きJSONでシーン全体を落とさない）。
@@ -1948,6 +1953,8 @@ Json EntityToJson(const Entity& entity) {
                                    -1.0f)},
             {"ambientOcclusionTexture", entity.meshRenderer->ambientOcclusionTexturePath},
             {"material", entity.meshRenderer->materialPath},
+            {"lodBias", ClampLodBias(entity.meshRenderer->lodBias)},
+            {"forcedLod", std::clamp(entity.meshRenderer->forcedLod, -1, 2)},
         };
     }
     if (entity.spriteRenderer) {
@@ -2327,6 +2334,8 @@ void EntityFromJson(const Json& item, Entity& entity) {
         mesh.ambientOcclusionTexturePath =
             StringFromJson(meshJson, "ambientOcclusionTexture", std::string{});
         mesh.materialPath = StringFromJson(meshJson, "material", std::string{});
+        mesh.lodBias = ClampLodBias(FloatFromJson(meshJson, "lodBias", 1.0f));
+        mesh.forcedLod = std::clamp(IntFromJson(meshJson, "forcedLod", -1), -1, 2);
         entity.meshRenderer = mesh;
     }
     if (item.contains("sprite") && item["sprite"].is_object()) {

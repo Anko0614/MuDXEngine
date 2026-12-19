@@ -255,6 +255,31 @@ namespace MuDX::Editor {
     X(MeshAoTexture,                                                                      \
       "AOテクスチャの上書きです（R成分）。未設定ならモデルのものを使います。")         \
     X(AssetNewMaterial, "新しいマテリアルファイルを作成します。")                        \
+    /* ---- インポート設定 ---- */                                                        \
+    X(ImportSettingsHeader,                                                               \
+      "選択したアセットの取り込み設定です。\n設定は .meta.json に保存され、変換結果はキャッシュされます。") \
+    X(ImportCompression,                                                                  \
+      "テクスチャの圧縮方式です。Autoは用途で決まります\n（色とデータはBC7、法線はBC5、2D画像は無圧縮）。\nNoneは従来どおり無圧縮で読み込みます。") \
+    X(ImportMaxSize,                                                                      \
+      "テクスチャの長辺の上限ピクセル数です。0で無制限です。\n大きな画像を縮小してメモリを節約します。") \
+    X(ImportColorSpace,                                                                   \
+      "画像の色空間です。色の画像はsRGB、\n法線や粗さ等のデータはLinearが正しくなります。\nAutoは用途で決まります。") \
+    X(ImportMipMaps,                                                                      \
+      "遠くの表示を滑らかにする縮小画像（ミップ）の生成です。\nAutoは圧縮が有効なときに生成します。") \
+    X(ImportApply,                                                                        \
+      "設定を保存して再インポートします。\n変換結果はキャッシュされ、次回から高速に読み込まれます。") \
+    X(ImportPlayReason,                                                                   \
+      "Play中はインポート設定を変更できません。\n設定はファイルへ保存されるためです。") \
+    X(ImportLodEnabled,                                                                   \
+      "遠くのモデルを軽い形状（LOD）で描くための自動生成です。\n無効にすると常に元の形状で描きます。") \
+    X(ImportLodLevels, "生成するLODの段数です（0〜2）。")                                \
+    X(ImportLodRatio,                                                                     \
+      "LODで残す三角形の割合です。小さいほど軽くなりますが、\n形の崩れも大きくなります。") \
+    X(ImportLodDisabledReason, "LOD生成が無効なため変更できません。")                     \
+    X(MeshLodBias,                                                                        \
+      "LODの切り替え距離の調整です。大きいほど遠くまで細かい形状で描きます。")         \
+    X(MeshForcedLod,                                                                      \
+      "使うLODを固定します（Autoは距離で自動選択）。\n見た目の確認用です。")             \
     /* ---- Sprite Renderer ---- */                                                        \
     X(SpriteTexture, "表示する2D画像です。")                                              \
     X(SpriteColor, "画像に掛ける色です。透明度（アルファ）も設定できます。")              \

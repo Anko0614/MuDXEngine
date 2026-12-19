@@ -171,6 +171,7 @@
     <ClInclude Include="src\Editor\Shortcuts.h" />
     <ClInclude Include="src\Editor\CameraBookmarks.h" />
     <ClInclude Include="src\Editor\AxisViews.h" />
+    <ClInclude Include="src\Editor\ImportSettingsPanel.h" />
     <ClInclude Include="src\Editor\InspectorFields.h" />
     <ClInclude Include="src\Editor\EditorTooltips.h" />
     <ClInclude Include="src\Editor\MaterialEditing.h" />

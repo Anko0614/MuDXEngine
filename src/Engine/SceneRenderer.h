@@ -1,9 +1,13 @@
 #pragma once
 
+#include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <map>
+#include <mutex>
 #include <set>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -16,6 +20,7 @@
 #include "../Graphics/Shader.h"
 #include "../Graphics/Texture.h"
 #include "AnimationSystem.h"
+#include "AssetImport.h"
 #include "Camera.h"
 #include "FogMath.h"
 #include "Font.h"
@@ -23,10 +28,12 @@
 #include "LightMath.h"
 #include "MeshStatsInfo.h"
 #include "Material.h"
+#include "MeshLod.h"
 #include "ModelLoader.h"
 #include "ParticleSystem.h"
 #include "Scene.h"
 #include "ScreenUi.h"
+#include "TextureImporter.h"
 #include "SkyMath.h"
 #include "ShadowMapMath.h"
 
@@ -36,6 +43,7 @@ namespace MuDX::Engine {
 // ライティングは平行光源＋環境光。選択中エンティティの枠と地面グリッドも描ける。
 class SceneRenderer {
 public:
+    ~SceneRenderer(); // LOD生成ワーカーを停止する
     bool Initialize(Graphics::GraphicsDevice& graphics);
 
     // アセット相対パスの解決基準フォルダ（エディタ: シーンのフォルダ、Player: exeのフォルダ）。
@@ -109,7 +117,16 @@ public:
     // テクスチャの非同期読み込みが完了するたびに増える世代番号。
     // 統計表示などの再計算判定に使う（読み込み完了後に数値が変わるため）。
     std::uint64_t GetTextureLoadGeneration() const {
-        return m_textureDecoder.GetGeneration();
+        return m_textureDecoder.GetGeneration() + m_textureImporter.GetGeneration();
+    }
+
+    // インポートキャッシュへの書き込みを許可するか（Playerでは配布
+    // フォルダを汚さないよう無効化する）。
+    // GPUの圧縮形式対応状況（Build Gameのクッキングで使う）。
+    TextureFormatSupport GetTextureFormatSupport() const { return m_formatSupport; }
+    void SetImportCacheWriteEnabled(bool enabled) {
+        m_textureImporter.SetCacheWriteEnabled(enabled);
+        m_lodCacheWriteEnabled = enabled;
     }
 
     // エンティティのメッシュ統計情報を取得する（エディタのScene Stats用）。
@@ -117,10 +134,10 @@ public:
     // （描画時と同じキャッシュを使う）。読み込めない場合は代替メッシュ
     // （立方体）の数値を返し、resolved を false にする。
     bool GetMeshStatsInfo(const Entity& entity, MeshStatsInfo& out);
-    // テクスチャパスの統計情報を取得する（modelTexture はモデル用sRGB
-    // キャッシュ側か）。参照を返せた場合は true（読み込み失敗でも
+    // テクスチャパスの統計情報を取得する（usage は描画時の用途で、
+    // 圧縮形式の解決に使う）。参照を返せた場合は true（読み込み失敗でも
     // resolved=false の参照を返す）。空パスは false。
-    bool GetTextureStatsInfo(const std::string& relativePath, bool modelTexture,
+    bool GetTextureStatsInfo(const std::string& relativePath, TextureUsage usage,
                              MeshTextureStatsRef& out);
     // スカイボックス用パノラマ画像の統計情報を取得する（縮小読み込みした
     // 実テクスチャの寸法を返す）。参照を返せた場合は true。空パスは false。
@@ -182,6 +199,20 @@ private:
         Graphics::VertexBuffer vertexBuffer;
         Graphics::IndexBuffer indexBuffer;
         std::vector<SubMesh> subMeshes;
+        // LOD（段1以降）。頂点バッファはLOD0と共有し、インデックス
+        // バッファとサブメッシュ範囲だけを段ごとに持つ。
+        struct LodLevel {
+            Graphics::IndexBuffer indexBuffer;
+            std::vector<std::uint32_t> subMeshOffsets;
+            std::vector<std::uint32_t> subMeshCounts;
+            std::uint32_t triangleCount = 0;
+        };
+        std::vector<LodLevel> lodLevels;
+        std::uint32_t triangleCount = 0; // LOD0の三角形数（統計用）
+        // 利用可能なLOD段数（LOD0を含む）。
+        int AvailableLodLevels() const {
+            return 1 + static_cast<int>(lodLevels.size());
+        }
         // モデル空間のバウンディング球（サムネイルのカメラ計算用）。
         Core::Vec3 boundsCenter{};
         float boundsRadius = 0.5f;
@@ -308,7 +339,24 @@ private:
                   bool transparentPass = false, const SkinningData* skinning = nullptr,
                   bool receiveShadow = true,
                   const MeshMaterialParams& material = DefaultMeshMaterialParams(),
-                  DrawCallKind drawCallKind = DrawCallKind::Main);
+                  DrawCallKind drawCallKind = DrawCallKind::Main, int lodLevel = 0);
+    // LOD生成をワーカースレッドへ依頼する（完了まではLOD0で描く）。
+    void RequestLodGeneration(const std::string& relativePath,
+                              std::vector<ModelVertex> vertices,
+                              std::vector<std::uint32_t> indices,
+                              std::vector<ModelSubMesh> subMeshes, ModelSkeleton skeleton,
+                              std::vector<char> morphReferenced,
+                              const ModelImportSettings& settings,
+                              std::uint64_t contentHash, std::uint64_t fingerprint);
+    // 完了したLOD生成をGPUへ反映する（Renderの先頭で呼ぶ）。
+    void ProcessLodResults();
+    // LOD生成ワーカーの本体。
+    void LodWorkerLoop();
+    // メッシュへLODバッファ群を作成する。作成できた段数を返す。
+    int UploadLodLevels(Mesh& mesh, const std::vector<LodMeshData>& lods);
+    // エンティティのLOD段を決める（投影サイズ＋ヒステリシス）。
+    int SelectEntityLod(const Entity& entity, const Mesh& mesh, const Core::Mat4& world,
+                        const Core::Mat4& projection);
     // メッシュエンティティ1件分の描画情報（影・本体・半透明・輪郭で共通）。
     // スキニング入力は1回だけ作り、全パスで同じポーズを使う。
     struct RenderItem {
@@ -323,6 +371,7 @@ private:
         MeshMaterialParams material; // マテリアル情報（アセットまたはインライン）
         SkinningData skinning;
         bool hasSkinning = false;
+        int lodLevel = 0; // このフレームで使うLOD段（本体・半透明・輪郭で共通）
     };
     // シャドウマップ（深度テクスチャ）を指定解像度で用意する。失敗時は false。
     bool EnsureShadowMap(std::uint32_t mapSize);
@@ -468,9 +517,20 @@ private:
 
     // 相対パスのテクスチャを取得する（キャッシュ付き）。読み込みは非同期で、
     // 完了するまでは白テクスチャを返す。失敗時も白テクスチャ。
-    Graphics::Texture& GetTexture(const std::string& relativePath);
+    // usage は圧縮形式と色空間の既定を決める用途（データ系はリニアで読む）。
+    Graphics::Texture& GetTexture(const std::string& relativePath,
+                                  TextureUsage usage = TextureUsage::Data);
     // モデル用テクスチャを取得する（sRGBとして読む。キャッシュ付き、非同期）。
     Graphics::Texture& GetModelTexture(const std::string& relativePath);
+    // インポート設定と用途から処理条件を解決する（設定はパスごとにキャッシュする）。
+    TextureProcessOptions OptionsForTexture(const std::string& relativePath,
+                                            TextureUsage usage, bool defaultSrgb);
+    // テクスチャキャッシュのキー（パス＋解決済み条件の指紋）。
+    static std::string ImportedTextureKey(const std::string& relativePath,
+                                          const TextureProcessOptions& options);
+    // 処理済みテクスチャをGPUへ送ってキャッシュへ入れる。成功時 true。
+    bool UploadImportedTexture(const std::string& key, const std::string& relativePath,
+                               ProcessedTexture&& processed);
     // スカイボックス用パノラマ画像を取得する。巨大画像の同期デコードで
     // 固まらないよう長辺を制限して縮小読み込みし、パスごとに1枚だけ保持する。
     // 読み込み中・読み込めない場合は nullptr（同じパスでは再試行しない）。
@@ -478,9 +538,10 @@ private:
     // 非同期読み込みが完了したテクスチャをGPUへ送り、キャッシュへ入れる。
     // メインスレッドから呼ぶこと（Render の開始時など）。
     void ProcessCompletedTextureLoads();
-    // テクスチャを同期読み込みしてキャッシュへ入れる（成功時 true）。
+    // テクスチャを同期インポートしてキャッシュへ入れる（成功時 true）。
     // サムネイル描画のように、その場で実テクスチャが必要な場合に使う。
-    bool LoadTextureSync(const std::string& relativePath, bool srgb);
+    bool LoadTextureSync(const std::string& relativePath, TextureUsage usage,
+                         bool defaultSrgb);
     // 相対パスのOBJモデルを取得する（キャッシュ付き）。失敗時は立方体。
     Mesh& GetModelMesh(const std::string& relativePath);
     std::wstring ResolveAssetPath(const std::string& relativePath) const;
@@ -615,9 +676,44 @@ private:
 
     std::wstring m_assetBaseDirectory;
     std::map<std::string, FontEntry> m_fontCache;
-    std::map<std::string, Graphics::Texture> m_textureCache;
-    std::map<std::string, Graphics::Texture> m_modelTextureCache; // sRGBで読んだモデル用
+    // インポート済みテクスチャのキャッシュ。キーは「パス＋解決済み条件の
+    // 指紋」で、同じファイルでも用途（色/法線/データ）ごとに別テクスチャ
+    // になりうる（圧縮形式が変わるため）。
+    std::map<std::string, Graphics::Texture> m_importedTextures;
+    std::set<std::string> m_failedTextureKeys; // インポート失敗済みキー
+    // パスごとのインポート設定キャッシュ（metaファイルの再読み込みを避ける）。
+    std::map<std::string, TextureImportSettings> m_importSettingsCache;
+    TextureFormatSupport m_formatSupport; // Initialize でGPU対応を調べる
     std::map<std::string, Mesh> m_modelCache;
+    // LOD生成ワーカー（生成は非同期、完了後にバッファをアップロードする）。
+    struct LodJob {
+        std::string path;
+        std::vector<ModelVertex> vertices;
+        std::vector<std::uint32_t> indices;
+        std::vector<ModelSubMesh> subMeshes;
+        ModelSkeleton skeleton;
+        std::vector<char> morphReferenced;
+        ModelImportSettings settings;
+        std::uint64_t contentHash = 0;
+        std::uint64_t fingerprint = 0;
+        std::uint64_t generation = 0;
+    };
+    struct LodResult {
+        std::string path;
+        std::vector<LodMeshData> lods;
+        std::uint64_t generation = 0;
+    };
+    std::thread m_lodThread;
+    std::mutex m_lodMutex;
+    std::condition_variable m_lodCondition;
+    std::deque<LodJob> m_lodJobs;
+    std::deque<LodResult> m_lodResults;
+    bool m_lodThreadStop = false;
+    bool m_lodThreadStarted = false;
+    bool m_lodCacheWriteEnabled = true; // Playerでは無効化する
+    std::map<std::string, std::uint64_t> m_lodGenerationByPath;
+    // エンティティごとの現在のLOD段（ヒステリシス用）。
+    std::unordered_map<std::uint32_t, int> m_lodStateByEntity;
     std::set<std::string> m_failedAssets; // 読み込み失敗済み（再試行とログ連発を防ぐ）
     // マテリアルアセットのキャッシュ。ファイルのサイズと更新時刻で
     // 変更を検知し、外部編集にも追随する。
@@ -632,10 +728,13 @@ private:
     std::map<std::string, MaterialEntry> m_materialCache;
     std::map<std::string, MaterialData> m_materialPreviews; // 編集中プレビュー
     std::uint64_t m_materialGeneration = 0;
-    // テクスチャの非同期デコード。大きな画像の同期デコードがメインスレッドを
-    // 数秒以上占有してフリーズに見えるのを防ぐ。キーは用途プレフィックス付き。
+    // テクスチャの非同期デコード（スカイボックス用パノラマ画像）。
+    // 大きな画像の同期デコードがメインスレッドを数秒以上占有して
+    // フリーズに見えるのを防ぐ。
     Graphics::AsyncImageDecoder m_textureDecoder;
-    // 非同期読み込みを依頼したキー一覧（完了反映の走査対象）。
+    // テクスチャのインポート変換（デコード・圧縮・キャッシュ）。
+    TextureImporter m_textureImporter;
+    // 非同期インポートを依頼したキー一覧（完了反映の走査対象）。
     std::vector<std::string> m_pendingTextureKeys;
     // true の間はテクスチャを同期読み込みする（モデルサムネイル描画用）。
     bool m_syncTextureLoads = false;

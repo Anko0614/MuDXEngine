@@ -60,6 +60,11 @@ struct MeshRendererComponent {
     // 使わない（解除するとインライン値へ戻る）。テクスチャ未設定の
     // スロットはモデル側のテクスチャへフォールバックする。
     std::string materialPath;
+    // LOD（距離で形状を軽くする）。lodBias は切り替え距離の倍率
+    // （大きいほど遠くまで細かい形状で描く）。forcedLod は使う段の固定
+    // （-1: 自動、0〜2: 固定。見た目の確認用）。
+    float lodBias = 1.0f;
+    int forcedLod = -1;
 };
 
 // ライトの種類。方向性ライトは全体を照らし、ポイント／スポットは
