@@ -101,12 +101,6 @@ public:
         return true;
     }
 
-    // 記録を捨てて次回依頼で再生成させる（インポート設定変更時など、
-    // ファイル自体の更新情報が変わらない場合に使う）。
-    void Invalidate(const std::string& path) {
-        m_entries.erase(path);
-    }
-
     // 生成中（Generating）の依頼を生成待ちへ戻す。非同期デコードの完了待ちなど、
     // 生成を次フレーム以降へ持ち越したい場合に使う。状態が Generating で
     // なければ何もしない。
