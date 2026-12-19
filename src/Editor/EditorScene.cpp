@@ -254,6 +254,7 @@ enum class DialogKind {
     Audio,
     Motion,
     Prefab,
+    Material,
 };
 
 std::wstring ShowFileDialog(HWND owner, bool saveDialog, DialogKind kind,
@@ -331,6 +332,13 @@ std::wstring ShowFileDialog(HWND owner, bool saveDialog, DialogKind kind,
         };
         dialog->SetFileTypes(static_cast<UINT>(std::size(filters)), filters);
         dialog->SetDefaultExtension(L"prefab.json");
+    } else if (kind == DialogKind::Material) {
+        const COMDLG_FILTERSPEC filters[] = {
+            {L"MuDX Material (*.material.json)", L"*.material.json"},
+            {L"All Files (*.*)", L"*.*"},
+        };
+        dialog->SetFileTypes(static_cast<UINT>(std::size(filters)), filters);
+        dialog->SetDefaultExtension(L"material.json");
     } else if (kind == DialogKind::Asset) {
         const COMDLG_FILTERSPEC filters[] = {
             {L"Assets (*.png;*.jpg;*.jpeg;*.bmp;*.obj;*.fbx;*.cs)",
@@ -422,6 +430,10 @@ bool IsPrefabPath(const std::string& path) {
     return ClassifyAssetPath(path) == AssetKind::Prefab;
 }
 
+bool IsMaterialPath(const std::string& path) {
+    return ClassifyAssetPath(path) == AssetKind::Material;
+}
+
 // フルパスをプロジェクト基準の相対パス（UTF-8、'/'区切り）へ変換する。
 // プロジェクト外（別ドライブを含む）の場合は false。判定はパス要素単位で
 // 行うため、'..data' のような名前のフォルダを外扱いしない。
@@ -468,6 +480,7 @@ ImVec4 AssetKindColor(AssetKind kind) {
     case AssetKind::Audio: return {1.00f, 0.60f, 0.85f, 1.0f};
     case AssetKind::Font: return {0.80f, 0.70f, 1.00f, 1.0f};
     case AssetKind::Prefab: return {0.45f, 0.95f, 0.85f, 1.0f};
+    case AssetKind::Material: return {0.95f, 0.55f, 0.95f, 1.0f};
     case AssetKind::Scene: return {1.00f, 0.70f, 0.40f, 1.0f};
     case AssetKind::Other: return {0.70f, 0.70f, 0.70f, 1.0f};
     }
@@ -1634,8 +1647,8 @@ bool EditorScene::ApplyAlignDeltas(const std::vector<AlignItem>& items,
     if (afterJson == beforeJson) {
         return true;
     }
-    m_undoHistory.PushSnapshot(beforeJson, undoLabel);
-    m_undoHistory.SetLastCommitted(afterJson);
+    m_undoHistory.PushSnapshot(beforeJson, undoLabel, CurrentMaterialAuxiliary());
+    m_undoHistory.SetLastCommitted(afterJson, CurrentMaterialAuxiliary());
     // 対象が差し替わったため、ギズモの開始状態を取り直す。
     m_gizmoDragging = false;
     m_multiDragSession.End();
@@ -2165,18 +2178,98 @@ void EditorScene::FrameUpdate(float deltaTime) {
     }
 }
 
+void EditorScene::EnsureMaterialEditCallbacks() {
+    if (m_materialEditReady) {
+        return;
+    }
+    m_materialEditReady = true;
+    m_materialEdit.readFile = [this](const std::string& path, std::string& text) {
+        std::filesystem::path fullPath;
+        std::string normalized;
+        if (!TryResolveProjectPath(std::filesystem::path(GetProjectDirectory()), path,
+                                   fullPath, normalized)) {
+            return false;
+        }
+        return ReadTextFile(fullPath.wstring(), text);
+    };
+    m_materialEdit.writeFile = [this](const std::string& path, const std::string& text) {
+        std::filesystem::path fullPath;
+        std::string normalized;
+        if (!TryResolveProjectPath(std::filesystem::path(GetProjectDirectory()), path,
+                                   fullPath, normalized)) {
+            return false;
+        }
+        return WriteTextFile(fullPath.wstring(), text);
+    };
+}
+
+bool EditorScene::EnsureMaterialTracked(const std::string& path,
+                                        Engine::MaterialData& outCurrent) {
+    EnsureMaterialEditCallbacks();
+    Engine::MaterialData baseline;
+    bool isNewTracking = false;
+    if (!m_materialEdit.BeginTracking(path, outCurrent, baseline, isNewTracking)) {
+        return false;
+    }
+    if (isNewTracking) {
+        // 編集前の内容を基準として全履歴スナップショットへ挿入する
+        // （どの時点へ戻っても編集前の内容へ復元できるようにする）。
+        m_undoHistory.TransformAuxiliary([&path, &baseline](std::string& auxiliary) {
+            auxiliary = MaterialEditSession::InsertBaseline(auxiliary, path, baseline);
+        });
+    }
+    return true;
+}
+
+bool EditorScene::CommitMaterialPreview() {
+    if (!m_materialEdit.HasPreview()) {
+        return true;
+    }
+    const std::string path = m_materialEdit.PreviewPath();
+    const bool committed = m_materialEdit.CommitPreview();
+    m_sceneRenderer.ClearMaterialPreview(path);
+    if (!committed) {
+        Core::LogError("Editor: material save failed: " + path);
+    }
+    return committed;
+}
+
+bool EditorScene::ApplyMaterialAuxiliary(const std::string& auxiliary) {
+    EnsureMaterialEditCallbacks();
+    if (m_materialEdit.HasPreview()) {
+        m_sceneRenderer.ClearMaterialPreview(m_materialEdit.PreviewPath());
+    }
+    if (!m_materialEdit.ApplyAuxiliaryJson(auxiliary)) {
+        return false;
+    }
+    // 書き戻したファイルを描画側へ即時反映させる。
+    for (const std::string& path : m_materialEdit.TrackedPaths()) {
+        m_sceneRenderer.ForgetAsset(path);
+    }
+    return true;
+}
+
 void EditorScene::Undo() {
     if (m_playing) {
         return;
     }
     const std::string* target = m_undoHistory.UndoTarget();
-    if (!target) {
+    const std::string* auxiliaryTarget = m_undoHistory.UndoTargetAuxiliary();
+    if (!target || !auxiliaryTarget) {
         return;
     }
     const std::string current = m_scene.Serialize();
+    const std::string currentAuxiliary = CurrentMaterialAuxiliary();
     const std::string json = *target;
+    const std::string auxiliary = *auxiliaryTarget;
+    // マテリアルファイルの書き戻しに失敗したらUndo自体を中止する
+    // （シーンだけ戻ってマテリアルが食い違う状態を避ける）。
+    if (!ApplyMaterialAuxiliary(auxiliary)) {
+        Core::LogWarning("Editor: undo failed (material could not be restored)");
+        return;
+    }
     if (m_scene.Deserialize(json)) {
-        m_undoHistory.ConfirmUndo(current);
+        m_undoHistory.ConfirmUndo(current, currentAuxiliary);
         // 対象が差し替わったため、ギズモの開始状態を取り直す
         // （古い開始行列のまま適用するとUndoが打ち消される）。
         m_gizmoDragging = false;
@@ -2184,6 +2277,7 @@ void EditorScene::Undo() {
         PruneSelection();
         Core::LogInfo("Editor: undo");
     } else {
+        ApplyMaterialAuxiliary(currentAuxiliary); // マテリアルを元へ戻す
         Core::LogWarning("Editor: undo failed (history entry could not be applied)");
     }
 }
@@ -2193,18 +2287,26 @@ void EditorScene::Redo() {
         return;
     }
     const std::string* target = m_undoHistory.RedoTarget();
-    if (!target) {
+    const std::string* auxiliaryTarget = m_undoHistory.RedoTargetAuxiliary();
+    if (!target || !auxiliaryTarget) {
         return;
     }
     const std::string current = m_scene.Serialize();
+    const std::string currentAuxiliary = CurrentMaterialAuxiliary();
     const std::string json = *target;
+    const std::string auxiliary = *auxiliaryTarget;
+    if (!ApplyMaterialAuxiliary(auxiliary)) {
+        Core::LogWarning("Editor: redo failed (material could not be restored)");
+        return;
+    }
     if (m_scene.Deserialize(json)) {
-        m_undoHistory.ConfirmRedo(current);
+        m_undoHistory.ConfirmRedo(current, currentAuxiliary);
         m_gizmoDragging = false;
         m_multiDragSession.End();
         PruneSelection();
         Core::LogInfo("Editor: redo");
     } else {
+        ApplyMaterialAuxiliary(currentAuxiliary);
         Core::LogWarning("Editor: redo failed (history entry could not be applied)");
     }
 }
@@ -2214,19 +2316,27 @@ void EditorScene::JumpUndoHistory(int delta) {
         return;
     }
     const std::string* target = m_undoHistory.JumpTarget(delta);
-    if (!target) {
+    const std::string* auxiliaryTarget = m_undoHistory.JumpTargetAuxiliary(delta);
+    if (!target || !auxiliaryTarget) {
         return;
     }
     const std::string current = m_scene.Serialize();
+    const std::string currentAuxiliary = CurrentMaterialAuxiliary();
     const std::string json = *target;
+    const std::string auxiliary = *auxiliaryTarget;
+    if (!ApplyMaterialAuxiliary(auxiliary)) {
+        Core::LogWarning("Editor: undo history jump failed (material could not be restored)");
+        return;
+    }
     if (m_scene.Deserialize(json)) {
-        m_undoHistory.ConfirmJump(delta, current);
+        m_undoHistory.ConfirmJump(delta, current, currentAuxiliary);
         // Undo/Redoと同じく、対象が差し替わったためギズモの開始状態を取り直す。
         m_gizmoDragging = false;
         m_multiDragSession.End();
         PruneSelection();
         Core::LogInfo("Editor: undo history jump (" + std::to_string(delta) + ")");
     } else {
+        ApplyMaterialAuxiliary(currentAuxiliary);
         Core::LogWarning("Editor: undo history jump failed (entry could not be applied)");
     }
 }
@@ -2242,18 +2352,32 @@ void EditorScene::CommitUndoIfChanged() {
     if (m_playing || IsDragInteractionActive()) {
         return;
     }
+    // マテリアルの編集中プレビューは、操作が終わった時点でファイルへ
+    // 保存して確定する（シーン保存を待たない）。
+    CommitMaterialPreview();
     const std::string currentJson = m_scene.Serialize();
-    if (currentJson == m_undoHistory.LastCommitted()) {
+    const std::string auxiliary = CurrentMaterialAuxiliary();
+    if (currentJson == m_undoHistory.LastCommitted() &&
+        auxiliary == m_undoHistory.LastCommittedAuxiliary()) {
         return;
     }
     // 履歴パネル用の操作名は、直前の確定状態との差分から決める。
-    m_undoHistory.CommitIfChanged(false, false, currentJson,
-                                  DeriveUndoLabel(m_undoHistory.LastCommitted(),
-                                                  currentJson));
+    // シーンが変わらずマテリアルだけ変わった場合は専用の名前を使う。
+    const std::string label =
+        currentJson == m_undoHistory.LastCommitted()
+            ? "マテリアル編集"
+            : DeriveUndoLabel(m_undoHistory.LastCommitted(), currentJson);
+    m_undoHistory.CommitIfChanged(false, false, currentJson, label, auxiliary);
 }
 
 void EditorScene::ResetUndoHistory() {
-    m_undoHistory.Reset(m_scene.Serialize());
+    // シーン切り替えではマテリアルの編集セッションも初期化する
+    // （描画側の編集中プレビューも外す）。
+    if (m_materialEdit.HasPreview()) {
+        m_sceneRenderer.ClearMaterialPreview(m_materialEdit.PreviewPath());
+    }
+    m_materialEdit.Reset();
+    m_undoHistory.Reset(m_scene.Serialize(), CurrentMaterialAuxiliary());
     m_multiDragSession.End();
     // シーンが切り替わったらHierarchyの検索と開閉状態も初期化する
     // （Inspectorの欄の開閉は種別ごとの好みとして維持する）。
@@ -2989,6 +3113,9 @@ void EditorScene::BuildGame() {
     const fs::path projectDir(GetProjectDirectory());
     const bool projectMode = !m_projectPath.empty();
 
+    // マテリアルの未確定編集を確定してから集める（ファイル内容で集めるため）。
+    CommitMaterialPreview();
+
     // ビルド対象シーンと、参照アセット・スクリプトを集める。
     std::set<std::string> assetPaths;
     std::vector<std::string> scriptPaths;
@@ -3047,6 +3174,34 @@ void EditorScene::BuildGame() {
             }
             for (const std::string& candidate : ScanScriptTextForAssetPaths(scriptText)) {
                 assetPaths.insert(candidate);
+            }
+        }
+    }
+
+    // マテリアルアセット内のテクスチャも集める（マテリアル経由の参照は
+    // シーン走査だけでは漏れるため、推移的に展開する）。
+    {
+        std::set<std::string> expandedMaterials;
+        std::vector<std::string> pending(assetPaths.begin(), assetPaths.end());
+        while (!pending.empty()) {
+            const std::string path = pending.back();
+            pending.pop_back();
+            if (ClassifyAssetPath(path) != AssetKind::Material ||
+                !expandedMaterials.insert(path).second) {
+                continue;
+            }
+            const fs::path materialFile =
+                projectDir / fs::path(std::u8string(path.begin(), path.end()));
+            std::string materialText;
+            if (!ReadTextFile(materialFile.wstring(), materialText)) {
+                continue; // 不足はコピー段階で失敗として数えられる
+            }
+            const std::set<std::string> before = assetPaths;
+            CollectMaterialTexturePaths(materialText, assetPaths);
+            for (const std::string& added : assetPaths) {
+                if (before.count(added) == 0) {
+                    pending.push_back(added);
+                }
             }
         }
     }
@@ -3160,8 +3315,12 @@ void EditorScene::StartPlay() {
     if (IsSceneDirty()) {
         WriteAutosaveNow();
     }
+    // マテリアルの未確定編集があればPlay開始前に確定する
+    // （Play中は共有マテリアルの編集を無効化するため）。
+    CommitMaterialPreview();
+    CommitUndoIfChanged();
     m_playSnapshot = m_scene.Serialize();
-    m_undoHistory.SetLastCommitted(m_playSnapshot);
+    m_undoHistory.SetLastCommitted(m_playSnapshot, CurrentMaterialAuxiliary());
     m_playing = true;
     // 現在のシーンの相対パスを覚えておく（Scene.Reload と遷移の基準）。
     m_playScenePath.clear();
@@ -3229,7 +3388,7 @@ void EditorScene::StopPlay() {
     m_scene.Deserialize(m_playSnapshot);
     m_particleSystem.Reset(); // Play中の粒子状態を編集プレビューに持ち越さない。
     m_animationSystem.Reset();
-    m_undoHistory.SetLastCommitted(m_playSnapshot);
+    m_undoHistory.SetLastCommitted(m_playSnapshot, CurrentMaterialAuxiliary());
     m_playing = false;
     // 一時停止中にStopしても正しく復元され、次回Playへ状態を持ち越さない。
     m_paused = false;
@@ -3309,9 +3468,10 @@ void EditorScene::CopySelectionToEditScene() {
         return;
     }
     // 書き戻し前の編集シーンをUndo履歴へ積む（Stop後のCtrl+Zで戻せる）。
-    m_undoHistory.PushSnapshot(m_playSnapshot, "Play中の編集をコピー");
+    m_undoHistory.PushSnapshot(m_playSnapshot, "Play中の編集をコピー",
+                               CurrentMaterialAuxiliary());
     m_playSnapshot = copiedJson;
-    m_undoHistory.SetLastCommitted(m_playSnapshot);
+    m_undoHistory.SetLastCommitted(m_playSnapshot, CurrentMaterialAuxiliary());
     // Play中に落ちてもコピーした値が残るよう、編集スナップショットを
     // 復旧ファイルへ書き出す。
     WriteAutosaveJson(m_playSnapshot);
@@ -3414,6 +3574,15 @@ void EditorScene::CreateEntityFromAsset(const std::string& relativePath) {
         Engine::SpriteRendererComponent sprite;
         sprite.texturePath = relativePath;
         entity.spriteRenderer = sprite;
+        SetSingleSelection(entity.id);
+    } else if (IsMaterialPath(relativePath)) {
+        // マテリアルアセットは質感を確認できる立方体として配置する。
+        Engine::Entity& entity = m_scene.CreateEntity("Cube");
+        entity.transform.position = {0.0f, 0.5f, 0.0f};
+        Engine::MeshRendererComponent mesh;
+        mesh.mesh = Engine::MeshType::Cube;
+        mesh.materialPath = relativePath;
+        entity.meshRenderer = mesh;
         SetSingleSelection(entity.id);
     }
 }
@@ -3834,6 +4003,9 @@ void EditorScene::ApplyAssetDrop(const std::string& relativePath, bool createEnt
         } else if (IsModelPath(relativePath) && entity->meshRenderer) {
             entity->meshRenderer->mesh = Engine::MeshType::Custom;
             entity->meshRenderer->modelPath = relativePath;
+        } else if (IsMaterialPath(relativePath) && entity->meshRenderer) {
+            // マテリアルの割り当ては値の適用としてPlay中も受け付ける。
+            entity->meshRenderer->materialPath = relativePath;
         }
         return;
     }
@@ -3921,6 +4093,14 @@ void EditorScene::ApplyAssetDrop(const std::string& relativePath, bool createEnt
             Engine::ScriptComponent script;
             script.scriptPath = relativePath;
             entity->script = script;
+            return;
+        }
+        CreateEntityFromAsset(relativePath);
+        return;
+    }
+    if (IsMaterialPath(relativePath)) {
+        if (entity && entity->meshRenderer) {
+            AssignMaterialToSelection(relativePath);
             return;
         }
         CreateEntityFromAsset(relativePath);
@@ -5706,6 +5886,54 @@ void EditorScene::HandleAssetItemInteraction(const AssetTreeNode& node) {
     }
 }
 
+void EditorScene::CreateMaterialAsset(const std::string& folderPath) {
+    namespace fs = std::filesystem;
+    if (m_playing) {
+        return;
+    }
+    std::string normalizedFolder;
+    const bool underAssets =
+        NormalizeProjectRelativePath(folderPath, normalizedFolder) &&
+        (IsSamePrefabPath(normalizedFolder, "assets") ||
+         IsUnderAssetsDirectory(normalizedFolder));
+    if (!underAssets) {
+        ShowResult("New Material Failed",
+                   "Materials can only be created under the assets folder.");
+        return;
+    }
+    const fs::path projectDir(GetProjectDirectory());
+    const fs::path folderFull = projectDir /
+        fs::path(std::u8string(normalizedFolder.begin(), normalizedFolder.end()));
+    std::error_code error;
+    if (!fs::is_directory(folderFull, error) || error) {
+        ShowResult("New Material Failed", "The destination folder does not exist.");
+        return;
+    }
+    // 一意な名前で作成する（Material.material.json、Material_1...）。
+    std::string relativePath;
+    for (int suffix = 0;; ++suffix) {
+        const std::string name = suffix == 0
+                                     ? "Material.material.json"
+                                     : "Material_" + std::to_string(suffix) + ".material.json";
+        relativePath = normalizedFolder + "/" + name;
+        const fs::path candidate = projectDir /
+            fs::path(std::u8string(relativePath.begin(), relativePath.end()));
+        if (!fs::exists(candidate, error)) {
+            break;
+        }
+    }
+    const fs::path fullPath = projectDir /
+        fs::path(std::u8string(relativePath.begin(), relativePath.end()));
+    if (!WriteTextFile(fullPath.wstring(),
+                       Engine::SerializeMaterialJson(Engine::MaterialData{}))) {
+        ShowResult("New Material Failed", "Could not write the material file.");
+        return;
+    }
+    m_selectedAssetPath = relativePath;
+    m_cachedAssetPaths.clear(); // Projectパネルの再構築
+    Core::LogInfo("Editor: material created: " + relativePath);
+}
+
 void EditorScene::DrawAssetOperationMenuItems(const std::string& path, bool isFolder) {
     if (ImGui::MenuItem("Rename", nullptr, false, !m_playing)) {
         RequestAssetRename(m_assetOpUi, path, isFolder);
@@ -5719,6 +5947,10 @@ void EditorScene::DrawAssetOperationMenuItems(const std::string& path, bool isFo
         RequestCreateFolder(m_assetOpUi, isFolder ? path : AssetParentPath(path));
     }
     ItemTipWithReason(m_playing, kTipAssetNewFolder, kTipPlayFileReason);
+    if (ImGui::MenuItem("New Material", nullptr, false, !m_playing)) {
+        CreateMaterialAsset(isFolder ? path : AssetParentPath(path));
+    }
+    ItemTipWithReason(m_playing, kTipAssetNewMaterial, kTipPlayFileReason);
 }
 
 void EditorScene::HandleAssetFolderInteraction(const AssetTreeNode& node) {
@@ -5751,6 +5983,10 @@ void EditorScene::HandleAssetFolderInteraction(const AssetTreeNode& node) {
                 RequestCreateFolder(m_assetOpUi, "assets");
             }
             ItemTipWithReason(m_playing, kTipAssetNewFolder, kTipPlayFileReason);
+            if (ImGui::MenuItem("New Material", nullptr, false, !m_playing)) {
+                CreateMaterialAsset("assets");
+            }
+            ItemTipWithReason(m_playing, kTipAssetNewMaterial, kTipPlayFileReason);
         } else {
             DrawAssetOperationMenuItems(node.path, true);
         }
@@ -5777,6 +6013,10 @@ void EditorScene::HandleAssetsRootInteraction(const char* idScope) {
             RequestCreateFolder(m_assetOpUi, "assets");
         }
         ItemTipWithReason(m_playing, kTipAssetNewFolder, kTipPlayFileReason);
+        if (ImGui::MenuItem("New Material", nullptr, false, !m_playing)) {
+            CreateMaterialAsset("assets");
+        }
+        ItemTipWithReason(m_playing, kTipAssetNewMaterial, kTipPlayFileReason);
         ImGui::EndPopup();
     }
     ImGui::PopID();
@@ -5881,6 +6121,17 @@ void EditorScene::ApplyAssetOperationResult(const AssetOperationResult& result) 
                                                              : rewritten;
             }
         });
+        // マテリアルの編集セッションと補助状態も追随させる
+        // （キーとテクスチャパスの付け替え）。
+        m_materialEdit.RemapPaths([&mapping](std::string& path) {
+            return RemapAssetPath(mapping, path);
+        });
+        m_undoHistory.TransformAuxiliary([&mapping](std::string& auxiliary) {
+            auxiliary = MaterialEditSession::RemapAuxiliaryPaths(
+                auxiliary, [&mapping](std::string& path) {
+                    return RemapAssetPath(mapping, path);
+                });
+        });
         if (result.currentSceneFileRewritten) {
             // 保存済み基準は書き換え後のディスク内容に合わせる。
             Engine::Scene diskScene;
@@ -5964,6 +6215,21 @@ void EditorScene::ApplyAssetOperationResult(const AssetOperationResult& result) 
     if (mapping.isDelete) {
         if (AssetPathMatchesMapping(mapping, m_selectedAssetPath)) {
             m_selectedAssetPath.clear();
+        }
+        // 削除されたマテリアルは編集セッションと補助状態から外す
+        // （Undoで削除済みファイルが復活しないようにする）。
+        for (const std::string& deletedPath : result.affectedOldPaths) {
+            if (ClassifyAssetPath(deletedPath) != AssetKind::Material) {
+                continue;
+            }
+            if (m_materialEdit.HasPreview() &&
+                m_materialEdit.PreviewPath() == deletedPath) {
+                m_sceneRenderer.ClearMaterialPreview(deletedPath);
+            }
+            m_materialEdit.ForgetPath(deletedPath);
+            m_undoHistory.TransformAuxiliary([&deletedPath](std::string& auxiliary) {
+                auxiliary = MaterialEditSession::ErasePath(auxiliary, deletedPath);
+            });
         }
         // 削除されたシーンの復旧候補・最近使った一覧・ブックマークを片付ける。
         m_recoveryCandidates.erase(
@@ -6142,6 +6408,10 @@ void EditorScene::DrawAssetBreadcrumb() {
                     RequestCreateFolder(m_assetOpUi, "assets");
                 }
                 ItemTipWithReason(m_playing, kTipAssetNewFolder, kTipPlayFileReason);
+                if (ImGui::MenuItem("New Material", nullptr, false, !m_playing)) {
+                    CreateMaterialAsset("assets");
+                }
+                ItemTipWithReason(m_playing, kTipAssetNewMaterial, kTipPlayFileReason);
             } else {
                 DrawAssetOperationMenuItems(segments[i].path, true);
             }
@@ -6219,6 +6489,10 @@ void EditorScene::HandleAssetGridBackgroundInteraction(const std::string& folder
             RequestCreateFolder(m_assetOpUi, folderPath);
         }
         ItemTipWithReason(m_playing, kTipAssetNewFolder, kTipPlayFileReason);
+        if (ImGui::MenuItem("New Material", nullptr, false, !m_playing)) {
+            CreateMaterialAsset(folderPath);
+        }
+        ItemTipWithReason(m_playing, kTipAssetNewMaterial, kTipPlayFileReason);
         ImGui::EndPopup();
     }
     ImGui::PopID();
@@ -6675,6 +6949,127 @@ void EditorScene::DrawAnimationPreviewControls(Engine::Entity& entity) {
     NumericItemTip(kTipPreviewSpeed);
 }
 
+bool EditorScene::DrawTextureSlotField(const char* id, const char* label, std::string& path,
+                                       const char* tooltip) {
+    bool changed = false;
+    ImGui::PushID(id);
+    const std::string buttonLabel =
+        path.empty() ? "(Drop texture / Click to select)" : path;
+    if (ImGui::Button(buttonLabel.c_str())) {
+        const std::wstring chosen = ShowFileDialog(m_engine->GetWindow().GetHandle(), false,
+                                                   DialogKind::Texture, L"");
+        if (!chosen.empty()) {
+            const std::string relative = ImportAssetFile(chosen);
+            if (!relative.empty()) {
+                path = relative;
+                changed = true;
+            }
+        }
+    }
+    if (ImGui::BeginDragDropTarget()) {
+        if (const ImGuiPayload* payload = ImGui::AcceptDragDropPayload("MUDX_ASSET")) {
+            const std::string dropped(static_cast<const char*>(payload->Data),
+                                      static_cast<std::size_t>(payload->DataSize - 1));
+            if (IsTexturePath(dropped)) {
+                path = dropped;
+                changed = true;
+            }
+        }
+        ImGui::EndDragDropTarget();
+    }
+    ItemTip(tooltip);
+    ImGui::SameLine();
+    ImGui::TextUnformatted(label);
+    ItemTip(tooltip); // ラベル側ホバーでも説明を出す
+    if (!path.empty()) {
+        ImGui::SameLine();
+        if (ImGui::Button("Clear")) {
+            path.clear();
+            changed = true;
+        }
+        ItemTip(kTipTextureSlotClear);
+    }
+    ImGui::PopID();
+    return changed;
+}
+
+void EditorScene::AssignMaterialToSelection(const std::string& path) {
+    for (std::uint32_t id : m_selectedIds) {
+        Engine::Entity* selected = m_scene.FindEntity(id);
+        if (selected && selected->meshRenderer) {
+            selected->meshRenderer->materialPath = path;
+        }
+    }
+}
+
+void EditorScene::CreateMaterialFromSelection() {
+    namespace fs = std::filesystem;
+    if (m_playing) {
+        return;
+    }
+    Engine::Entity* entity = m_scene.FindEntity(PrimarySelectedId());
+    if (!entity || !entity->meshRenderer) {
+        return;
+    }
+    // 現在のインライン値をマテリアルアセットへ写す。モデル側の
+    // サブメッシュ毎の値は写らない（上書き値だけが対象）。
+    const Engine::MeshRendererComponent& mesh = *entity->meshRenderer;
+    Engine::MaterialData data;
+    data.baseColor = mesh.color;
+    data.baseColorTexturePath = mesh.checkerTexture ? std::string{} : mesh.texturePath;
+    data.normalTexturePath = mesh.normalTexturePath;
+    data.normalScale = mesh.materialNormalScale >= 0.0f ? mesh.materialNormalScale : 1.0f;
+    data.roughness = mesh.materialRoughness >= 0.0f ? mesh.materialRoughness : 0.5f;
+    data.roughnessTexturePath = mesh.roughnessTexturePath;
+    data.metallic = mesh.materialMetallic >= 0.0f ? mesh.materialMetallic : 0.0f;
+    data.metallicTexturePath = mesh.metallicTexturePath;
+    data.ambientOcclusion =
+        mesh.materialAmbientOcclusion >= 0.0f ? mesh.materialAmbientOcclusion : 1.0f;
+    data.ambientOcclusionTexturePath = mesh.ambientOcclusionTexturePath;
+    data.emissiveColor = mesh.emissiveColor;
+    data.emissiveIntensity = mesh.emissiveIntensity;
+    data.emissiveTexturePath = mesh.emissiveTexturePath;
+
+    const fs::path projectDir(GetProjectDirectory());
+    const std::wstring defaultName = SanitizeFileName(entity->name) + L".material.json";
+    const std::wstring chosen = ShowFileDialog(m_engine->GetWindow().GetHandle(), true,
+                                               DialogKind::Material, defaultName,
+                                               (projectDir / L"assets").wstring());
+    if (chosen.empty()) {
+        return;
+    }
+    fs::path destination(chosen);
+    if (!AssetPathHasExtension(WideToUtf8(destination.generic_wstring()), ".material.json")) {
+        destination += L".material.json";
+    }
+    std::string relative;
+    std::string normalized;
+    if (!TryMakeProjectRelativePath(destination, projectDir, relative) ||
+        !NormalizeProjectRelativePath(relative, normalized) ||
+        !IsUnderAssetsDirectory(normalized)) {
+        ShowResult("Create Material Failed",
+                   "Materials must be saved under the project's assets folder.");
+        return;
+    }
+    EnsureMaterialEditCallbacks();
+    Engine::MaterialData baseline;
+    bool isNewTracking = false;
+    if (!m_materialEdit.CreateMaterial(normalized, data, baseline, isNewTracking)) {
+        ShowResult("Create Material Failed", "Could not write the material file.");
+        return;
+    }
+    if (isNewTracking) {
+        m_undoHistory.TransformAuxiliary([&normalized, &baseline](std::string& auxiliary) {
+            auxiliary =
+                MaterialEditSession::InsertBaseline(auxiliary, normalized, baseline);
+        });
+    }
+    AssignMaterialToSelection(normalized);
+    m_sceneRenderer.ForgetAsset(normalized);
+    m_cachedAssetPaths.clear(); // Projectパネルの再構築
+    Core::LogInfo("Editor: material created: " + normalized);
+}
+
 void EditorScene::DrawInspectorPanel() {
     ImGui::Begin("Inspector");
     if (m_playing) {
@@ -7062,116 +7457,200 @@ void EditorScene::DrawInspectorPanel() {
                 ImGui::TextUnformatted("Model");
                 ItemTip(kTipMeshModel); // ラベル側ホバーでも説明を出す
             }
-            ColorEdit3Field("Color", &entity->meshRenderer->color.r);
-            ItemTip(kTipMeshColor);
-            ImGui::Checkbox("Checker Texture", &entity->meshRenderer->checkerTexture);
-            ItemTip(kTipMeshCheckerTexture);
-            ImGui::PushID("MeshTexture");
+            // マテリアルスロット（共有マテリアルアセットの割り当て）。
             {
-                const std::string textureLabel = entity->meshRenderer->texturePath.empty()
-                                                     ? "(Drop texture / Click to select)"
-                                                     : entity->meshRenderer->texturePath;
-                if (ImGui::Button(textureLabel.c_str())) {
-                    const std::wstring path = ShowFileDialog(
-                        m_engine->GetWindow().GetHandle(), false, DialogKind::Texture, L"");
-                    if (!path.empty()) {
-                        const std::string relative = ImportAssetFile(path);
-                        if (!relative.empty()) {
-                            entity->meshRenderer->texturePath = relative;
-                            entity->meshRenderer->checkerTexture = false;
+                ImGui::PushID("MaterialSlot");
+                const std::string materialLabel =
+                    entity->meshRenderer->materialPath.empty()
+                        ? "(Drop material / Click to select)"
+                        : entity->meshRenderer->materialPath;
+                if (ImGui::Button(materialLabel.c_str())) {
+                    const std::wstring chosen = ShowFileDialog(
+                        m_engine->GetWindow().GetHandle(), false, DialogKind::Material, L"");
+                    if (!chosen.empty()) {
+                        const std::string relative = ImportAssetFile(chosen);
+                        if (!relative.empty() && IsMaterialPath(relative)) {
+                            AssignMaterialToSelection(relative);
                         }
                     }
                 }
                 if (ImGui::BeginDragDropTarget()) {
-                    if (const ImGuiPayload* payload = ImGui::AcceptDragDropPayload("MUDX_ASSET")) {
+                    if (const ImGuiPayload* payload =
+                            ImGui::AcceptDragDropPayload("MUDX_ASSET")) {
                         const std::string dropped(static_cast<const char*>(payload->Data),
                                                   static_cast<std::size_t>(payload->DataSize - 1));
-                        if (IsTexturePath(dropped)) {
-                            entity->meshRenderer->texturePath = dropped;
-                            entity->meshRenderer->checkerTexture = false;
+                        if (IsMaterialPath(dropped)) {
+                            AssignMaterialToSelection(dropped);
                         }
                     }
                     ImGui::EndDragDropTarget();
                 }
-                ItemTip(kTipMeshTexture);
+                ItemTip(kTipMaterialSlot);
                 ImGui::SameLine();
-                ImGui::TextUnformatted("Texture");
-                ItemTip(kTipMeshTexture); // ラベル側ホバーでも説明を出す
-                if (!entity->meshRenderer->texturePath.empty()) {
-                    ImGui::SameLine();
-                    if (ImGui::Button("Clear Texture")) {
-                        entity->meshRenderer->texturePath.clear();
-                    }
-                    ItemTip(kTipMeshClearTexture);
+                ImGui::TextUnformatted("Material");
+                ItemTip(kTipMaterialSlot); // ラベル側ホバーでも説明を出す
+                ImGui::PopID();
+                ImGui::BeginDisabled(m_playing);
+                if (ImGui::Button("Create Material")) {
+                    CreateMaterialFromSelection();
                 }
-            }
-            ImGui::PopID();
-            DragFloatField("UV Repeat", &entity->meshRenderer->uvRepeat, 0.1f, 0.1f, 50.0f);
-            NumericItemTip(kTipMeshUvRepeat);
-            // マテリアルの上書き（-1: モデル側の値を使う）。
-            {
-                bool useModelMaterial = entity->meshRenderer->materialRoughness < 0.0f &&
-                                        entity->meshRenderer->materialMetallic < 0.0f;
-                if (ImGui::Checkbox("Use Model Material", &useModelMaterial)) {
-                    entity->meshRenderer->materialRoughness = useModelMaterial ? -1.0f : 0.5f;
-                    entity->meshRenderer->materialMetallic = useModelMaterial ? -1.0f : 0.0f;
-                }
-                ItemTip(kTipMeshUseModelMaterial);
-                if (!useModelMaterial) {
-                    SliderFloatField("Roughness", &entity->meshRenderer->materialRoughness,
-                                       0.0f, 1.0f);
-                    NumericItemTip(kTipMaterialRoughness);
-                    SliderFloatField("Metallic", &entity->meshRenderer->materialMetallic, 0.0f,
-                                       1.0f);
-                    NumericItemTip(kTipMaterialMetallic);
-                }
-            }
-            // 発光（emissive）。モデル側の発光とは別に加算され、影の中でも光る。
-            // 強さを1より大きくするとブルームで光って見える。
-            ColorEdit3Field("Emissive Color", &entity->meshRenderer->emissiveColor.r);
-            ItemTip(kTipEmissiveColor);
-            SliderFloatField("Emissive Intensity", &entity->meshRenderer->emissiveIntensity,
-                               0.0f, 8.0f);
-            NumericItemTip(kTipEmissiveIntensity);
-            ImGui::PushID("EmissiveTexture");
-            {
-                const std::string emissiveLabel =
-                    entity->meshRenderer->emissiveTexturePath.empty()
-                        ? "(Drop texture / Click to select)"
-                        : entity->meshRenderer->emissiveTexturePath;
-                if (ImGui::Button(emissiveLabel.c_str())) {
-                    const std::wstring path = ShowFileDialog(
-                        m_engine->GetWindow().GetHandle(), false, DialogKind::Texture, L"");
-                    if (!path.empty()) {
-                        const std::string relative = ImportAssetFile(path);
-                        if (!relative.empty()) {
-                            entity->meshRenderer->emissiveTexturePath = relative;
-                        }
-                    }
-                }
-                if (ImGui::BeginDragDropTarget()) {
-                    if (const ImGuiPayload* payload = ImGui::AcceptDragDropPayload("MUDX_ASSET")) {
-                        const std::string dropped(static_cast<const char*>(payload->Data),
-                                                  static_cast<std::size_t>(payload->DataSize - 1));
-                        if (IsTexturePath(dropped)) {
-                            entity->meshRenderer->emissiveTexturePath = dropped;
-                        }
-                    }
-                    ImGui::EndDragDropTarget();
-                }
-                ItemTip(kTipEmissiveTexture);
+                ImGui::EndDisabled();
+                ItemTipWithReason(m_playing, kTipMaterialCreate, kTipMaterialPlayReason);
                 ImGui::SameLine();
-                ImGui::TextUnformatted("Emissive Texture");
-                ItemTip(kTipEmissiveTexture); // ラベル側ホバーでも説明を出す
-                if (!entity->meshRenderer->emissiveTexturePath.empty()) {
-                    ImGui::SameLine();
-                    if (ImGui::Button("Clear Emissive Texture")) {
-                        entity->meshRenderer->emissiveTexturePath.clear();
-                    }
-                    ItemTip(kTipEmissiveClearTexture);
+                ImGui::BeginDisabled(entity->meshRenderer->materialPath.empty());
+                if (ImGui::Button("Clear Material")) {
+                    AssignMaterialToSelection("");
                 }
+                ImGui::EndDisabled();
+                ItemTip(kTipMaterialClear);
             }
-            ImGui::PopID();
+            const std::string assignedMaterialPath = entity->meshRenderer->materialPath;
+            if (!assignedMaterialPath.empty()) {
+                // マテリアルアセットの編集欄。編集中はプレビューとして
+                // 参照する全エンティティへ即時反映し、確定時にファイルへ
+                // 保存される。Play中はファイル保存を伴うため無効化する。
+                Engine::MaterialData working;
+                if (EnsureMaterialTracked(assignedMaterialPath, working)) {
+                    const auto materialTip = [this](const char* tip) {
+                        ItemTipWithReason(m_playing, tip, kTipMaterialPlayReason);
+                    };
+                    const auto materialNumericTip = [this](const char* tip) {
+                        if (m_playing) {
+                            ItemTipWithReason(true, tip, kTipMaterialPlayReason);
+                        } else {
+                            NumericItemTip(tip);
+                        }
+                    };
+                    bool materialChanged = false;
+                    ImGui::BeginDisabled(m_playing);
+                    materialChanged |= ColorEdit3Field("Base Color", &working.baseColor.r);
+                    materialTip(kTipMaterialBaseColor);
+                    materialChanged |= DrawTextureSlotField(
+                        "AssetBaseColorTexture", "Base Color Texture",
+                        working.baseColorTexturePath, kTipMaterialBaseColorTexture);
+                    materialChanged |= DrawTextureSlotField(
+                        "AssetNormalTexture", "Normal Texture", working.normalTexturePath,
+                        kTipMaterialNormalTexture);
+                    materialChanged |=
+                        SliderFloatField("Normal Scale", &working.normalScale, 0.0f, 4.0f);
+                    materialNumericTip(kTipMaterialNormalScale);
+                    materialChanged |=
+                        SliderFloatField("Roughness", &working.roughness, 0.0f, 1.0f);
+                    materialNumericTip(kTipMaterialRoughness);
+                    materialChanged |= DrawTextureSlotField(
+                        "AssetRoughnessTexture", "Roughness Texture",
+                        working.roughnessTexturePath, kTipMaterialRoughnessTexture);
+                    materialChanged |=
+                        SliderFloatField("Metallic", &working.metallic, 0.0f, 1.0f);
+                    materialNumericTip(kTipMaterialMetallic);
+                    materialChanged |= DrawTextureSlotField(
+                        "AssetMetallicTexture", "Metallic Texture",
+                        working.metallicTexturePath, kTipMaterialMetallicTexture);
+                    materialChanged |= SliderFloatField("Ambient Occlusion",
+                                                          &working.ambientOcclusion, 0.0f,
+                                                          1.0f);
+                    materialNumericTip(kTipMaterialAmbientOcclusion);
+                    materialChanged |= DrawTextureSlotField(
+                        "AssetAoTexture", "AO Texture", working.ambientOcclusionTexturePath,
+                        kTipMaterialAoTexture);
+                    materialChanged |=
+                        ColorEdit3Field("Emissive Color", &working.emissiveColor.r);
+                    materialTip(kTipEmissiveColor);
+                    materialChanged |= SliderFloatField("Emissive Intensity",
+                                                          &working.emissiveIntensity, 0.0f,
+                                                          8.0f);
+                    materialNumericTip(kTipEmissiveIntensity);
+                    materialChanged |= DrawTextureSlotField(
+                        "AssetEmissiveTexture", "Emissive Texture",
+                        working.emissiveTexturePath, kTipEmissiveTexture);
+                    ImGui::EndDisabled();
+                    if (m_playing) {
+                        ImGui::TextDisabled(
+                            "Material asset editing is disabled during Play.");
+                    }
+                    if (materialChanged && !m_playing) {
+                        m_materialEdit.SetPreview(assignedMaterialPath, working);
+                        m_sceneRenderer.SetMaterialPreview(assignedMaterialPath, working);
+                    }
+                } else {
+                    ImGui::TextColored({1.0f, 0.6f, 0.3f, 1.0f},
+                                       "Material could not be loaded.");
+                    ImGui::TextDisabled("Inline values are used for rendering.");
+                    ItemTip(kTipMaterialLoadFailed);
+                }
+            } else {
+                // インライン欄（従来の値＋PBRテクスチャ上書き）。
+                ColorEdit3Field("Color", &entity->meshRenderer->color.r);
+                ItemTip(kTipMeshColor);
+                ImGui::Checkbox("Checker Texture", &entity->meshRenderer->checkerTexture);
+                ItemTip(kTipMeshCheckerTexture);
+                if (DrawTextureSlotField("MeshTexture", "Texture",
+                                         entity->meshRenderer->texturePath, kTipMeshTexture) &&
+                    !entity->meshRenderer->texturePath.empty()) {
+                    entity->meshRenderer->checkerTexture = false;
+                }
+                DragFloatField("UV Repeat", &entity->meshRenderer->uvRepeat, 0.1f, 0.1f,
+                               50.0f);
+                NumericItemTip(kTipMeshUvRepeat);
+                // マテリアルのスカラー上書き（-1: モデル側の値を使う）。
+                {
+                    bool useModelMaterial =
+                        entity->meshRenderer->materialRoughness < 0.0f &&
+                        entity->meshRenderer->materialMetallic < 0.0f &&
+                        entity->meshRenderer->materialNormalScale < 0.0f &&
+                        entity->meshRenderer->materialAmbientOcclusion < 0.0f;
+                    if (ImGui::Checkbox("Use Model Material", &useModelMaterial)) {
+                        entity->meshRenderer->materialRoughness =
+                            useModelMaterial ? -1.0f : 0.5f;
+                        entity->meshRenderer->materialMetallic =
+                            useModelMaterial ? -1.0f : 0.0f;
+                        entity->meshRenderer->materialNormalScale =
+                            useModelMaterial ? -1.0f : 1.0f;
+                        entity->meshRenderer->materialAmbientOcclusion =
+                            useModelMaterial ? -1.0f : 1.0f;
+                    }
+                    ItemTip(kTipMeshUseModelMaterial);
+                    if (!useModelMaterial) {
+                        SliderFloatField("Roughness", &entity->meshRenderer->materialRoughness,
+                                         0.0f, 1.0f);
+                        NumericItemTip(kTipMaterialRoughness);
+                        SliderFloatField("Metallic", &entity->meshRenderer->materialMetallic,
+                                         0.0f, 1.0f);
+                        NumericItemTip(kTipMaterialMetallic);
+                        SliderFloatField("Normal Scale",
+                                         &entity->meshRenderer->materialNormalScale, 0.0f,
+                                         4.0f);
+                        NumericItemTip(kTipMaterialNormalScale);
+                        SliderFloatField("Ambient Occlusion",
+                                         &entity->meshRenderer->materialAmbientOcclusion,
+                                         0.0f, 1.0f);
+                        NumericItemTip(kTipMaterialAmbientOcclusion);
+                    }
+                }
+                // PBRテクスチャの上書き（空ならモデル側のテクスチャを使う）。
+                DrawTextureSlotField("MeshNormalTexture", "Normal Texture",
+                                     entity->meshRenderer->normalTexturePath,
+                                     kTipMeshNormalTexture);
+                DrawTextureSlotField("MeshRoughnessTexture", "Roughness Texture",
+                                     entity->meshRenderer->roughnessTexturePath,
+                                     kTipMeshRoughnessTexture);
+                DrawTextureSlotField("MeshMetallicTexture", "Metallic Texture",
+                                     entity->meshRenderer->metallicTexturePath,
+                                     kTipMeshMetallicTexture);
+                DrawTextureSlotField("MeshAoTexture", "AO Texture",
+                                     entity->meshRenderer->ambientOcclusionTexturePath,
+                                     kTipMeshAoTexture);
+                // 発光（emissive）。モデル側の発光とは別に加算され、影の中でも光る。
+                // 強さを1より大きくするとブルームで光って見える。
+                ColorEdit3Field("Emissive Color", &entity->meshRenderer->emissiveColor.r);
+                ItemTip(kTipEmissiveColor);
+                SliderFloatField("Emissive Intensity",
+                                 &entity->meshRenderer->emissiveIntensity, 0.0f, 8.0f);
+                NumericItemTip(kTipEmissiveIntensity);
+                DrawTextureSlotField("EmissiveTexture", "Emissive Texture",
+                                     entity->meshRenderer->emissiveTexturePath,
+                                     kTipEmissiveTexture);
+            }
         }
         if (removeMeshRenderer) {
             entity->meshRenderer.reset();
@@ -8714,7 +9193,8 @@ void EditorScene::DrawSceneStatsPanel() {
     // 読み込み世代番号も指紋に混ぜる。
     const std::uint64_t fingerprint =
         SceneStatsFingerprint(m_scene) ^
-        (m_sceneRenderer.GetTextureLoadGeneration() * 0x9E3779B97F4A7C15ull);
+        (m_sceneRenderer.GetTextureLoadGeneration() * 0x9E3779B97F4A7C15ull) ^
+        (m_sceneRenderer.GetMaterialGeneration() * 0xC2B2AE3D27D4EB4Full);
     if (!m_sceneStatsValid || fingerprint != m_sceneStatsFingerprint) {
         m_sceneStatsFingerprint = fingerprint;
         RefreshSceneStats();
@@ -8849,6 +9329,7 @@ void EditorScene::RefreshAssetReferenceIndex() {
     // 要素のアドレスが再配置で変わらないよう deque に保持する。
     std::deque<Engine::Scene> parsedScenes;
     std::deque<Engine::Scene> parsedPrefabs;
+    std::deque<Engine::MaterialData> parsedMaterials;
     // 巨大なファイルで走査がメモリを使い切らないよう上限を設ける
     // （超えたファイルは読めなかったものとして扱う）。
     constexpr std::uintmax_t kMaxScanFileSize = 64ull * 1024 * 1024;
@@ -8861,9 +9342,21 @@ void EditorScene::RefreshAssetReferenceIndex() {
         AssetReferenceFileInput input;
         input.relativePath = entry.relativePath;
         input.isPrefab = entry.isPrefab;
+        input.isMaterial = entry.isMaterial;
         std::error_code sizeError;
         const std::uintmax_t fileSize = fs::file_size(entry.fullPath, sizeError);
         std::string text;
+        if (entry.isMaterial) {
+            Engine::MaterialData parsedMaterial;
+            if (!sizeError && fileSize <= kMaxScanFileSize &&
+                ReadTextFile(entry.fullPath.wstring(), text) &&
+                Engine::ParseMaterialJson(text, parsedMaterial)) {
+                parsedMaterials.push_back(parsedMaterial);
+                input.material = &parsedMaterials.back();
+            }
+            inputs.push_back(std::move(input));
+            continue;
+        }
         Engine::Scene parsed;
         if (!sizeError && fileSize <= kMaxScanFileSize &&
             ReadTextFile(entry.fullPath.wstring(), text) && parsed.Deserialize(text)) {
@@ -8896,6 +9389,12 @@ std::string EditorScene::ComputeAssetReferenceFingerprint() const {
 }
 
 void EditorScene::JumpToAssetReference(const AssetReferenceHit& hit) {
+    if (hit.sourceIsMaterial) {
+        // マテリアル由来の参照はProjectパネルでそのマテリアルを選択する。
+        m_selectedAssetPath = hit.sourceFile;
+        m_assetGridFolder = AssetParentPath(hit.sourceFile);
+        return;
+    }
     if (hit.sourceIsProjectSettings) {
         m_projectSettingsRequested = true;
         return;

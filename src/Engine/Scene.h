@@ -46,6 +46,20 @@ struct MeshRendererComponent {
     Core::Color emissiveColor{0.0f, 0.0f, 0.0f, 1.0f}; // 発光色（表示用sRGB）
     float emissiveIntensity = 0.0f; // 発光の強さ倍率（0〜16。HDRでは1を超えてブルームで光る）
     std::string emissiveTexturePath; // 発光テクスチャの相対パス（空なら色のみ）
+    // PBRテクスチャの上書き（空ならモデル側のテクスチャを使う）。
+    // チャンネル規約: AOはR成分、粗さはG成分、金属度はB成分。
+    // いずれもリニアで読み込む。
+    std::string normalTexturePath;           // 法線マップの上書き
+    float materialNormalScale = -1.0f;       // 法線マップの強さの上書き（-1: モデル側）
+    std::string roughnessTexturePath;        // 粗さテクスチャの上書き（G成分）
+    std::string metallicTexturePath;         // 金属度テクスチャの上書き（B成分）
+    float materialAmbientOcclusion = -1.0f;  // AOの強さの上書き（-1: モデル側/既定1）
+    std::string ambientOcclusionTexturePath; // AOテクスチャの上書き（R成分）
+    // 共有マテリアルアセット（.material.json）の相対パス。
+    // 空でない場合はマテリアルアセットの値で描画し、上記のインライン値は
+    // 使わない（解除するとインライン値へ戻る）。テクスチャ未設定の
+    // スロットはモデル側のテクスチャへフォールバックする。
+    std::string materialPath;
 };
 
 struct LightComponent {

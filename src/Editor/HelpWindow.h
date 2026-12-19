@@ -210,6 +210,13 @@ inline constexpr HelpEntry kHelpRendering[] = {
     {"マテリアルの粗さ・金属感", "Mesh Renderer欄の Roughness / Metallic",
      "粗さは0でつるつる（鏡のように反射）、1でざらざらになります。金属感は1に近いほど金属らしく、周りの色を強く反射します。モデルのマテリアル設定を使うかどうかも切り替えられます。",
      nullptr},
+    {"PBRテクスチャ（法線・粗さ・金属感・AO）",
+     "Mesh Renderer欄の Normal / Roughness / Metallic / AO Texture",
+     "質感の模様を画像で決められます。チャンネルの割り当ては、AO（環境遮蔽）はR成分、粗さはG成分、金属感はB成分です。グレースケールの単体画像でも、ORM画像（R:AO、G:粗さ、B:金属感）を3つのスロットへ同じ画像で設定しても使えます。AOは環境光だけを弱め、くぼみを暗くします。テクスチャ未設定のスロットはモデルの質感が使われます。FBXモデルのPBRマップは自動で取り込まれます。",
+     nullptr},
+    {"マテリアルアセット", "Mesh Renderer欄の Material / Create Material",
+     "質感を .material.json ファイルとして共有できます。Materialスロットへ割り当てると、同じマテリアルを使う全てのエンティティへ編集が即時反映されます。編集は確定時にファイルへ保存され、Undoで戻せます（作成したファイル自体はUndoで消えません）。Create Materialで現在の見た目から作成できます。Projectパネルでは右クリックの New Material でも作成できます。",
+     nullptr},
 };
 
 inline constexpr HelpEntry kHelpAnimation[] = {

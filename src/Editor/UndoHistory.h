@@ -17,6 +17,11 @@ namespace MuDX::Editor {
 // 履歴パネルでは、Undo側エントリのラベルを古い順に並べたものが
 // 操作の時系列になり、現在位置はUndo件数と一致する。
 // Redo側エントリのラベルは「その状態へ進む操作」を表す。
+//
+// エントリはシーンJSONに含まれない補助状態（auxiliary）も一緒に持てる。
+// 共有マテリアルアセットの内容のように、シーンファイル外の状態を
+// Undoで戻すために使う。補助状態は不透明な文字列として扱い、
+// シーンJSONと補助状態のどちらかが変われば履歴へ積む。
 class UndoHistory {
 public:
     static constexpr std::size_t kMaxUndoEntries = 100;
@@ -25,13 +30,16 @@ public:
         std::string json;
         // この状態から次の状態へ進んだ操作の表示名（履歴パネル用）。
         std::string label;
+        // シーンJSON外の補助状態（共有マテリアルの内容など）。
+        std::string auxiliary;
     };
 
     // 履歴を空にし、現在の状態を確定済みとして記録する（シーン切り替え時）。
-    void Reset(std::string currentJson) {
+    void Reset(std::string currentJson, std::string auxiliary = {}) {
         m_undoStack.clear();
         m_redoStack.clear();
         m_lastCommitted = std::move(currentJson);
+        m_lastCommittedAuxiliary = std::move(auxiliary);
         m_droppedOldest = false;
     }
 
@@ -42,28 +50,35 @@ public:
     // label は「直前の状態から現在の状態へ進んだ操作」の表示名。
     bool CommitIfChanged(bool playing, bool interactionActive,
                          const std::string& currentJson,
-                         const std::string& label = "編集") {
+                         const std::string& label = "編集",
+                         const std::string& auxiliary = {}) {
         if (playing || interactionActive) {
             return false;
         }
-        if (currentJson == m_lastCommitted) {
+        if (currentJson == m_lastCommitted && auxiliary == m_lastCommittedAuxiliary) {
             return false;
         }
-        PushUndoEntry(Entry{m_lastCommitted, label});
+        PushUndoEntry(Entry{m_lastCommitted, label, m_lastCommittedAuxiliary});
         m_redoStack.clear();
         m_lastCommitted = currentJson;
+        m_lastCommittedAuxiliary = auxiliary;
         return true;
     }
 
     // 明示的にスナップショットをUndoへ積む（Copy to Edit Sceneの書き戻し用）。
     // Redoは消去する。確定済み状態は呼び出し側で SetLastCommitted する。
-    void PushSnapshot(std::string json, const std::string& label = "編集") {
-        PushUndoEntry(Entry{std::move(json), label});
+    void PushSnapshot(std::string json, const std::string& label = "編集",
+                      std::string auxiliary = {}) {
+        PushUndoEntry(Entry{std::move(json), label, std::move(auxiliary)});
         m_redoStack.clear();
     }
 
-    void SetLastCommitted(std::string json) { m_lastCommitted = std::move(json); }
+    void SetLastCommitted(std::string json, std::string auxiliary = {}) {
+        m_lastCommitted = std::move(json);
+        m_lastCommittedAuxiliary = std::move(auxiliary);
+    }
     const std::string& LastCommitted() const { return m_lastCommitted; }
+    const std::string& LastCommittedAuxiliary() const { return m_lastCommittedAuxiliary; }
 
     // 全スナップショットへ変換を適用する（アセット操作の参照追随用）。
     // ファイル操作自体は Undo 対象にせず、過去の状態へ戻っても
@@ -77,6 +92,19 @@ public:
             transform(entry.json);
         }
         transform(m_lastCommitted);
+    }
+
+    // 全スナップショットの補助状態へ変換を適用する（アセット操作の
+    // 参照追随と、マテリアル編集開始時の基準状態の挿入に使う）。
+    template <typename Transform>
+    void TransformAuxiliary(Transform&& transform) {
+        for (Entry& entry : m_undoStack) {
+            transform(entry.auxiliary);
+        }
+        for (Entry& entry : m_redoStack) {
+            transform(entry.auxiliary);
+        }
+        transform(m_lastCommittedAuxiliary);
     }
 
     bool CanUndo() const { return !m_undoStack.empty(); }
@@ -112,66 +140,91 @@ public:
     const std::string* UndoTarget() const {
         return m_undoStack.empty() ? nullptr : &m_undoStack.back().json;
     }
-    void ConfirmUndo(const std::string& currentJson) {
+    // Undoで戻る先の補助状態（無ければ nullptr）。
+    const std::string* UndoTargetAuxiliary() const {
+        return m_undoStack.empty() ? nullptr : &m_undoStack.back().auxiliary;
+    }
+    void ConfirmUndo(const std::string& currentJson,
+                     const std::string& currentAuxiliary = {}) {
         if (m_undoStack.empty()) {
             return;
         }
         // 進んだ操作のラベルはRedo側へ引き継ぐ（Redoで同じ操作名を出すため）。
-        m_redoStack.push_back(Entry{currentJson, m_undoStack.back().label});
+        m_redoStack.push_back(Entry{currentJson, m_undoStack.back().label, currentAuxiliary});
         m_lastCommitted = m_undoStack.back().json;
+        m_lastCommittedAuxiliary = m_undoStack.back().auxiliary;
         m_undoStack.pop_back();
     }
 
     const std::string* RedoTarget() const {
         return m_redoStack.empty() ? nullptr : &m_redoStack.back().json;
     }
-    void ConfirmRedo(const std::string& currentJson) {
+    const std::string* RedoTargetAuxiliary() const {
+        return m_redoStack.empty() ? nullptr : &m_redoStack.back().auxiliary;
+    }
+    void ConfirmRedo(const std::string& currentJson,
+                     const std::string& currentAuxiliary = {}) {
         if (m_redoStack.empty()) {
             return;
         }
-        PushUndoEntry(Entry{currentJson, m_redoStack.back().label});
+        PushUndoEntry(Entry{currentJson, m_redoStack.back().label, currentAuxiliary});
         m_lastCommitted = m_redoStack.back().json;
+        m_lastCommittedAuxiliary = m_redoStack.back().auxiliary;
         m_redoStack.pop_back();
     }
 
     // 複数段の移動先JSON。delta は負でUndo方向、正でRedo方向の段数。
     // 移動できない場合（0段・範囲外）は nullptr を返す。
     const std::string* JumpTarget(int delta) const {
+        const Entry* entry = JumpEntry(delta);
+        return entry != nullptr ? &entry->json : nullptr;
+    }
+    // 複数段の移動先の補助状態。
+    const std::string* JumpTargetAuxiliary(int delta) const {
+        const Entry* entry = JumpEntry(delta);
+        return entry != nullptr ? &entry->auxiliary : nullptr;
+    }
+
+    // JumpTarget の適用に成功したら呼ぶ。delta 段ぶん履歴を進める。
+    // 途中の状態は確定済み状態として引き継ぐため、1段ずつ確定する。
+    void ConfirmJump(int delta, const std::string& currentJson,
+                     const std::string& currentAuxiliary = {}) {
+        std::string current = currentJson;
+        std::string currentAux = currentAuxiliary;
+        if (delta < 0) {
+            for (int i = 0; i < -delta; ++i) {
+                ConfirmUndo(current, currentAux);
+                current = m_lastCommitted;
+                currentAux = m_lastCommittedAuxiliary;
+            }
+        } else if (delta > 0) {
+            for (int i = 0; i < delta; ++i) {
+                ConfirmRedo(current, currentAux);
+                current = m_lastCommitted;
+                currentAux = m_lastCommittedAuxiliary;
+            }
+        }
+    }
+
+private:
+    const Entry* JumpEntry(int delta) const {
         if (delta < 0) {
             const std::size_t steps = static_cast<std::size_t>(-delta);
             if (steps > m_undoStack.size()) {
                 return nullptr;
             }
-            return &m_undoStack[m_undoStack.size() - steps].json;
+            return &m_undoStack[m_undoStack.size() - steps];
         }
         if (delta > 0) {
             const std::size_t steps = static_cast<std::size_t>(delta);
             if (steps > m_redoStack.size()) {
                 return nullptr;
             }
-            return &m_redoStack[m_redoStack.size() - steps].json;
+            return &m_redoStack[m_redoStack.size() - steps];
         }
         return nullptr;
     }
 
-    // JumpTarget の適用に成功したら呼ぶ。delta 段ぶん履歴を進める。
-    // 途中の状態は確定済み状態として引き継ぐため、1段ずつ確定する。
-    void ConfirmJump(int delta, const std::string& currentJson) {
-        std::string current = currentJson;
-        if (delta < 0) {
-            for (int i = 0; i < -delta; ++i) {
-                ConfirmUndo(current);
-                current = m_lastCommitted;
-            }
-        } else if (delta > 0) {
-            for (int i = 0; i < delta; ++i) {
-                ConfirmRedo(current);
-                current = m_lastCommitted;
-            }
-        }
-    }
-
-private:
     void PushUndoEntry(Entry entry) {
         m_undoStack.push_back(std::move(entry));
         if (m_undoStack.size() > kMaxUndoEntries) {
@@ -182,7 +235,8 @@ private:
 
     std::vector<Entry> m_undoStack;
     std::vector<Entry> m_redoStack;
-    std::string m_lastCommitted; // 最後に確定した編集状態
+    std::string m_lastCommitted;          // 最後に確定した編集状態
+    std::string m_lastCommittedAuxiliary; // 最後に確定した補助状態
     bool m_droppedOldest = false;
 };
 

@@ -395,6 +395,11 @@ inline int WalkSceneJsonAssetPaths(nlohmann::json& root, const AssetPathMapping&
             field(*meshIt, "texture");
             field(*meshIt, "model");
             field(*meshIt, "emissiveTexture");
+            field(*meshIt, "normalTexture");
+            field(*meshIt, "roughnessTexture");
+            field(*meshIt, "metallicTexture");
+            field(*meshIt, "ambientOcclusionTexture");
+            field(*meshIt, "material");
         }
         const auto spriteIt = entity.find("sprite");
         if (spriteIt != entity.end()) {
@@ -435,6 +440,30 @@ inline int WalkSceneJsonAssetPaths(nlohmann::json& root, const AssetPathMapping&
     return count;
 }
 
+// マテリアルJSON内のテクスチャパス項目を走査する（Material::MaterialToJson
+// のキー構成）。rewrite が true なら書き換え、false なら件数だけ数える。
+inline int WalkMaterialJsonAssetPaths(nlohmann::json& root, const AssetPathMapping& mapping,
+                                      bool rewrite) {
+    int count = 0;
+    if (!root.is_object()) {
+        return 0;
+    }
+    const auto field = [&mapping, &count, rewrite](nlohmann::json& object, const char* key) {
+        if (rewrite) {
+            RemapJsonStringField(object, key, mapping, count);
+        } else {
+            CountJsonStringField(object, key, mapping, count);
+        }
+    };
+    field(root, "baseColorTexture");
+    field(root, "normalTexture");
+    field(root, "roughnessTexture");
+    field(root, "metallicTexture");
+    field(root, "ambientOcclusionTexture");
+    field(root, "emissiveTexture");
+    return count;
+}
+
 } // namespace assetops_detail
 
 // シーン/プレハブJSONテキスト内のパスを書き換える。
@@ -461,6 +490,30 @@ inline bool CountSceneJsonReferences(const std::string& text, const AssetPathMap
     return true;
 }
 
+// マテリアルJSONテキスト内のテクスチャパスを書き換える。
+// パースできない場合は false。
+inline bool RewriteMaterialJsonText(const std::string& text, const AssetPathMapping& mapping,
+                                    std::string& outText, int& outCount) {
+    nlohmann::json root = nlohmann::json::parse(text, nullptr, false);
+    if (root.is_discarded() || !root.is_object()) {
+        return false;
+    }
+    outCount = assetops_detail::WalkMaterialJsonAssetPaths(root, mapping, true);
+    outText = root.dump(2, ' ', false, nlohmann::json::error_handler_t::replace);
+    return true;
+}
+
+// マテリアルJSONテキスト内の対象への参照件数を数える（削除警告用）。
+inline bool CountMaterialJsonReferences(const std::string& text,
+                                        const AssetPathMapping& mapping, int& outCount) {
+    nlohmann::json root = nlohmann::json::parse(text, nullptr, false);
+    if (root.is_discarded() || !root.is_object()) {
+        return false;
+    }
+    outCount = assetops_detail::WalkMaterialJsonAssetPaths(root, mapping, false);
+    return true;
+}
+
 // メモリ上のシーンのパス項目を書き換える（現在のシーンの追随用）。
 inline int RemapSceneAssetPaths(Engine::Scene& scene, const AssetPathMapping& mapping) {
     int count = 0;
@@ -476,6 +529,11 @@ inline int RemapSceneAssetPaths(Engine::Scene& scene, const AssetPathMapping& ma
             remap(entity.meshRenderer->texturePath);
             remap(entity.meshRenderer->modelPath);
             remap(entity.meshRenderer->emissiveTexturePath);
+            remap(entity.meshRenderer->normalTexturePath);
+            remap(entity.meshRenderer->roughnessTexturePath);
+            remap(entity.meshRenderer->metallicTexturePath);
+            remap(entity.meshRenderer->ambientOcclusionTexturePath);
+            remap(entity.meshRenderer->materialPath);
         }
         if (entity.spriteRenderer) {
             remap(entity.spriteRenderer->texturePath);
@@ -581,6 +639,10 @@ inline bool ValidateRenamedFileName(const std::string& oldRelativePath,
     }
     if (oldKind == AssetKind::Prefab && ClassifyAssetPath(newName) != AssetKind::Prefab) {
         outError = "Prefab files must keep the .prefab.json extension.";
+        return false;
+    }
+    if (oldKind == AssetKind::Material && ClassifyAssetPath(newName) != AssetKind::Material) {
+        outError = "Material files must keep the .material.json extension.";
         return false;
     }
     return true;
@@ -786,6 +848,37 @@ inline std::vector<AssetReferenceFileEntry> CollectRewriteTargetFiles(
     return entries;
 }
 
+// プロジェクト内のマテリアルファイル（.material.json）の一覧。
+// エディタの作業フォルダ（.mudx）は走査しない。
+inline std::vector<std::string> EnumerateMaterialFiles(
+    const std::filesystem::path& baseDir) {
+    namespace fs = std::filesystem;
+    std::vector<std::string> files;
+    std::error_code error;
+    fs::recursive_directory_iterator it(baseDir, fs::directory_options::skip_permission_denied,
+                                        error);
+    const fs::recursive_directory_iterator end;
+    for (; it != end; it.increment(error)) {
+        if (error) {
+            error.clear();
+            continue;
+        }
+        std::error_code entryError;
+        if (it->is_directory(entryError)) {
+            if (it->path().filename().string() == ".mudx") {
+                it.disable_recursion_pending();
+            }
+            continue;
+        }
+        std::string relative;
+        if (ToRelativeUtf8(baseDir, it->path(), relative) &&
+            ClassifyAssetPath(relative) == AssetKind::Material) {
+            files.push_back(relative);
+        }
+    }
+    return files;
+}
+
 } // namespace assetops_detail
 
 // アセット操作の実行文脈（EditorScene が組み立てる）。
@@ -982,6 +1075,44 @@ inline AssetOperationResult ExecuteRenameOrMove(const AssetOperationContext& ctx
             currentSceneRewritten = true;
             currentSceneNewText = newText;
         }
+    }
+
+    // マテリアルファイル内のテクスチャ参照の書き換え。
+    for (const std::string& materialRelative : EnumerateMaterialFiles(ctx.baseDir)) {
+        const fs::path materialFull = FullPathOf(ctx.baseDir, materialRelative);
+        std::string text;
+        if (!ReadTextFile(materialFull, text)) {
+            result.message = "Could not read '" + materialRelative +
+                             "'. The operation was canceled.";
+            return result;
+        }
+        std::string newText;
+        int count = 0;
+        if (!RewriteMaterialJsonText(text, mapping, newText, count)) {
+            if (TextMayReferencePath(text, mapping)) {
+                result.message = "'" + materialRelative +
+                                 "' could not be parsed and may reference the asset. "
+                                 "The operation was canceled.";
+                return result;
+            }
+            result.warnings.push_back("'" + materialRelative +
+                                      "' could not be parsed; it does not appear to "
+                                      "reference the asset.");
+            continue;
+        }
+        if (count == 0) {
+            continue;
+        }
+        std::string remappedRelative = materialRelative;
+        RemapAssetPath(mapping, remappedRelative);
+        PreparedRewrite rewrite;
+        rewrite.relativePath = materialRelative;
+        rewrite.fullPathOld = materialFull;
+        rewrite.fullPathNew = FullPathOf(ctx.baseDir, remappedRelative);
+        rewrite.originalText = text;
+        rewrite.newText = newText;
+        rewrite.referenceCount = count;
+        rewrites.push_back(std::move(rewrite));
     }
 
     // .cs の改名では class 宣言も追随させる（クラス名＝ファイル名の規約）。
@@ -1268,6 +1399,25 @@ inline void CountDeleteReferences(const AssetOperationContext& ctx,
         if (count > 0) {
             outCount += count;
             outReferencingFiles.push_back(entry.relativePath);
+        }
+    }
+    // マテリアルファイル内のテクスチャ参照も数える。
+    for (const std::string& materialRelative : EnumerateMaterialFiles(ctx.baseDir)) {
+        std::string text;
+        if (!ReadTextFile(FullPathOf(ctx.baseDir, materialRelative), text)) {
+            outUnreadableFiles.push_back(materialRelative);
+            continue;
+        }
+        int count = 0;
+        if (!CountMaterialJsonReferences(text, mapping, count)) {
+            if (TextMayReferencePath(text, mapping)) {
+                outUnreadableFiles.push_back(materialRelative);
+            }
+            continue;
+        }
+        if (count > 0) {
+            outCount += count;
+            outReferencingFiles.push_back(materialRelative);
         }
     }
 }

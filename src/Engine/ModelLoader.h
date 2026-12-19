@@ -96,10 +96,12 @@ struct ModelSubMesh {
     bool alphaCutout = false; // テクスチャのアルファで切り抜く（髪など）
     // PBRマテリアル情報（FBXのpbr値。テクスチャがある場合は値×テクセルで使う）。
     ModelTextureInfo normalTexture;    // 法線マップ（リニアで読む）
-    ModelTextureInfo roughnessTexture; // 粗さマップ（R成分）
-    ModelTextureInfo metallicTexture;  // 金属感マップ（R成分）
+    ModelTextureInfo roughnessTexture; // 粗さマップ（G成分）
+    ModelTextureInfo metallicTexture;  // 金属感マップ（B成分）
+    ModelTextureInfo ambientOcclusionTexture; // AOマップ（R成分）
     float roughness = 0.5f;            // 粗さ（0: 鏡面、1: 拡散）
     float metallic = 0.0f;             // 金属感（0: 非金属、1: 金属）
+    float ambientOcclusion = 1.0f;     // AOの強さ（0: 無効、1: テクスチャどおり）
     float normalScale = 1.0f;          // 法線マップの強さ
     // 発光（emissive）。発光色×強さ×発光テクスチャがライティング結果へ
     // 加算される。強さ0なら発光なし（テクスチャも読み込まない）。
@@ -114,6 +116,12 @@ struct ModelSubMesh {
 // 重複参照されているモデル（VRChat系FBX等）でも、色が黒なら光らない。
 // 戻り値は0〜16へ丸めた強さ。非有限値は0として扱う。
 float ResolveModelEmissiveIntensity(const Core::Color& emissiveColor, float emissiveFactor);
+
+// FBXマテリアルのAO係数から取り込む強さを決める。
+// AOテクスチャが無い場合は遮蔽なし（1）。テクスチャがあり係数が
+// 正の場合はその値（0〜1へ丸める）、係数が0以下・非有限の場合は
+// 係数未設定とみなして1にする（FBXでは係数が書かれないことが多いため）。
+float ResolveModelAmbientOcclusion(bool hasTexture, float factor);
 
 // FBX ファイルを読み込む（ufbx使用）。全メッシュをワールド変換込みで統合し、
 // マテリアルごとにサブメッシュへ分ける（テクスチャはサブメッシュ単位で適用される）。

@@ -666,17 +666,22 @@ inline Core::Vec3 LegacyAmbientLight(Core::Vec3 normal, float ambientStrength) {
 }
 
 // 従来方式の環境光（拡散＋簡易鏡面）。シェーダの従来経路と同じ式。
+// ambientOcclusion はAO係数（1: 遮蔽なし）で、環境光へ乗算される。
 inline Core::Vec3 ComputeAmbientLegacy(Core::Vec3 normal, Core::Vec3 albedo, float roughness,
-                                       float metallic, float ambientStrength) {
+                                       float metallic, float ambientStrength,
+                                       float ambientOcclusion = 1.0f) {
     const Core::Vec3 ambientLight = LegacyAmbientLight(normal, ambientStrength);
     const Core::Vec3 f0{0.04f * (1.0f - metallic) + albedo.x * metallic,
                         0.04f * (1.0f - metallic) + albedo.y * metallic,
                         0.04f * (1.0f - metallic) + albedo.z * metallic};
     const float diffuseScale = 1.0f - metallic * 0.7f;
     const float specularScale = (1.0f - roughness) * 0.5f;
-    return {albedo.x * ambientLight.x * diffuseScale + f0.x * ambientLight.x * specularScale,
-            albedo.y * ambientLight.y * diffuseScale + f0.y * ambientLight.y * specularScale,
-            albedo.z * ambientLight.z * diffuseScale + f0.z * ambientLight.z * specularScale};
+    const float ao = std::isfinite(ambientOcclusion)
+                         ? std::clamp(ambientOcclusion, 0.0f, 1.0f)
+                         : 1.0f;
+    return {(albedo.x * ambientLight.x * diffuseScale + f0.x * ambientLight.x * specularScale) * ao,
+            (albedo.y * ambientLight.y * diffuseScale + f0.y * ambientLight.y * specularScale) * ao,
+            (albedo.z * ambientLight.z * diffuseScale + f0.z * ambientLight.z * specularScale) * ao};
 }
 
 // IBL方式の環境光（拡散放射照度＋事前フィルタ済み鏡面反射）。
@@ -684,7 +689,7 @@ inline Core::Vec3 ComputeAmbientLegacy(Core::Vec3 normal, Core::Vec3 albedo, flo
 inline Core::Vec3 ComputeAmbientIbl(Core::Vec3 normal, Core::Vec3 viewDir, Core::Vec3 albedo,
                                     float roughness, float metallic,
                                     const EnvironmentMaps& maps, float ambientStrength,
-                                    float iblIntensity) {
+                                    float iblIntensity, float ambientOcclusion = 1.0f) {
     const Core::Vec3 irradiance = SampleCubeMap(maps.irradiance, normal, 0.0f);
     const float ndv = std::clamp(Core::Vec3Dot(normal, viewDir), 0.0f, 1.0f);
     const Core::Vec3 reflectDir = normal * (2.0f * ndv) - viewDir;
@@ -703,7 +708,10 @@ inline Core::Vec3 ComputeAmbientIbl(Core::Vec3 normal, Core::Vec3 viewDir, Core:
     // 粗い面ほど環境反射は弱まる（事前フィルタのぼけと合わせた近似）。
     const float specularScale = 1.0f - roughness * 0.35f;
     const float diffuseScale = 1.0f - metallic;
-    const float scale = ambientStrength * iblIntensity;
+    const float ao = std::isfinite(ambientOcclusion)
+                         ? std::clamp(ambientOcclusion, 0.0f, 1.0f)
+                         : 1.0f;
+    const float scale = ambientStrength * iblIntensity * ao;
     return {(albedo.x * irradiance.x * diffuseScale +
              envSpecular.x * fresnel.x * specularScale) *
                 scale,
@@ -718,14 +726,16 @@ inline Core::Vec3 ComputeAmbientIbl(Core::Vec3 normal, Core::Vec3 viewDir, Core:
 // 環境光の最終値。IBL無効・強さ0・マップ未生成の場合は従来方式になる。
 inline Core::Vec3 ComputeAmbient(Core::Vec3 normal, Core::Vec3 viewDir, Core::Vec3 albedo,
                                  float roughness, float metallic, const IblSettings& settings,
-                                 const EnvironmentMaps* maps, float ambientStrength) {
+                                 const EnvironmentMaps* maps, float ambientStrength,
+                                 float ambientOcclusion = 1.0f) {
     IblSettings clamped = settings;
     ClampIblSettings(clamped);
     if (clamped.enabled && clamped.intensity > 0.0f && maps != nullptr && maps->IsValid()) {
         return ComputeAmbientIbl(normal, viewDir, albedo, roughness, metallic, *maps,
-                                 ambientStrength, clamped.intensity);
+                                 ambientStrength, clamped.intensity, ambientOcclusion);
     }
-    return ComputeAmbientLegacy(normal, albedo, roughness, metallic, ambientStrength);
+    return ComputeAmbientLegacy(normal, albedo, roughness, metallic, ambientStrength,
+                                ambientOcclusion);
 }
 
 // float を half（16ビット浮動小数点）へ変換する（GPUアップロード用）。

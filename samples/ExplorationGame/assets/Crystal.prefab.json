@@ -38,7 +38,8 @@
           1.0
         ],
         "emissiveIntensity": 1.2,
-        "emissiveTexture": ""
+        "emissiveTexture": "",
+        "material": "assets/crystal.material.json"
       },
       "name": "Crystal",
       "parent": 0,

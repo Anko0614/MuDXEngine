@@ -68,6 +68,9 @@
     <ClInclude Include="src\Editor\EditorTooltips.h">
       <Filter>src\Editor</Filter>
     </ClInclude>
+    <ClInclude Include="src\Editor\MaterialEditing.h">
+      <Filter>src\Editor</Filter>
+    </ClInclude>
     <ClInclude Include="src\Editor\UndoHistory.h">
       <Filter>src\Editor</Filter>
     </ClInclude>

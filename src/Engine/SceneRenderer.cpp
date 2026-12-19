@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <iterator>
 #include <tuple>
 #include <vector>
@@ -67,7 +68,7 @@ cbuffer Scene : register(b0)
     float2 skinningPadding;
     float4 cameraPosition; // xyz: カメラのワールド位置
     float4 materialParams; // x: 粗さ、y: 金属感、z: 法線マップの強さ、w: 法線マップ有効
-    float4 ambientParams;  // x: 半球環境光の強さ、y: リムライトの強さ
+    float4 ambientParams;  // x: 半球環境光の強さ、y: リムライトの強さ、z: AOの強さ
     float4 morphWeights[128];
     float4 postParams; // x: HDR出力（1でリニア色のまま出す）
     float4 iblParams;  // x: IBL有効、y: IBLの強さ、z: 鏡面用マップの最大ミップ
@@ -91,6 +92,8 @@ SamplerState iblSampler : register(s2);
 // 発光テクスチャ（sRGBビューで読むためリニア変換済み）。
 Texture2D emissiveTexture : register(t11);
 Texture2D entityEmissiveTexture : register(t12);
+// AO（環境遮蔽）テクスチャ。R成分を使う（未設定時は白で遮蔽なし）。
+Texture2D ambientOcclusionTexture : register(t13);
 
 // sRGB（表示用）からリニアへ変換する。拡散テクスチャはsRGBビューで読むため
 // ハードウェア変換済みであり、ここでは色定数（頂点色・ティント・ライト色）へ使う。
@@ -311,10 +314,16 @@ float4 PSMain(VSOutput input, bool isFrontFace : SV_IsFrontFace) : SV_TARGET
         tsNormal.xy *= materialParams.z;
         normal = normalize(tangent * tsNormal.x + bitangent * tsNormal.y + normal * tsNormal.z);
     }
-    float roughness = clamp(materialParams.x * roughnessTexture.Sample(meshSampler, input.uv).r,
+    // PBRテクスチャのチャンネル規約: 粗さはG成分、金属度はB成分、AOはR成分。
+    // グレースケール単体でもORMパック（R:AO、G:粗さ、B:金属度）でも働く。
+    // ShadingMath.h の ComputeRoughnessFactor 等と同じ式。
+    float roughness = clamp(materialParams.x * roughnessTexture.Sample(meshSampler, input.uv).g,
                             0.05f, 1.0f);
-    float metallic = clamp(materialParams.y * metallicTexture.Sample(meshSampler, input.uv).r,
+    float metallic = clamp(materialParams.y * metallicTexture.Sample(meshSampler, input.uv).b,
                            0.0f, 1.0f);
+    // AOは環境光にだけ掛ける（直接光とリムライトには掛けない）。
+    float aoFactor = 1.0f - ambientParams.z *
+                                (1.0f - ambientOcclusionTexture.Sample(meshSampler, input.uv).r);
     // ライティングはリニア空間で行う。拡散テクスチャはsRGBビューで変換済み。
     float3 albedo = texColor.rgb * SrgbToLinear(input.color.rgb) * SrgbToLinear(tint.rgb);
     float3 lightDir = normalize(lightDirection.xyz);
@@ -338,15 +347,16 @@ float4 PSMain(VSOutput input, bool isFrontFace : SV_IsFrontFace) : SV_TARGET
         float3 fresnel = f0 + (1.0f - f0) * pow(1.0f - ndv, 5.0f);
         float3 diffuseIbl = albedo * irradiance * (1.0f - metallic);
         float3 specularIbl = envSpecular * fresnel * (1.0f - roughness * 0.35f);
-        ambient = (diffuseIbl + specularIbl) * ambientParams.x * iblParams.y;
+        ambient = (diffuseIbl + specularIbl) * ambientParams.x * iblParams.y * aoFactor;
     } else {
         // 従来の半球環境光（固定の空と地面の色を法線の上下で混ぜる）。
         float3 skyColor = float3(0.50f, 0.58f, 0.72f);
         float3 groundColor = float3(0.28f, 0.22f, 0.18f);
         float3 ambientLight = lerp(groundColor, skyColor, normal.y * 0.5f + 0.5f) *
                               ambientParams.x * 0.6f;
-        ambient = albedo * ambientLight * (1.0f - metallic * 0.7f) +
-                  f0 * ambientLight * (1.0f - roughness) * 0.5f;
+        ambient = (albedo * ambientLight * (1.0f - metallic * 0.7f) +
+                   f0 * ambientLight * (1.0f - roughness) * 0.5f) *
+                  aoFactor;
     }
     // リムライト: 輪郭を光の側で際立たせる。
     float rim = pow(1.0f - saturate(dot(normal, viewDir)), 3.0f) * ndl * ambientParams.y;
@@ -1937,9 +1947,7 @@ void SceneRenderer::DrawMesh(Mesh& mesh, const Core::Mat4& world, const Core::Ma
                              Graphics::Texture& texture, const Core::Color& tint, float uvRepeat,
                              D3D11_PRIMITIVE_TOPOLOGY topology, bool useSubMeshTextures,
                              bool transparentPass, const SkinningData* skinning,
-                             bool receiveShadow, float materialRoughness,
-                             float materialMetallic, const Core::Color& emissiveColor,
-                             float emissiveIntensity, Graphics::Texture* emissiveTexture,
+                             bool receiveShadow, const MeshMaterialParams& material,
                              DrawCallKind drawCallKind) {
     ID3D11DeviceContext* context = m_graphics->GetContext();
 
@@ -1961,7 +1969,8 @@ void SceneRenderer::DrawMesh(Mesh& mesh, const Core::Mat4& world, const Core::Ma
     constants.lightColor = m_lightColor;
     constants.shadowParams = receiveShadow ? m_shadowParams : Core::Color{0.0f, 0.0f, 0.0f, 0.0f};
     constants.cameraPosition = {m_cameraPosition.x, m_cameraPosition.y, m_cameraPosition.z, 0.0f};
-    constants.ambientParams = {m_ambientStrength, 0.35f, 0.0f, 0.0f};
+    // z（AOの強さ）はマテリアル解決で描画ごとに設定する。
+    constants.ambientParams = {m_ambientStrength, 0.35f, 1.0f, 0.0f};
     constants.postParams = {m_hdrOutput ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f};
     // フォグも影を受ける通常メッシュだけに効かせる（グリッドや枠などの
     // エディタ表示はフォグで薄まらないようにする）。
@@ -1971,42 +1980,85 @@ void SceneRenderer::DrawMesh(Mesh& mesh, const Core::Mat4& world, const Core::Ma
     constants.iblParams = {(m_iblActive && receiveShadow) ? 1.0f : 0.0f, m_iblIntensity,
                            static_cast<float>(kPrefilteredMipLevels - 1), 0.0f};
     // エンティティ側の発光（色×強さをリニアへ変換して渡す。テクスチャは
-    // シェーダ側で掛ける）。サブメッシュ側の発光は描画ループで設定する。
+    // シェーダ側で掛ける）。マテリアルアセット割り当て時はアセットの
+    // 発光を使う。サブメッシュ側の発光は描画ループで設定する。
+    const Core::Color entityEmissiveColor =
+        material.asset != nullptr ? material.asset->emissiveColor : material.emissiveColor;
+    const float entityEmissiveIntensity = material.asset != nullptr
+                                              ? material.asset->emissiveIntensity
+                                              : material.emissiveIntensity;
+    const std::string& entityEmissiveTexturePath =
+        material.asset != nullptr ? material.asset->emissiveTexturePath
+                                  : material.emissiveTexturePath;
     {
         const Core::Vec3 entityEmissive = ComputeEmissive(
-            {emissiveColor.r, emissiveColor.g, emissiveColor.b}, emissiveIntensity,
-            {1.0f, 1.0f, 1.0f});
+            {entityEmissiveColor.r, entityEmissiveColor.g, entityEmissiveColor.b},
+            entityEmissiveIntensity, {1.0f, 1.0f, 1.0f});
         constants.entityEmissiveParams = {entityEmissive.x, entityEmissive.y, entityEmissive.z,
-                                          emissiveTexture != nullptr ? 1.0f : 0.0f};
+                                          entityEmissiveTexturePath.empty() ? 0.0f : 1.0f};
         ID3D11ShaderResourceView* entityEmissiveView =
-            emissiveTexture != nullptr ? emissiveTexture->GetView() : m_whiteTexture.GetView();
+            entityEmissiveTexturePath.empty()
+                ? m_whiteTexture.GetView()
+                : GetModelTexture(entityEmissiveTexturePath).GetView();
         context->PSSetShaderResources(12, 1, &entityEmissiveView);
     }
     BindSkinning(mesh, skinning, constants);
 
-    // マテリアル用テクスチャ（法線・粗さ・金属感・発光）をバインドする。
-    // 未設定の場合は平坦な法線・白テクスチャを使い、値だけで質感が決まる。
-    const auto bindMaterialTextures = [this, context](Mesh::SubMesh* subMesh) {
+    // PBRテクスチャの上書きパス（アセット割り当て時はアセット側、
+    // それ以外はインライン側）。空ならサブメッシュ側のテクスチャを使う。
+    const std::string& normalOverridePath =
+        material.asset != nullptr ? material.asset->normalTexturePath
+                                  : material.normalTexturePath;
+    const std::string& roughnessOverridePath =
+        material.asset != nullptr ? material.asset->roughnessTexturePath
+                                  : material.roughnessTexturePath;
+    const std::string& metallicOverridePath =
+        material.asset != nullptr ? material.asset->metallicTexturePath
+                                  : material.metallicTexturePath;
+    const std::string& ambientOcclusionOverridePath =
+        material.asset != nullptr ? material.asset->ambientOcclusionTexturePath
+                                  : material.ambientOcclusionTexturePath;
+
+    // マテリアル用テクスチャ（法線・粗さ・金属感・AO・発光）をバインドする。
+    // スロットごとに上書き指定があればそれを使い、無ければサブメッシュ側、
+    // それも無ければ平坦な法線・白テクスチャを使い値だけで質感が決まる。
+    const auto bindMaterialTextures = [this, context, &normalOverridePath,
+                                       &roughnessOverridePath, &metallicOverridePath,
+                                       &ambientOcclusionOverridePath](Mesh::SubMesh* subMesh) {
         ID3D11ShaderResourceView* normalView = m_flatNormalTexture.GetView();
         ID3D11ShaderResourceView* roughnessView = m_whiteTexture.GetView();
         ID3D11ShaderResourceView* metallicView = m_whiteTexture.GetView();
+        ID3D11ShaderResourceView* ambientOcclusionView = m_whiteTexture.GetView();
         ID3D11ShaderResourceView* emissiveView = m_whiteTexture.GetView();
+        if (!normalOverridePath.empty()) {
+            normalView = GetTexture(normalOverridePath).GetView();
+        } else if (subMesh != nullptr && subMesh->hasEmbeddedNormalTexture) {
+            normalView = subMesh->embeddedNormalTexture.GetView();
+        } else if (subMesh != nullptr && !subMesh->normalTexturePath.empty()) {
+            normalView = GetTexture(subMesh->normalTexturePath).GetView();
+        }
+        if (!roughnessOverridePath.empty()) {
+            roughnessView = GetTexture(roughnessOverridePath).GetView();
+        } else if (subMesh != nullptr && subMesh->hasEmbeddedRoughnessTexture) {
+            roughnessView = subMesh->embeddedRoughnessTexture.GetView();
+        } else if (subMesh != nullptr && !subMesh->roughnessTexturePath.empty()) {
+            roughnessView = GetTexture(subMesh->roughnessTexturePath).GetView();
+        }
+        if (!metallicOverridePath.empty()) {
+            metallicView = GetTexture(metallicOverridePath).GetView();
+        } else if (subMesh != nullptr && subMesh->hasEmbeddedMetallicTexture) {
+            metallicView = subMesh->embeddedMetallicTexture.GetView();
+        } else if (subMesh != nullptr && !subMesh->metallicTexturePath.empty()) {
+            metallicView = GetTexture(subMesh->metallicTexturePath).GetView();
+        }
+        if (!ambientOcclusionOverridePath.empty()) {
+            ambientOcclusionView = GetTexture(ambientOcclusionOverridePath).GetView();
+        } else if (subMesh != nullptr && subMesh->hasEmbeddedAmbientOcclusionTexture) {
+            ambientOcclusionView = subMesh->embeddedAmbientOcclusionTexture.GetView();
+        } else if (subMesh != nullptr && !subMesh->ambientOcclusionTexturePath.empty()) {
+            ambientOcclusionView = GetTexture(subMesh->ambientOcclusionTexturePath).GetView();
+        }
         if (subMesh != nullptr) {
-            if (subMesh->hasEmbeddedNormalTexture) {
-                normalView = subMesh->embeddedNormalTexture.GetView();
-            } else if (!subMesh->normalTexturePath.empty()) {
-                normalView = GetTexture(subMesh->normalTexturePath).GetView();
-            }
-            if (subMesh->hasEmbeddedRoughnessTexture) {
-                roughnessView = subMesh->embeddedRoughnessTexture.GetView();
-            } else if (!subMesh->roughnessTexturePath.empty()) {
-                roughnessView = GetTexture(subMesh->roughnessTexturePath).GetView();
-            }
-            if (subMesh->hasEmbeddedMetallicTexture) {
-                metallicView = subMesh->embeddedMetallicTexture.GetView();
-            } else if (!subMesh->metallicTexturePath.empty()) {
-                metallicView = GetTexture(subMesh->metallicTexturePath).GetView();
-            }
             if (subMesh->hasEmbeddedEmissiveTexture) {
                 emissiveView = subMesh->embeddedEmissiveTexture.GetView();
             } else if (!subMesh->emissiveTexturePath.empty()) {
@@ -2017,6 +2069,7 @@ void SceneRenderer::DrawMesh(Mesh& mesh, const Core::Mat4& world, const Core::Ma
         context->PSSetShaderResources(7, 1, &roughnessView);
         context->PSSetShaderResources(8, 1, &metallicView);
         context->PSSetShaderResources(11, 1, &emissiveView);
+        context->PSSetShaderResources(13, 1, &ambientOcclusionView);
     };
     // サブメッシュ側の発光定数（色×強さをリニアへ変換し、テクスチャ有無を添える）。
     const auto emissiveParamsOf = [](Mesh::SubMesh* subMesh) {
@@ -2030,18 +2083,43 @@ void SceneRenderer::DrawMesh(Mesh& mesh, const Core::Mat4& world, const Core::Ma
             subMesh->hasEmbeddedEmissiveTexture || !subMesh->emissiveTexturePath.empty();
         return Core::Color{emissive.x, emissive.y, emissive.z, hasTexture ? 1.0f : 0.0f};
     };
-    const auto materialParamsOf = [materialRoughness, materialMetallic](Mesh::SubMesh* subMesh) {
-        const float roughness =
-            materialRoughness >= 0.0f ? materialRoughness
-                                      : (subMesh != nullptr ? subMesh->roughness : 0.5f);
-        const float metallic =
-            materialMetallic >= 0.0f ? materialMetallic
-                                     : (subMesh != nullptr ? subMesh->metallic : 0.0f);
+    // マテリアルのスカラー値を解決する。アセット割り当て時はアセット値、
+    // インライン時は上書き値（-1 ならサブメッシュ値、無ければ既定値）。
+    // 戻り値は materialParams（x: 粗さ、y: 金属度、z: 法線スケール、
+    // w: 法線マップ有効）で、AOの強さは aoStrength へ書く。
+    const auto materialParamsOf = [&material, &normalOverridePath](Mesh::SubMesh* subMesh,
+                                                                   float& aoStrength) {
+        float roughness = 0.5f;
+        float metallic = 0.0f;
+        float normalScale = 1.0f;
+        aoStrength = 1.0f;
+        if (material.asset != nullptr) {
+            roughness = material.asset->roughness;
+            metallic = material.asset->metallic;
+            normalScale = material.asset->normalScale;
+            aoStrength = material.asset->ambientOcclusion;
+        } else {
+            roughness = material.roughnessOverride >= 0.0f
+                            ? material.roughnessOverride
+                            : (subMesh != nullptr ? subMesh->roughness : 0.5f);
+            metallic = material.metallicOverride >= 0.0f
+                           ? material.metallicOverride
+                           : (subMesh != nullptr ? subMesh->metallic : 0.0f);
+            normalScale = material.normalScaleOverride >= 0.0f
+                              ? material.normalScaleOverride
+                              : (subMesh != nullptr ? subMesh->normalScale : 1.0f);
+            aoStrength = material.ambientOcclusionOverride >= 0.0f
+                             ? material.ambientOcclusionOverride
+                             : (subMesh != nullptr ? subMesh->ambientOcclusion : 1.0f);
+        }
         const bool hasNormalMap =
-            subMesh != nullptr && (subMesh->hasEmbeddedNormalTexture ||
-                                   !subMesh->normalTexturePath.empty());
-        return Core::Color{roughness, metallic,
-                           subMesh != nullptr ? subMesh->normalScale : 1.0f,
+            !normalOverridePath.empty() ||
+            (subMesh != nullptr && (subMesh->hasEmbeddedNormalTexture ||
+                                    !subMesh->normalTexturePath.empty()));
+        aoStrength = ClampMaterialScalar(aoStrength, 0.0f, 1.0f, 1.0f);
+        return Core::Color{ClampMaterialScalar(roughness, 0.0f, 1.0f, 0.5f),
+                           ClampMaterialScalar(metallic, 0.0f, 1.0f, 0.0f),
+                           ClampMaterialScalar(normalScale, 0.0f, 4.0f, 1.0f),
                            hasNormalMap ? 1.0f : 0.0f};
     };
 
@@ -2072,7 +2150,9 @@ void SceneRenderer::DrawMesh(Mesh& mesh, const Core::Mat4& world, const Core::Ma
             ID3D11ShaderResourceView* view = subTexture->GetView();
             context->PSSetShaderResources(0, 1, &view);
             bindMaterialTextures(&subMesh);
-            constants.materialParams = materialParamsOf(&subMesh);
+            float aoStrength = 1.0f;
+            constants.materialParams = materialParamsOf(&subMesh, aoStrength);
+            constants.ambientParams.b = aoStrength;
             constants.emissiveParams = emissiveParamsOf(&subMesh);
             // 切り抜きはMSAA有効時のみAlphaToCoverage、無効時はdiscard。
             // 半透明はブレンド（呼び出し側の設定をそのまま使う）。どちらも両面描画する。
@@ -2101,7 +2181,9 @@ void SceneRenderer::DrawMesh(Mesh& mesh, const Core::Mat4& world, const Core::Ma
     // （MultisampleEnable有効。FL10.0でもMSAAが効く）。
     context->RSSetState(m_defaultRasterizerState.Get());
     bindMaterialTextures(nullptr);
-    constants.materialParams = materialParamsOf(nullptr);
+    float aoStrength = 1.0f;
+    constants.materialParams = materialParamsOf(nullptr, aoStrength);
+    constants.ambientParams.b = aoStrength;
     constants.emissiveParams = emissiveParamsOf(nullptr);
     m_constantBuffer.Update(context, &constants, sizeof(constants));
     ID3D11ShaderResourceView* view = texture.GetView();
@@ -3094,6 +3176,8 @@ void SceneRenderer::Render(const Scene& scene, const Core::Mat4& view,
 
     // 非同期読み込みが完了したテクスチャを描画前に反映する。
     ProcessCompletedTextureLoads();
+    // マテリアルファイルの外部編集を描画前に反映する。
+    RefreshMaterialCache();
 
     // ワールド行列キャッシュはフレームごとに作り直す（変換は毎フレーム変わる）。
     m_worldCacheScene = nullptr;
@@ -3180,26 +3264,49 @@ void SceneRenderer::Render(const Scene& scene, const Core::Mat4& view,
         case MeshType::Sphere: item.mesh = &m_sphereMesh; break;
         case MeshType::Custom: item.mesh = &GetModelMesh(entity.meshRenderer->modelPath); break;
         }
+        // マテリアルアセットが割り当てられていれば解決する（読み込めない
+        // 場合はインライン値へフォールバックする）。
+        const MeshRendererComponent& renderer = *entity.meshRenderer;
+        const MaterialData* materialAsset = nullptr;
+        if (!renderer.materialPath.empty()) {
+            materialAsset = ResolveMaterialAsset(renderer.materialPath);
+        }
+        item.material.asset = materialAsset;
         item.texture = &m_whiteTexture;
-        if (entity.meshRenderer->checkerTexture) {
-            item.texture = &m_checkerTexture;
-        } else if (!entity.meshRenderer->texturePath.empty()) {
-            item.texture = &GetModelTexture(entity.meshRenderer->texturePath);
+        if (materialAsset != nullptr) {
+            // アセットが表面を定義する: ティントはアセットの基本色、
+            // 基本色テクスチャがあれば単一描画、無ければサブメッシュ毎。
+            item.tint = materialAsset->baseColor;
+            if (!materialAsset->baseColorTexturePath.empty()) {
+                item.texture = &GetModelTexture(materialAsset->baseColorTexturePath);
+            } else {
+                item.useSubMeshTextures = true;
+            }
         } else {
-            // テクスチャ未指定時はモデル側のサブメッシュ毎テクスチャを使う。
-            item.useSubMeshTextures = true;
+            item.tint = renderer.color;
+            if (renderer.checkerTexture) {
+                item.texture = &m_checkerTexture;
+            } else if (!renderer.texturePath.empty()) {
+                item.texture = &GetModelTexture(renderer.texturePath);
+            } else {
+                // テクスチャ未指定時はモデル側のサブメッシュ毎テクスチャを使う。
+                item.useSubMeshTextures = true;
+            }
         }
         item.hasTransparentSubMesh = item.useSubMeshTextures && !item.mesh->subMeshes.empty();
         item.world = WorldMatrixOf(scene, entity);
-        item.tint = entity.meshRenderer->color;
-        item.uvRepeat = entity.meshRenderer->uvRepeat;
-        item.materialRoughness = entity.meshRenderer->materialRoughness;
-        item.materialMetallic = entity.meshRenderer->materialMetallic;
-        item.emissiveColor = entity.meshRenderer->emissiveColor;
-        item.emissiveIntensity = entity.meshRenderer->emissiveIntensity;
-        if (!entity.meshRenderer->emissiveTexturePath.empty()) {
-            item.emissiveTexture = &GetModelTexture(entity.meshRenderer->emissiveTexturePath);
-        }
+        item.uvRepeat = renderer.uvRepeat;
+        item.material.roughnessOverride = renderer.materialRoughness;
+        item.material.metallicOverride = renderer.materialMetallic;
+        item.material.normalScaleOverride = renderer.materialNormalScale;
+        item.material.ambientOcclusionOverride = renderer.materialAmbientOcclusion;
+        item.material.normalTexturePath = renderer.normalTexturePath;
+        item.material.roughnessTexturePath = renderer.roughnessTexturePath;
+        item.material.metallicTexturePath = renderer.metallicTexturePath;
+        item.material.ambientOcclusionTexturePath = renderer.ambientOcclusionTexturePath;
+        item.material.emissiveColor = renderer.emissiveColor;
+        item.material.emissiveIntensity = renderer.emissiveIntensity;
+        item.material.emissiveTexturePath = renderer.emissiveTexturePath;
         item.hasSkinning = PrepareSkinning(entity, *item.mesh, item.world, animation,
                                            item.skinning, &scene);
         renderItems.push_back(std::move(item));
@@ -3317,9 +3424,7 @@ void SceneRenderer::Render(const Scene& scene, const Core::Mat4& view,
         DrawMesh(*item.mesh, item.world, viewProjection, *item.texture, item.tint,
                  item.uvRepeat, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
                  item.useSubMeshTextures, false,
-                 item.hasSkinning ? &item.skinning : nullptr, true, item.materialRoughness,
-                 item.materialMetallic, item.emissiveColor, item.emissiveIntensity,
-                 item.emissiveTexture);
+                 item.hasSkinning ? &item.skinning : nullptr, true, item.material);
         if (item.hasTransparentSubMesh) {
             transparentItems.push_back(&item);
         }
@@ -3349,9 +3454,7 @@ void SceneRenderer::Render(const Scene& scene, const Core::Mat4& view,
             DrawMesh(*item->mesh, item->world, viewProjection, *item->texture, item->tint,
                      item->uvRepeat, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
                      item->useSubMeshTextures, true,
-                     item->hasSkinning ? &item->skinning : nullptr, true,
-                     item->materialRoughness, item->materialMetallic, item->emissiveColor,
-                     item->emissiveIntensity, item->emissiveTexture);
+                     item->hasSkinning ? &item->skinning : nullptr, true, item->material);
         }
         context->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
         context->OMSetDepthStencilState(nullptr, 0);
@@ -3468,8 +3571,8 @@ void SceneRenderer::Render(const Scene& scene, const Core::Mat4& view,
                 }
                 DrawMesh(m_wireCubeMesh, world, viewProjection, m_whiteTexture,
                          {1.0f, 0.85f, 0.25f, 1.0f}, 1.0f, D3D11_PRIMITIVE_TOPOLOGY_LINELIST,
-                         false, false, nullptr, false, -1.0f, -1.0f, {0.0f, 0.0f, 0.0f, 1.0f},
-                         0.0f, nullptr, DrawCallKind::Outline);
+                         false, false, nullptr, false, MeshMaterialParams{},
+                         DrawCallKind::Outline);
             }
 
             // 選択中エンティティのコライダ形状（緑、トリガーは水色）。
@@ -3529,8 +3632,7 @@ void SceneRenderer::Render(const Scene& scene, const Core::Mat4& view,
                                                                  : m_wireCubeMesh,
                          colliderWorld, viewProjection, m_whiteTexture, colliderColor, 1.0f,
                          D3D11_PRIMITIVE_TOPOLOGY_LINELIST, false, false, nullptr, false,
-                         -1.0f, -1.0f, {0.0f, 0.0f, 0.0f, 1.0f}, 0.0f, nullptr,
-                         DrawCallKind::Outline);
+                         MeshMaterialParams{}, DrawCallKind::Outline);
             }
         }
     }
@@ -3667,23 +3769,62 @@ bool SceneRenderer::GetMeshStatsInfo(const Entity& entity, MeshStatsInfo& out) {
 
     // テクスチャは描画時と同じ解決方法で集める。
     out.textures.clear();
-    if (renderer.checkerTexture) {
+    const auto addPathTexture = [this, &out](const std::string& path, bool modelTexture) {
         MeshTextureStatsRef ref;
-        ref.key = "builtin:checker";
-        ref.width = m_checkerTexture.GetWidth();
-        ref.height = m_checkerTexture.GetHeight();
-        ref.resolved = true;
-        out.textures.push_back(ref);
-        return true;
-    }
-    if (!renderer.texturePath.empty()) {
-        MeshTextureStatsRef ref;
-        if (GetTextureStatsInfo(renderer.texturePath, true, ref)) {
+        if (GetTextureStatsInfo(path, modelTexture, ref)) {
             out.textures.push_back(ref);
         }
+    };
+    // マテリアルアセット割り当て時はアセットのテクスチャ指定を優先する。
+    const MaterialData* materialAsset = nullptr;
+    if (!renderer.materialPath.empty()) {
+        materialAsset = ResolveMaterialAsset(renderer.materialPath);
+    }
+    const std::string& normalOverridePath =
+        materialAsset != nullptr ? materialAsset->normalTexturePath
+                                 : renderer.normalTexturePath;
+    const std::string& roughnessOverridePath =
+        materialAsset != nullptr ? materialAsset->roughnessTexturePath
+                                 : renderer.roughnessTexturePath;
+    const std::string& metallicOverridePath =
+        materialAsset != nullptr ? materialAsset->metallicTexturePath
+                                 : renderer.metallicTexturePath;
+    const std::string& ambientOcclusionOverridePath =
+        materialAsset != nullptr ? materialAsset->ambientOcclusionTexturePath
+                                 : renderer.ambientOcclusionTexturePath;
+    const std::string& emissiveTexturePath =
+        materialAsset != nullptr ? materialAsset->emissiveTexturePath
+                                 : renderer.emissiveTexturePath;
+    // エンティティ側の発光テクスチャ（描画では常にバインドされる）。
+    if (!emissiveTexturePath.empty()) {
+        addPathTexture(emissiveTexturePath, true);
+    }
+    const bool baseOverridden =
+        materialAsset != nullptr ? !materialAsset->baseColorTexturePath.empty()
+                                 : (renderer.checkerTexture || !renderer.texturePath.empty());
+    if (baseOverridden) {
+        // 基本色テクスチャの上書き時は単一描画となり、PBRスロットは
+        // 上書き指定だけが使われる（サブメッシュ側は使われない）。
+        if (materialAsset != nullptr) {
+            addPathTexture(materialAsset->baseColorTexturePath, true);
+        } else if (renderer.checkerTexture) {
+            MeshTextureStatsRef ref;
+            ref.key = "builtin:checker";
+            ref.width = m_checkerTexture.GetWidth();
+            ref.height = m_checkerTexture.GetHeight();
+            ref.resolved = true;
+            out.textures.push_back(ref);
+        } else {
+            addPathTexture(renderer.texturePath, true);
+        }
+        addPathTexture(normalOverridePath, false);
+        addPathTexture(roughnessOverridePath, false);
+        addPathTexture(metallicOverridePath, false);
+        addPathTexture(ambientOcclusionOverridePath, false);
         return true;
     }
     // テクスチャ未指定時はサブメッシュごとのテクスチャを使う。
+    // PBRスロットは上書き指定があればそちらを数える。
     const auto addSubTexture = [this, &out, &renderer](
                                    const std::string& path, bool embedded, bool modelTexture,
                                    const Graphics::Texture& embeddedTexture,
@@ -3702,16 +3843,37 @@ bool SceneRenderer::GetMeshStatsInfo(const Entity& entity, MeshStatsInfo& out) {
             out.textures.push_back(ref);
         }
     };
+    const auto addSlotTexture = [&addPathTexture, &addSubTexture](
+                                    const std::string& overridePath, const std::string& path,
+                                    bool embedded, const Graphics::Texture& embeddedTexture,
+                                    std::size_t subMeshIndex, const char* slot) {
+        if (!overridePath.empty()) {
+            addPathTexture(overridePath, false);
+            return;
+        }
+        addSubTexture(path, embedded, false, embeddedTexture, subMeshIndex, slot);
+    };
     for (std::size_t i = 0; i < mesh->subMeshes.size(); ++i) {
         const Mesh::SubMesh& subMesh = mesh->subMeshes[i];
         addSubTexture(subMesh.texturePath, subMesh.hasEmbeddedTexture, true,
                       subMesh.embeddedTexture, i, "diffuse");
-        addSubTexture(subMesh.normalTexturePath, subMesh.hasEmbeddedNormalTexture, false,
-                      subMesh.embeddedNormalTexture, i, "normal");
-        addSubTexture(subMesh.roughnessTexturePath, subMesh.hasEmbeddedRoughnessTexture,
-                      false, subMesh.embeddedRoughnessTexture, i, "roughness");
-        addSubTexture(subMesh.metallicTexturePath, subMesh.hasEmbeddedMetallicTexture,
-                      false, subMesh.embeddedMetallicTexture, i, "metallic");
+        addSlotTexture(normalOverridePath, subMesh.normalTexturePath,
+                       subMesh.hasEmbeddedNormalTexture, subMesh.embeddedNormalTexture, i,
+                       "normal");
+        addSlotTexture(roughnessOverridePath, subMesh.roughnessTexturePath,
+                       subMesh.hasEmbeddedRoughnessTexture, subMesh.embeddedRoughnessTexture,
+                       i, "roughness");
+        addSlotTexture(metallicOverridePath, subMesh.metallicTexturePath,
+                       subMesh.hasEmbeddedMetallicTexture, subMesh.embeddedMetallicTexture, i,
+                       "metallic");
+        addSlotTexture(ambientOcclusionOverridePath, subMesh.ambientOcclusionTexturePath,
+                       subMesh.hasEmbeddedAmbientOcclusionTexture,
+                       subMesh.embeddedAmbientOcclusionTexture, i, "ambientOcclusion");
+        // モデル側の発光テクスチャ（強さがある場合だけ描画で使われる）。
+        if (subMesh.emissiveIntensity > 0.0f) {
+            addSubTexture(subMesh.emissiveTexturePath, subMesh.hasEmbeddedEmissiveTexture,
+                          true, subMesh.embeddedEmissiveTexture, i, "emissive");
+        }
     }
     return true;
 }
@@ -3913,6 +4075,128 @@ Graphics::Texture& SceneRenderer::GetModelTexture(const std::string& relativePat
     return loaded != m_modelTextureCache.end() ? loaded->second : m_whiteTexture;
 }
 
+namespace {
+
+// マテリアルファイルのスタンプ（サイズと更新時刻）を取る。
+// 取れない場合（ファイルが無い等）は false。
+bool MaterialFileStamp(const std::wstring& widePath, std::uint64_t& outSize,
+                       std::int64_t& outWriteTime) {
+    std::error_code error;
+    const std::filesystem::path path(widePath);
+    const std::uintmax_t size = std::filesystem::file_size(path, error);
+    if (error) {
+        return false;
+    }
+    const auto writeTime = std::filesystem::last_write_time(path, error);
+    if (error) {
+        return false;
+    }
+    outSize = static_cast<std::uint64_t>(size);
+    outWriteTime = static_cast<std::int64_t>(writeTime.time_since_epoch().count());
+    return true;
+}
+
+} // namespace
+
+const MaterialData* SceneRenderer::ResolveMaterialAsset(const std::string& relativePath) {
+    if (relativePath.empty()) {
+        return nullptr;
+    }
+    const auto previewIt = m_materialPreviews.find(relativePath);
+    if (previewIt != m_materialPreviews.end()) {
+        return &previewIt->second;
+    }
+    MaterialEntry& entry = m_materialCache[relativePath];
+    if (!entry.loadAttempted) {
+        entry.loadAttempted = true;
+        std::uint64_t fileSize = 0;
+        std::int64_t writeTime = 0;
+        entry.stampValid =
+            MaterialFileStamp(ResolveAssetPath(relativePath), fileSize, writeTime);
+        entry.fileSize = fileSize;
+        entry.writeTime = writeTime;
+        std::ifstream input(std::filesystem::path(ResolveAssetPath(relativePath)),
+                            std::ios::binary);
+        std::string text;
+        if (input) {
+            text.assign(std::istreambuf_iterator<char>(input),
+                        std::istreambuf_iterator<char>());
+        }
+        MaterialData data;
+        if (!text.empty() && ParseMaterialJson(text, data)) {
+            entry.data = data;
+            entry.loaded = true;
+        } else {
+            entry.loaded = false;
+            Core::LogWarning("Material load failed: " + relativePath +
+                             " (falling back to inline material)");
+        }
+        ++m_materialGeneration;
+    }
+    return entry.loaded ? &entry.data : nullptr;
+}
+
+void SceneRenderer::RefreshMaterialCache() {
+    for (auto& [path, entry] : m_materialCache) {
+        if (!entry.loadAttempted) {
+            continue;
+        }
+        std::uint64_t fileSize = 0;
+        std::int64_t writeTime = 0;
+        const bool stampOk =
+            MaterialFileStamp(ResolveAssetPath(path), fileSize, writeTime);
+        if (!stampOk) {
+            // ファイルが消えた場合はフォールバックへ切り替える。
+            if (entry.loaded) {
+                entry.loaded = false;
+                entry.stampValid = false;
+                ++m_materialGeneration;
+                Core::LogWarning("Material load failed: " + path +
+                                 " (falling back to inline material)");
+            }
+            continue;
+        }
+        if (entry.stampValid && entry.fileSize == fileSize &&
+            entry.writeTime == writeTime) {
+            continue; // 変更なし
+        }
+        entry.stampValid = true;
+        entry.fileSize = fileSize;
+        entry.writeTime = writeTime;
+        std::ifstream input(std::filesystem::path(ResolveAssetPath(path)), std::ios::binary);
+        std::string text;
+        if (input) {
+            text.assign(std::istreambuf_iterator<char>(input),
+                        std::istreambuf_iterator<char>());
+        }
+        MaterialData data;
+        if (!text.empty() && ParseMaterialJson(text, data)) {
+            entry.data = data;
+            entry.loaded = true;
+        } else {
+            entry.loaded = false;
+            Core::LogWarning("Material load failed: " + path +
+                             " (falling back to inline material)");
+        }
+        ++m_materialGeneration;
+    }
+}
+
+void SceneRenderer::SetMaterialPreview(const std::string& relativePath,
+                                       const MaterialData& data) {
+    if (relativePath.empty()) {
+        return;
+    }
+    m_materialPreviews[relativePath] = data;
+    ++m_materialGeneration;
+}
+
+void SceneRenderer::ClearMaterialPreview(const std::string& relativePath) {
+    if (m_materialPreviews.erase(relativePath) > 0) {
+        ++m_materialGeneration;
+    }
+}
+
 void SceneRenderer::ForgetAsset(const std::string& relativePath) {
     if (relativePath.empty()) {
         return;
@@ -3921,6 +4205,11 @@ void SceneRenderer::ForgetAsset(const std::string& relativePath) {
     m_modelTextureCache.erase(relativePath);
     m_fontCache.erase(relativePath);
     m_failedAssets.erase(relativePath);
+    // マテリアルアセットのキャッシュと編集中プレビューも忘れる。
+    if (m_materialCache.erase(relativePath) > 0 ||
+        m_materialPreviews.erase(relativePath) > 0) {
+        ++m_materialGeneration;
+    }
     // 非同期デコードの状態と完了反映の走査対象も忘れる。
     const std::string linearKey = TextureLoadKey(relativePath, false);
     const std::string modelKey = TextureLoadKey(relativePath, true);
@@ -3955,6 +4244,8 @@ void SceneRenderer::ForgetAsset(const std::string& relativePath) {
                     normalizeForCompare(subMesh.normalTexturePath) == normalizedTarget ||
                     normalizeForCompare(subMesh.roughnessTexturePath) == normalizedTarget ||
                     normalizeForCompare(subMesh.metallicTexturePath) == normalizedTarget ||
+                    normalizeForCompare(subMesh.ambientOcclusionTexturePath) ==
+                        normalizedTarget ||
                     normalizeForCompare(subMesh.emissiveTexturePath) == normalizedTarget) {
                     references = true;
                     break;
@@ -4286,6 +4577,7 @@ SceneRenderer::Mesh& SceneRenderer::GetModelMesh(const std::string& relativePath
         subMesh.alphaCutout = modelSubMesh.alphaCutout;
         subMesh.roughness = modelSubMesh.roughness;
         subMesh.metallic = modelSubMesh.metallic;
+        subMesh.ambientOcclusion = modelSubMesh.ambientOcclusion;
         subMesh.normalScale = modelSubMesh.normalScale;
         resolveTexture(modelSubMesh.texture, true, subMesh.embeddedTexture,
                        subMesh.hasEmbeddedTexture, subMesh.texturePath);
@@ -4295,6 +4587,10 @@ SceneRenderer::Mesh& SceneRenderer::GetModelMesh(const std::string& relativePath
                        subMesh.hasEmbeddedRoughnessTexture, subMesh.roughnessTexturePath);
         resolveTexture(modelSubMesh.metallicTexture, false, subMesh.embeddedMetallicTexture,
                        subMesh.hasEmbeddedMetallicTexture, subMesh.metallicTexturePath);
+        resolveTexture(modelSubMesh.ambientOcclusionTexture, false,
+                       subMesh.embeddedAmbientOcclusionTexture,
+                       subMesh.hasEmbeddedAmbientOcclusionTexture,
+                       subMesh.ambientOcclusionTexturePath);
         // 発光は色テクスチャとしてsRGBで読む。強さ0の場合は解決自体を行わない
         // （ローダー側でもテクスチャを取り込まない）。
         subMesh.emissiveColor = modelSubMesh.emissiveColor;

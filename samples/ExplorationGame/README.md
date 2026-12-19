@@ -41,6 +41,7 @@ MuDXEngineの機能で作った3D探索ゲームのサンプルプロジェク�
 - パーティクル（クリスタル取得エフェクト、ゴールの光）
 - オーディオ（BGM、効果音）
 - プレハブ（クリスタル5個は `assets/Crystal.prefab.json` のインスタンス）
+- マテリアルアセット（クリスタルの発光と質感は `assets/crystal.material.json` を共有）
 
 ## 構成
 
@@ -48,4 +49,5 @@ MuDXEngineの機能で作った3D探索ゲームのサンプルプロジェク�
 - `scenes/title.json` / `scenes/field.json` / `scenes/clear.json`
 - `assets/*.cs`: ゲームのスクリプト
 - `assets/Crystal.prefab.json`: クリスタルのプレハブ（フィールドの5個はこのインスタンス）
+- `assets/crystal.material.json`: クリスタルの共有マテリアル（基本色・粗さ・発光）
 - `make_sounds.py`: 効果音・BGMの生成スクリプト
