@@ -93,6 +93,13 @@ void LoadEditorFont(ImGuiIO& io) {
         }
         // 数値欄の末尾ヒントは一覧外のため、明示的に足す。
         builder.AddText(kNumericTipSuffix);
+        // Undo履歴パネルのラベルと固定文言も描画できるよう足す。
+        for (const char* text : kUndoLabelTexts) {
+            builder.AddText(text);
+        }
+        for (const char* text : kUndoHistoryPanelTexts) {
+            builder.AddText(text);
+        }
         builder.BuildRanges(&glyphRanges);
     }
     ImFontConfig config;
@@ -1958,6 +1965,28 @@ void EditorScene::Redo() {
     }
 }
 
+void EditorScene::JumpUndoHistory(int delta) {
+    if (m_playing || delta == 0) {
+        return;
+    }
+    const std::string* target = m_undoHistory.JumpTarget(delta);
+    if (!target) {
+        return;
+    }
+    const std::string current = m_scene.Serialize();
+    const std::string json = *target;
+    if (m_scene.Deserialize(json)) {
+        m_undoHistory.ConfirmJump(delta, current);
+        // Undo/Redoと同じく、対象が差し替わったためギズモの開始状態を取り直す。
+        m_gizmoDragging = false;
+        m_multiDragSession.End();
+        PruneSelection();
+        Core::LogInfo("Editor: undo history jump (" + std::to_string(delta) + ")");
+    } else {
+        Core::LogWarning("Editor: undo history jump failed (entry could not be applied)");
+    }
+}
+
 bool EditorScene::IsDragInteractionActive() const {
     return ImGui::IsAnyItemActive() || ImGuizmo::IsUsingAny() || m_uiDragActive;
 }
@@ -1969,7 +1998,14 @@ void EditorScene::CommitUndoIfChanged() {
     if (m_playing || IsDragInteractionActive()) {
         return;
     }
-    m_undoHistory.CommitIfChanged(false, false, m_scene.Serialize());
+    const std::string currentJson = m_scene.Serialize();
+    if (currentJson == m_undoHistory.LastCommitted()) {
+        return;
+    }
+    // 履歴パネル用の操作名は、直前の確定状態との差分から決める。
+    m_undoHistory.CommitIfChanged(false, false, currentJson,
+                                  DeriveUndoLabel(m_undoHistory.LastCommitted(),
+                                                  currentJson));
 }
 
 void EditorScene::ResetUndoHistory() {
@@ -3029,7 +3065,7 @@ void EditorScene::CopySelectionToEditScene() {
         return;
     }
     // 書き戻し前の編集シーンをUndo履歴へ積む（Stop後のCtrl+Zで戻せる）。
-    m_undoHistory.PushSnapshot(m_playSnapshot);
+    m_undoHistory.PushSnapshot(m_playSnapshot, "Play中の編集をコピー");
     m_playSnapshot = copiedJson;
     m_undoHistory.SetLastCommitted(m_playSnapshot);
     // Play中に落ちてもコピーした値が残るよう、編集スナップショットを
@@ -3761,6 +3797,7 @@ void EditorScene::BuildDefaultDockLayout(unsigned int dockspaceId) {
     ImGui::DockBuilderDockWindow("Console", consoleId);
     ImGui::DockBuilderDockWindow("Scene Stats", consoleId);
     ImGui::DockBuilderDockWindow("Asset References", consoleId);
+    ImGui::DockBuilderDockWindow("Undo History", consoleId);
     ImGui::DockBuilderFinish(dockspaceId);
 }
 
@@ -4141,6 +4178,10 @@ void EditorScene::DrawMenuBar() {
                 m_showAssetReferences = !m_showAssetReferences;
             }
             ItemTip(kTipMenuShowAssetReferences);
+            if (ImGui::MenuItem("Undo History", nullptr, m_showUndoHistory)) {
+                m_showUndoHistory = !m_showUndoHistory;
+            }
+            ItemTip(kTipMenuShowUndoHistory);
             // マルチビューポート（パネルをメインウィンドウ外へ出せる）。
             // ImGui初期化時に決まるため、切替は次回起動から反映される。
             if (ImGui::MenuItem("Multi-Viewport", nullptr, m_multiViewportSetting)) {
@@ -8383,6 +8424,25 @@ void EditorScene::DrawAssetReferencesPanel() {
     ImGui::End();
 }
 
+void EditorScene::DrawUndoHistoryPanel() {
+    if (!m_showUndoHistory) {
+        return;
+    }
+    if (!ImGui::Begin("Undo History", &m_showUndoHistory)) {
+        ImGui::End();
+        return;
+    }
+    const std::vector<std::string> undoLabels = m_undoHistory.UndoLabels();
+    const std::vector<std::string> redoLabels = m_undoHistory.RedoLabels();
+    const UndoHistoryPanelResult result = DrawUndoHistoryPanelContent(
+        undoLabels, redoLabels, m_undoHistory.DroppedOldest(), m_playing);
+    if (result.clickedRow >= 0) {
+        const int currentRow = static_cast<int>(undoLabels.size());
+        JumpUndoHistory(result.clickedRow - currentRow);
+    }
+    ImGui::End();
+}
+
 void EditorScene::RefreshAssetReferenceIndex() {
     namespace fs = std::filesystem;
     const fs::path baseDir(GetProjectDirectory());
@@ -9391,6 +9451,7 @@ void EditorScene::Render() {
     DrawConsolePanel();
     DrawSceneStatsPanel();
     DrawAssetReferencesPanel();
+    DrawUndoHistoryPanel();
     if (m_showShortcuts &&
         DrawShortcutsWindow(m_shortcuts, m_shortcutWindowState, m_showShortcuts)) {
         SaveShortcuts();
