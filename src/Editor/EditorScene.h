@@ -21,6 +21,7 @@
 #include "HelpWindow.h"
 #include "HierarchyDrag.h"
 #include "HierarchySearch.h"
+#include "MaterialEditing.h"
 #include "PlayEditCopy.h"
 #include "RecentItems.h"
 #include "SceneStats.h"
@@ -168,6 +169,8 @@ private:
     void HandleAssetsRootInteraction(const char* idScope);
     // アセット操作のメニュー項目（Rename / Delete / New Folder）を描く。
     void DrawAssetOperationMenuItems(const std::string& path, bool isFolder);
+    // 指定フォルダへ既定値のマテリアルファイルを作成し、選択状態にする。
+    void CreateMaterialAsset(const std::string& folderPath);
     // アセット操作の実行文脈を組み立てる。
     AssetOperationContext MakeAssetOperationContext() const;
     // 改名・削除ダイアログを描き、実行要求があれば処理する。
@@ -484,6 +487,29 @@ private:
     void ResetUndoHistory();
     void DuplicateSelected();
 
+    // 共有マテリアルアセットの編集（MaterialEditing.h のセッション）。
+    // 編集は確定時にファイルへ即時保存され、Undo履歴の補助状態でも戻せる。
+    void EnsureMaterialEditCallbacks();
+    // マテリアルを編集対象にする（初めての場合は基準状態を全履歴へ挿入する）。
+    // 読み込めない場合は false。
+    bool EnsureMaterialTracked(const std::string& path, Engine::MaterialData& outCurrent);
+    // 編集中プレビューを確定する（ファイル保存＋描画側プレビュー解除）。
+    // 書き込みに失敗した場合は false。
+    bool CommitMaterialPreview();
+    // Undo/Redo時に補助状態（マテリアル内容）を適用する。
+    // 書き込みに失敗した場合は false（呼び出し側はUndo自体を中止する）。
+    bool ApplyMaterialAuxiliary(const std::string& auxiliary);
+    // 現在の補助状態（Undo履歴へ渡す用）。
+    std::string CurrentMaterialAuxiliary() const { return m_materialEdit.AuxiliaryJson(); }
+    // マテリアルを現在の選択（MeshRendererを持つもの）へ割り当てる。
+    void AssignMaterialToSelection(const std::string& path);
+    // 現在のインライン値からマテリアルアセットを作成して割り当てる。
+    void CreateMaterialFromSelection();
+    // テクスチャスロット（クリック選択・ドロップ・クリア）を描く。
+    // 値が変わったら true。
+    bool DrawTextureSlotField(const char* id, const char* label, std::string& path,
+                              const char* tooltip);
+
     Engine::Engine* m_engine = nullptr;
     Engine::Scene m_scene;
     Engine::SceneRenderer m_sceneRenderer;
@@ -682,6 +708,9 @@ private:
 
     // Undo/Redo履歴（シーンJSONのスナップショット。集約規則はUndoHistory参照）。
     UndoHistory m_undoHistory;
+    // 共有マテリアルアセットの編集セッション（補助状態でUndoと連動する）。
+    MaterialEditSession m_materialEdit;
+    bool m_materialEditReady = false;
     // 複数選択Transform編集のドラッグセッション（開始値から適用するため）。
     MultiTransformDragSession m_multiDragSession;
     std::string m_lastTitle;

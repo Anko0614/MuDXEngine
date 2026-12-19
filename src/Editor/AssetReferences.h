@@ -14,6 +14,7 @@
 #include "EditorTooltips.h"
 #include "imgui.h"
 #include "../Engine/IblMath.h"
+#include "../Engine/Material.h"
 #include "../Engine/Scene.h"
 
 namespace MuDX::Editor {
@@ -58,6 +59,8 @@ enum class AssetReferenceKind {
     PrefabLink,      // プレハブインスタンスのリンク先
     StartScene,      // project.json の開始シーン
     SkyTexture,      // スカイボックスのパノラマ画像（シーン共通設定）
+    Material,        // MeshRenderer のマテリアルアセット
+    MaterialTexture, // マテリアルアセット内のテクスチャ
 };
 
 // プレハブインスタンス経由の参照の経路1段分（外側から内側へ並ぶ）。
@@ -85,6 +88,7 @@ struct AssetReferenceSource {
     std::string filePath; // プロジェクト基準の相対パス（project settings は "project.json"）
     bool isPrefab = false;
     bool isProjectSettings = false;
+    bool isMaterial = false; // マテリアルファイルからの参照
     std::vector<AssetReferenceRecord> records;
 };
 
@@ -95,10 +99,14 @@ struct AssetReferenceIndex {
 };
 
 // インデックス構築への入力1件。scene が nullptr の場合は読み込み失敗として扱う。
+// マテリアルファイルの場合は isMaterial を true にし、material を渡す
+// （nullptr なら読み込み失敗として扱う）。
 struct AssetReferenceFileInput {
     std::string relativePath;
     bool isPrefab = false;
     const Engine::Scene* scene = nullptr;
+    bool isMaterial = false;
+    const Engine::MaterialData* material = nullptr;
 };
 
 // 参照先アセットに対するヒット1件（参照元ファイル情報付き）。
@@ -106,6 +114,7 @@ struct AssetReferenceHit {
     std::string sourceFile; // プロジェクト基準の相対パス（未保存シーンは空）
     bool sourceIsPrefab = false;
     bool sourceIsProjectSettings = false;
+    bool sourceIsMaterial = false;
     bool isCurrentScene = false; // 現在開いているシーン（メモリ上）からの参照か
     AssetReferenceRecord record;
 };
@@ -222,6 +231,22 @@ inline std::vector<AssetReferenceRecord> CollectSceneReferences(const Engine::Sc
             assetref_detail::AddRecord(records, entity.meshRenderer->emissiveTexturePath,
                                        AssetReferenceKind::MeshTexture, "MeshRenderer",
                                        "Emissive Texture", entity, chain);
+            assetref_detail::AddRecord(records, entity.meshRenderer->normalTexturePath,
+                                       AssetReferenceKind::MeshTexture, "MeshRenderer",
+                                       "Normal Texture", entity, chain);
+            assetref_detail::AddRecord(records, entity.meshRenderer->roughnessTexturePath,
+                                       AssetReferenceKind::MeshTexture, "MeshRenderer",
+                                       "Roughness Texture", entity, chain);
+            assetref_detail::AddRecord(records, entity.meshRenderer->metallicTexturePath,
+                                       AssetReferenceKind::MeshTexture, "MeshRenderer",
+                                       "Metallic Texture", entity, chain);
+            assetref_detail::AddRecord(
+                records, entity.meshRenderer->ambientOcclusionTexturePath,
+                AssetReferenceKind::MeshTexture, "MeshRenderer",
+                "Ambient Occlusion Texture", entity, chain);
+            assetref_detail::AddRecord(records, entity.meshRenderer->materialPath,
+                                       AssetReferenceKind::Material, "MeshRenderer",
+                                       "Material", entity, chain);
         }
         if (entity.spriteRenderer) {
             assetref_detail::AddRecord(records, entity.spriteRenderer->texturePath,
@@ -270,10 +295,37 @@ inline std::vector<AssetReferenceRecord> CollectSceneReferences(const Engine::Sc
     return records;
 }
 
+// マテリアルアセット内のテクスチャ参照を集める。
+// エンティティに属さない参照のため entityName は空、entityId は0
+// （クリック時は参照元マテリアルをProjectパネルで選択する）。
+inline std::vector<AssetReferenceRecord> CollectMaterialReferences(
+    const Engine::MaterialData& material) {
+    std::vector<AssetReferenceRecord> records;
+    const auto add = [&records](const std::string& assetPath, const char* detailLabel) {
+        if (assetPath.empty()) {
+            return;
+        }
+        AssetReferenceRecord record;
+        record.assetPath = assetPath;
+        record.kind = AssetReferenceKind::MaterialTexture;
+        record.componentLabel = "Material";
+        record.detailLabel = detailLabel;
+        records.push_back(std::move(record));
+    };
+    add(material.baseColorTexturePath, "Base Color Texture");
+    add(material.normalTexturePath, "Normal Texture");
+    add(material.roughnessTexturePath, "Roughness Texture");
+    add(material.metallicTexturePath, "Metallic Texture");
+    add(material.ambientOcclusionTexturePath, "Ambient Occlusion Texture");
+    add(material.emissiveTexturePath, "Emissive Texture");
+    return records;
+}
+
 // 走査対象ファイル1件（列挙結果）。
 struct AssetReferenceFileEntry {
     std::string relativePath; // プロジェクト基準の相対パス
     bool isPrefab = false;
+    bool isMaterial = false;
     std::filesystem::path fullPath;
 };
 
@@ -288,7 +340,8 @@ inline std::vector<AssetReferenceFileEntry> EnumerateAssetReferenceFiles(
     const std::function<bool(const std::filesystem::path&, std::string&)>& toRelative) {
     namespace fs = std::filesystem;
     std::vector<AssetReferenceFileEntry> entries;
-    const auto addEntry = [&entries, &toRelative](const fs::path& fullPath, bool isPrefab) {
+    const auto addEntry = [&entries, &toRelative](const fs::path& fullPath, bool isPrefab,
+                                                  bool isMaterial = false) {
         std::string relativeUtf8;
         if (!toRelative(fullPath, relativeUtf8) || relativeUtf8.empty()) {
             return;
@@ -296,6 +349,7 @@ inline std::vector<AssetReferenceFileEntry> EnumerateAssetReferenceFiles(
         AssetReferenceFileEntry entry;
         entry.relativePath = relativeUtf8;
         entry.isPrefab = isPrefab;
+        entry.isMaterial = isMaterial;
         entry.fullPath = fullPath;
         entries.push_back(std::move(entry));
     };
@@ -331,10 +385,16 @@ inline std::vector<AssetReferenceFileEntry> EnumerateAssetReferenceFiles(
             }
             continue;
         }
-        if (!it->is_regular_file(statusError) || kindOf(it->path()) != AssetKind::Prefab) {
+        if (!it->is_regular_file(statusError)) {
             continue;
         }
-        addEntry(it->path(), true);
+        const AssetKind kind = kindOf(it->path());
+        if (kind == AssetKind::Prefab) {
+            addEntry(it->path(), true);
+        } else if (kind == AssetKind::Material) {
+            // マテリアルファイル内のテクスチャ参照も走査対象にする。
+            addEntry(it->path(), false, true);
+        }
     }
 
     std::sort(entries.begin(), entries.end(),
@@ -365,7 +425,7 @@ inline std::string BuildAssetReferenceFingerprint(
         const std::uintmax_t fileSize = fs::file_size(entry.fullPath, error);
         const auto writeTime = fs::last_write_time(entry.fullPath, error);
         fingerprint += entry.relativePath;
-        fingerprint += entry.isPrefab ? "|prefab|" : "|scene|";
+        fingerprint += entry.isMaterial ? "|material|" : (entry.isPrefab ? "|prefab|" : "|scene|");
         fingerprint += error ? "?" : std::to_string(fileSize);
         fingerprint += '|';
         fingerprint += error ? "?" : std::to_string(writeTime.time_since_epoch().count());
@@ -380,6 +440,18 @@ inline AssetReferenceIndex BuildAssetReferenceIndex(
     const std::vector<AssetReferenceFileInput>& files, const std::string& startScenePath) {
     AssetReferenceIndex index;
     for (const AssetReferenceFileInput& file : files) {
+        if (file.isMaterial) {
+            if (!file.material) {
+                index.failedFiles.push_back(file.relativePath);
+                continue;
+            }
+            AssetReferenceSource source;
+            source.filePath = file.relativePath;
+            source.isMaterial = true;
+            source.records = CollectMaterialReferences(*file.material);
+            index.sources.push_back(std::move(source));
+            continue;
+        }
         if (!file.scene) {
             index.failedFiles.push_back(file.relativePath);
             continue;
@@ -422,6 +494,7 @@ inline std::vector<AssetReferenceHit> FindAssetReferences(const AssetReferenceIn
             hit.sourceFile = source.filePath;
             hit.sourceIsPrefab = source.isPrefab;
             hit.sourceIsProjectSettings = source.isProjectSettings;
+            hit.sourceIsMaterial = source.isMaterial;
             hit.record = record;
             hits.push_back(std::move(hit));
         }
@@ -500,6 +573,14 @@ inline std::string FormatReferenceLabel(const AssetReferenceRecord& record) {
     if (record.kind == AssetReferenceKind::StartScene) {
         return "Start Scene";
     }
+    if (record.entityName.empty()) {
+        // マテリアル内のテクスチャ参照など、エンティティに属さない参照。
+        std::string label = record.componentLabel;
+        if (!record.detailLabel.empty()) {
+            label += " (" + record.detailLabel + ")";
+        }
+        return label;
+    }
     std::string label = record.entityName + " - " + record.componentLabel;
     if (!record.detailLabel.empty()) {
         label += " (" + record.detailLabel + ")";
@@ -545,6 +626,9 @@ namespace assetref_detail {
 // 現在シーンのエンティティ無し参照（スカイボックス等）は選択対象が無いため不可
 // （他シーン分はシーンを開く操作として許可する）。
 inline bool IsHitClickable(const AssetReferenceHit& hit, bool playing) {
+    if (hit.sourceIsMaterial) {
+        return true; // Projectパネルでマテリアルを選択するだけのためPlay中も可
+    }
     if (hit.sourceIsPrefab) {
         return false;
     }
@@ -564,7 +648,9 @@ inline bool DrawReferenceHitRow(const AssetReferenceHit& hit, int hitIndex, bool
     if (IsHitClickable(hit, playing)) {
         clicked = ImGui::Selectable(label.c_str());
         if (ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip)) {
-            if (hit.sourceIsProjectSettings) {
+            if (hit.sourceIsMaterial) {
+                ImGui::SetTooltip("Projectパネルでこのマテリアルを選択します。");
+            } else if (hit.sourceIsProjectSettings) {
                 ImGui::SetTooltip("Project Settingsを開きます。");
             } else if (hit.isCurrentScene) {
                 ImGui::SetTooltip("このエンティティを選択します。");
@@ -674,6 +760,7 @@ inline AssetReferencesPanelResult DrawAssetReferencesPanelContent(
         std::vector<int> currentIndices;
         std::vector<int> sceneIndices;
         std::vector<int> prefabIndices;
+        std::vector<int> materialIndices;
         std::vector<int> projectIndices;
         for (std::size_t i = 0; i < data.hits.size(); ++i) {
             const AssetReferenceHit& hit = data.hits[i];
@@ -684,6 +771,8 @@ inline AssetReferencesPanelResult DrawAssetReferencesPanelContent(
                 projectIndices.push_back(index);
             } else if (hit.sourceIsPrefab) {
                 prefabIndices.push_back(index);
+            } else if (hit.sourceIsMaterial) {
+                materialIndices.push_back(index);
             } else {
                 sceneIndices.push_back(index);
             }
@@ -695,6 +784,8 @@ inline AssetReferencesPanelResult DrawAssetReferencesPanelContent(
                                               result, layout);
         assetref_detail::DrawReferenceSection("Prefabs", data.hits, prefabIndices, data.playing,
                                               result, layout);
+        assetref_detail::DrawReferenceSection("Materials", data.hits, materialIndices,
+                                              data.playing, result, layout);
         assetref_detail::DrawReferenceSection("Project", data.hits, projectIndices, data.playing,
                                               result, layout);
     }

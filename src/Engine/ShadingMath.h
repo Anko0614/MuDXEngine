@@ -61,6 +61,34 @@ inline Core::Vec3 GgxSpecular(Core::Vec3 normal, Core::Vec3 lightDir, Core::Vec3
     return {fresnel.x * scale, fresnel.y * scale, fresnel.z * scale};
 }
 
+// PBRテクスチャのチャンネル規約と、スカラー×テクスチャの合成。
+// AOはR成分、粗さはG成分、金属度はB成分を使う（グレースケール単体でも
+// ORMパックでも同じ式で働く）。シェーダ側（SceneRendererのHLSL）と同じ式。
+// テクスチャ未設定時は白（全成分1）として扱うため、粗さ・金属度は
+// スカラーそのまま、AOは1（遮蔽なし）になる。
+inline float ComputeRoughnessFactor(float roughnessScalar, float textureG) {
+    const float scalar = std::isfinite(roughnessScalar)
+                             ? std::clamp(roughnessScalar, 0.0f, 1.0f)
+                             : 0.5f;
+    const float texel = std::isfinite(textureG) ? std::clamp(textureG, 0.0f, 1.0f) : 1.0f;
+    return std::clamp(scalar * texel, 0.05f, 1.0f);
+}
+
+inline float ComputeMetallicFactor(float metallicScalar, float textureB) {
+    const float scalar =
+        std::isfinite(metallicScalar) ? std::clamp(metallicScalar, 0.0f, 1.0f) : 0.0f;
+    const float texel = std::isfinite(textureB) ? std::clamp(textureB, 0.0f, 1.0f) : 1.0f;
+    return std::clamp(scalar * texel, 0.0f, 1.0f);
+}
+
+// AOの効き具合（環境光への乗算係数）。strength は強さ（0: 無効、1: そのまま）。
+inline float ComputeAmbientOcclusionFactor(float strength, float textureR) {
+    const float clampedStrength =
+        std::isfinite(strength) ? std::clamp(strength, 0.0f, 1.0f) : 1.0f;
+    const float texel = std::isfinite(textureR) ? std::clamp(textureR, 0.0f, 1.0f) : 1.0f;
+    return 1.0f - clampedStrength * (1.0f - texel);
+}
+
 // 発光（emissive）の強さの上限。ブルームで光らせるため1を超える値を許すが、
 // 極端な値で画面が白飛びし続けないよう上限を設ける。
 inline constexpr float kEmissiveIntensityMax = 16.0f;

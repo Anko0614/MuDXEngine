@@ -380,6 +380,14 @@ inline std::uint64_t SceneStatsFingerprint(const Engine::Scene& scene) {
             mix(entity.meshRenderer->checkerTexture ? 1u : 0u);
             mixString(entity.meshRenderer->modelPath);
             mixString(entity.meshRenderer->texturePath);
+            // マテリアル関係のテクスチャ解決に効くパスも混ぜる
+            // （マテリアルの内容変更はレンダラーの世代番号で検知する）。
+            mixString(entity.meshRenderer->emissiveTexturePath);
+            mixString(entity.meshRenderer->normalTexturePath);
+            mixString(entity.meshRenderer->roughnessTexturePath);
+            mixString(entity.meshRenderer->metallicTexturePath);
+            mixString(entity.meshRenderer->ambientOcclusionTexturePath);
+            mixString(entity.meshRenderer->materialPath);
         }
         if (entity.spriteRenderer) {
             mixString(entity.spriteRenderer->texturePath);

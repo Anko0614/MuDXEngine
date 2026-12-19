@@ -1,0 +1,26 @@
+{
+  "ambientOcclusion": 1.0,
+  "ambientOcclusionTexture": "",
+  "baseColor": [
+    0.4000000059604645,
+    0.8500000238418579,
+    1.0,
+    1.0
+  ],
+  "baseColorTexture": "",
+  "emissiveColor": [
+    0.4,
+    0.85,
+    1.0,
+    1.0
+  ],
+  "emissiveIntensity": 1.2,
+  "emissiveTexture": "",
+  "metallic": 0.0,
+  "metallicTexture": "",
+  "normalScale": 1.0,
+  "normalTexture": "",
+  "roughness": 0.25,
+  "roughnessTexture": "",
+  "version": 1
+}

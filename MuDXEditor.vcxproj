@@ -173,6 +173,7 @@
     <ClInclude Include="src\Editor\AxisViews.h" />
     <ClInclude Include="src\Editor\InspectorFields.h" />
     <ClInclude Include="src\Editor\EditorTooltips.h" />
+    <ClInclude Include="src\Editor\MaterialEditing.h" />
     <ClInclude Include="src\Editor\UndoHistory.h" />
     <ClInclude Include="src\Editor\UndoHistoryPanel.h" />
     <ClInclude Include="src\Editor\HelpWindow.h" />

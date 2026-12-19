@@ -17,6 +17,7 @@ enum class AssetKind {
     Audio,   // 音声（.wav / .mp3 / .ogg）
     Font,    // フォント（.ttf / .ttc / .otf）
     Prefab,  // プレハブ（.prefab.json）
+    Material, // マテリアル（.material.json）
     Scene,   // シーン（.json）
     Other,   // その他
 };
@@ -61,6 +62,10 @@ inline AssetKind ClassifyAssetPath(const std::string& path) {
     if (AssetPathHasExtension(path, ".prefab.json")) {
         return AssetKind::Prefab;
     }
+    // マテリアルも .material.json のため、シーン判定より先に見る。
+    if (AssetPathHasExtension(path, ".material.json")) {
+        return AssetKind::Material;
+    }
     if (AssetPathHasExtension(path, ".json")) {
         return AssetKind::Scene;
     }
@@ -76,6 +81,7 @@ inline const char* AssetKindLabel(AssetKind kind) {
     case AssetKind::Audio: return "[SND]";
     case AssetKind::Font: return "[FONT]";
     case AssetKind::Prefab: return "[PREFAB]";
+    case AssetKind::Material: return "[MAT]";
     case AssetKind::Scene: return "[SCENE]";
     case AssetKind::Other: return "[FILE]";
     }
@@ -91,6 +97,7 @@ inline const char* AssetKindName(AssetKind kind) {
     case AssetKind::Audio: return "Audio";
     case AssetKind::Font: return "Font";
     case AssetKind::Prefab: return "Prefab";
+    case AssetKind::Material: return "Material";
     case AssetKind::Scene: return "Scene";
     case AssetKind::Other: return "File";
     }

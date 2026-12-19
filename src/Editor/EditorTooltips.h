@@ -212,14 +212,47 @@ namespace MuDX::Editor {
     X(MeshUseModelMaterial,                                                               \
       "モデルのマテリアル設定（粗さ・金属感など）を使います。\nオフにすると下の値で上書きします。") \
     X(MaterialRoughness,                                                                  \
-      "表面の粗さです。0でつるつる（鏡のように反射）、1でざらざらになります。")          \
+      "表面の粗さです。0でつるつる（鏡のように反射）、1でざらざらになります。\n粗さテクスチャがある場合は掛け合わされます。") \
     X(MaterialMetallic,                                                                   \
-      "金属感です。1に近いほど金属らしく、周りの色を強く反射します。")                   \
+      "金属感です。1に近いほど金属らしく、周りの色を強く反射します。\n金属感テクスチャがある場合は掛け合わされます。") \
     X(EmissiveColor, "自ら光る色です。影の中でも光ります。")                             \
     X(EmissiveIntensity,                                                                  \
       "発光の強さです。大きいほど明るく光ります。\nブルーム有効時はにじんで見えます。")               \
     X(EmissiveTexture, "発光の模様を決める画像です。発光色と掛け合わされます。")         \
     X(EmissiveClearTexture, "発光テクスチャの設定を解除します。")                        \
+    X(TextureSlotClear, "テクスチャの設定を解除します。")                                \
+    X(MaterialSlot,                                                                       \
+      "共有マテリアル（.material.json）です。割り当てると質感を共有できます。\nクリックで選ぶか、Projectパネルからドロップします。") \
+    X(MaterialCreate,                                                                     \
+      "現在の見た目の設定からマテリアルファイルを作成して割り当てます。\nモデルの部位ごとの質感は写りません。") \
+    X(MaterialClear, "マテリアルの割り当てを解除し、個別の設定に戻します。")             \
+    X(MaterialPlayReason,                                                                 \
+      "Play中はマテリアルアセットを編集できません。\n編集はファイルへ即時保存されるためです。") \
+    X(MaterialBaseColor, "マテリアルの基本色です。テクスチャがある場合は掛け合わされます。") \
+    X(MaterialBaseColorTexture,                                                           \
+      "基本色の画像です。未設定のモデルではモデルの画像が使われます。")                 \
+    X(MaterialNormalTexture,                                                              \
+      "表面の凹凸を光の反射で表現する画像（法線マップ）です。")                         \
+    X(MaterialNormalScale, "法線マップの凹凸の強さです。0で平らになります。")            \
+    X(MaterialRoughnessTexture,                                                           \
+      "粗さの模様を決める画像です。G成分を使い、粗さの値と掛け合わされます。\nORM画像（R:AO、G:粗さ、B:金属度）も使えます。") \
+    X(MaterialMetallicTexture,                                                            \
+      "金属感の模様を決める画像です。B成分を使い、金属感の値と掛け合わされます。\nORM画像（R:AO、G:粗さ、B:金属度）も使えます。") \
+    X(MaterialAmbientOcclusion,                                                           \
+      "AO（環境遮蔽）の強さです。環境光だけを弱め、くぼみを暗くします。")               \
+    X(MaterialAoTexture,                                                                  \
+      "AOの模様を決める画像です。R成分を使います。\nORM画像（R:AO、G:粗さ、B:金属度）も使えます。") \
+    X(MaterialLoadFailed,                                                                 \
+      "マテリアルファイルを読み込めませんでした。\n個別の設定で描画されています。")       \
+    X(MeshNormalTexture,                                                                  \
+      "法線マップの上書きです。未設定ならモデルの法線マップを使います。")               \
+    X(MeshRoughnessTexture,                                                               \
+      "粗さテクスチャの上書きです（G成分）。未設定ならモデルのものを使います。")       \
+    X(MeshMetallicTexture,                                                                \
+      "金属感テクスチャの上書きです（B成分）。未設定ならモデルのものを使います。")     \
+    X(MeshAoTexture,                                                                      \
+      "AOテクスチャの上書きです（R成分）。未設定ならモデルのものを使います。")         \
+    X(AssetNewMaterial, "新しいマテリアルファイルを作成します。")                        \
     /* ---- Sprite Renderer ---- */                                                        \
     X(SpriteTexture, "表示する2D画像です。")                                              \
     X(SpriteColor, "画像に掛ける色です。透明度（アルファ）も設定できます。")              \

@@ -36,6 +36,16 @@ float ResolveModelEmissiveIntensity(const Core::Color& emissiveColor, float emis
     return ClampEmissiveIntensity(emissiveFactor);
 }
 
+float ResolveModelAmbientOcclusion(bool hasTexture, float factor) {
+    if (!hasTexture) {
+        return 1.0f; // テクスチャが無ければ遮蔽なし
+    }
+    if (!std::isfinite(factor) || factor <= 0.0f) {
+        return 1.0f; // 係数未設定とみなす
+    }
+    return std::clamp(factor, 0.0f, 1.0f);
+}
+
 namespace {
 
 struct FaceVertex {
@@ -444,10 +454,18 @@ bool LoadFbxModel(const std::wstring& path, std::vector<ModelVertex>& outVertice
         subMesh.normalScale = normalTexture != nullptr && normalFactor > 0.0f ? normalFactor : 1.0f;
         subMesh.roughnessTexture = textureInfoOf(material->pbr.roughness.texture);
         subMesh.metallicTexture = textureInfoOf(material->pbr.metalness.texture);
-        subMesh.roughness =
-            std::clamp(static_cast<float>(material->pbr.roughness.value_real), 0.0f, 1.0f);
-        subMesh.metallic =
-            std::clamp(static_cast<float>(material->pbr.metalness.value_real), 0.0f, 1.0f);
+        subMesh.ambientOcclusionTexture =
+            textureInfoOf(material->pbr.ambient_occlusion.texture);
+        // 非有限値は既定値へ寄せる（std::clamp は NaN をそのまま通すため）。
+        const auto clampPbrScalar = [](double value, float fallback) {
+            const float scalar = static_cast<float>(value);
+            return std::isfinite(scalar) ? std::clamp(scalar, 0.0f, 1.0f) : fallback;
+        };
+        subMesh.roughness = clampPbrScalar(material->pbr.roughness.value_real, 0.5f);
+        subMesh.metallic = clampPbrScalar(material->pbr.metalness.value_real, 0.0f);
+        subMesh.ambientOcclusion = ResolveModelAmbientOcclusion(
+            material->pbr.ambient_occlusion.texture != nullptr,
+            static_cast<float>(material->pbr.ambient_occlusion.value_real));
         // 発光（emissive）: 色×倍率×テクスチャで効く。色が黒のマテリアルは
         // 発光テクスチャがあっても発光なしとして扱い、テクスチャも読み込まない
         // （拡散画像が発光スロットへ重複参照されるモデルで全体が光らないため）。
@@ -1023,6 +1041,22 @@ bool SanitizeLoadedModel(std::vector<ModelVertex>& vertices,
             Core::LogError("SanitizeLoadedModel: submesh range out of bounds");
             return false;
         }
+    }
+    // PBRのスカラー値も非有限値・範囲外を安全な値へ寄せる。
+    for (ModelSubMesh& subMesh : subMeshes) {
+        const auto clampScalar = [&repaired](float& value, float minValue, float maxValue,
+                                             float fallback) {
+            const float clamped =
+                std::isfinite(value) ? std::clamp(value, minValue, maxValue) : fallback;
+            if (clamped != value) {
+                repaired = true;
+            }
+            value = clamped;
+        };
+        clampScalar(subMesh.roughness, 0.0f, 1.0f, 0.5f);
+        clampScalar(subMesh.metallic, 0.0f, 1.0f, 0.0f);
+        clampScalar(subMesh.ambientOcclusion, 0.0f, 1.0f, 1.0f);
+        clampScalar(subMesh.normalScale, 0.0f, 4.0f, 1.0f);
     }
     // 発光の色と強さは非有限値・範囲外を安全な値へ寄せる（描画側で
     // 画面全体が壊れないようにする）。

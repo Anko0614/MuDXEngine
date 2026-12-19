@@ -24,7 +24,7 @@ using Json = nlohmann::json;
 // シーンJSONの現在の形式バージョン。保存時に書き、読み込み時に
 // これより新しい形式は失敗として扱う（未知キーを落として旧形式へ
 // 書き換えてしまう事故を防ぐため）。
-constexpr int kSceneFormatVersion = 23;
+constexpr int kSceneFormatVersion = 24;
 
 // 非有限の成分は0として書き出す（NaN/InfをJSONへ混ぜない）。
 float FiniteOrZero(float value) {
@@ -77,6 +77,12 @@ float FloatFromJson(const Json& json, const char* key, float fallback) {
         value, static_cast<double>(std::numeric_limits<float>::lowest()),
         static_cast<double>(std::numeric_limits<float>::max()));
     return static_cast<float>(clamped);
+}
+
+// マテリアル上書き値を保存時に丸める（非有限値は fallback）。
+// -1 は「モデル側の値を使う」印のため、下限は -1 まで許す。
+float ClampMaterialOverride(float value, float maxValue, float fallback) {
+    return std::isfinite(value) ? std::clamp(value, -1.0f, maxValue) : fallback;
 }
 
 // 整数値を型確認付きで読む（型違いの手書きJSONでシーン全体を落とさない）。
@@ -1897,11 +1903,23 @@ Json EntityToJson(const Entity& entity) {
             {"uvRepeat", entity.meshRenderer->uvRepeat},
             {"texture", entity.meshRenderer->texturePath},
             {"model", entity.meshRenderer->modelPath},
-            {"materialRoughness", entity.meshRenderer->materialRoughness},
-            {"materialMetallic", entity.meshRenderer->materialMetallic},
+            {"materialRoughness",
+             ClampMaterialOverride(entity.meshRenderer->materialRoughness, 1.0f, -1.0f)},
+            {"materialMetallic",
+             ClampMaterialOverride(entity.meshRenderer->materialMetallic, 1.0f, -1.0f)},
             {"emissiveColor", ColorToJson(entity.meshRenderer->emissiveColor)},
             {"emissiveIntensity", entity.meshRenderer->emissiveIntensity},
             {"emissiveTexture", entity.meshRenderer->emissiveTexturePath},
+            {"normalTexture", entity.meshRenderer->normalTexturePath},
+            {"materialNormalScale",
+             ClampMaterialOverride(entity.meshRenderer->materialNormalScale, 4.0f, -1.0f)},
+            {"roughnessTexture", entity.meshRenderer->roughnessTexturePath},
+            {"metallicTexture", entity.meshRenderer->metallicTexturePath},
+            {"materialAmbientOcclusion",
+             ClampMaterialOverride(entity.meshRenderer->materialAmbientOcclusion, 1.0f,
+                                   -1.0f)},
+            {"ambientOcclusionTexture", entity.meshRenderer->ambientOcclusionTexturePath},
+            {"material", entity.meshRenderer->materialPath},
         };
     }
     if (entity.spriteRenderer) {
@@ -2261,6 +2279,20 @@ void EntityFromJson(const Json& item, Entity& entity) {
         mesh.emissiveIntensity =
             ClampEmissiveIntensity(FloatFromJson(meshJson, "emissiveIntensity", 0.0f));
         mesh.emissiveTexturePath = StringFromJson(meshJson, "emissiveTexture", std::string{});
+        // v23以前にはPBRテクスチャ上書きとマテリアルアセット参照が無いため、
+        // 既定値（上書きなし・参照なし）で読む。
+        mesh.normalTexturePath = StringFromJson(meshJson, "normalTexture", std::string{});
+        mesh.materialNormalScale = std::clamp(
+            FloatFromJson(meshJson, "materialNormalScale", -1.0f), -1.0f, 4.0f);
+        mesh.roughnessTexturePath =
+            StringFromJson(meshJson, "roughnessTexture", std::string{});
+        mesh.metallicTexturePath =
+            StringFromJson(meshJson, "metallicTexture", std::string{});
+        mesh.materialAmbientOcclusion = std::clamp(
+            FloatFromJson(meshJson, "materialAmbientOcclusion", -1.0f), -1.0f, 1.0f);
+        mesh.ambientOcclusionTexturePath =
+            StringFromJson(meshJson, "ambientOcclusionTexture", std::string{});
+        mesh.materialPath = StringFromJson(meshJson, "material", std::string{});
         entity.meshRenderer = mesh;
     }
     if (item.contains("sprite") && item["sprite"].is_object()) {

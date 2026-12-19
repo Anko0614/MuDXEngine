@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "../Engine/IblMath.h"
+#include "../Engine/Material.h"
 #include "../Engine/Scene.h"
 
 namespace MuDX::Editor {
@@ -41,6 +42,23 @@ inline void CollectSceneAssetPaths(const Engine::Scene& scene,
             if (!entity.meshRenderer->emissiveTexturePath.empty()) {
                 assetPaths.insert(entity.meshRenderer->emissiveTexturePath);
             }
+            if (!entity.meshRenderer->normalTexturePath.empty()) {
+                assetPaths.insert(entity.meshRenderer->normalTexturePath);
+            }
+            if (!entity.meshRenderer->roughnessTexturePath.empty()) {
+                assetPaths.insert(entity.meshRenderer->roughnessTexturePath);
+            }
+            if (!entity.meshRenderer->metallicTexturePath.empty()) {
+                assetPaths.insert(entity.meshRenderer->metallicTexturePath);
+            }
+            if (!entity.meshRenderer->ambientOcclusionTexturePath.empty()) {
+                assetPaths.insert(entity.meshRenderer->ambientOcclusionTexturePath);
+            }
+            // マテリアルアセット自体を集める（内部のテクスチャは
+            // CollectMaterialTexturePaths で別途展開する）。
+            if (!entity.meshRenderer->materialPath.empty()) {
+                assetPaths.insert(entity.meshRenderer->materialPath);
+            }
         }
         if (entity.spriteRenderer && !entity.spriteRenderer->texturePath.empty()) {
             assetPaths.insert(entity.spriteRenderer->texturePath);
@@ -76,6 +94,28 @@ inline void CollectSceneAssetPaths(const Engine::Scene& scene,
             scriptPaths.push_back(entity.script->scriptPath);
         }
     }
+}
+
+// マテリアルアセットが参照するテクスチャを集める（Build Game の展開用）。
+// マテリアルJSONテキストを読み、空でないテクスチャパスを assetPaths へ入れる。
+// 読めない場合は何も集めない（描画側でもインライン値へフォールバックする）。
+inline void CollectMaterialTexturePaths(const std::string& materialJsonText,
+                                        std::set<std::string>& assetPaths) {
+    Engine::MaterialData material;
+    if (!Engine::ParseMaterialJson(materialJsonText, material)) {
+        return;
+    }
+    const auto add = [&assetPaths](const std::string& path) {
+        if (!path.empty()) {
+            assetPaths.insert(path);
+        }
+    };
+    add(material.baseColorTexturePath);
+    add(material.normalTexturePath);
+    add(material.roughnessTexturePath);
+    add(material.metallicTexturePath);
+    add(material.ambientOcclusionTexturePath);
+    add(material.emissiveTexturePath);
 }
 
 } // namespace MuDX::Editor

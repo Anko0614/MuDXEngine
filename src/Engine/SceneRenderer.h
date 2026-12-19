@@ -21,6 +21,7 @@
 #include "Font.h"
 #include "IblMath.h"
 #include "MeshStatsInfo.h"
+#include "Material.h"
 #include "ModelLoader.h"
 #include "ParticleSystem.h"
 #include "Scene.h"
@@ -110,6 +111,16 @@ public:
     // ファイルの移動・改名・削除後に古い内容が表示されないようにする。
     void ForgetAsset(const std::string& relativePath);
 
+    // マテリアルアセットの編集中プレビュー（エディタ用）。
+    // 設定中はファイルの内容より優先して描画に使われ、確定時に
+    // ClearMaterialPreview で外す。編集中の値を参照する全エンティティへ
+    // 即時反映するために使う。
+    void SetMaterialPreview(const std::string& relativePath, const MaterialData& data);
+    void ClearMaterialPreview(const std::string& relativePath);
+    // マテリアルの読み込み・プレビュー変更のたびに増える世代番号。
+    // 統計表示などの再計算判定に使う。
+    std::uint64_t GetMaterialGeneration() const { return m_materialGeneration; }
+
 private:
     struct Mesh {
         // マテリアルごとの描画範囲とテクスチャ（FBXのサブメッシュ）。
@@ -130,8 +141,12 @@ private:
             std::string metallicTexturePath;
             Graphics::Texture embeddedMetallicTexture;
             bool hasEmbeddedMetallicTexture = false;
+            std::string ambientOcclusionTexturePath;
+            Graphics::Texture embeddedAmbientOcclusionTexture;
+            bool hasEmbeddedAmbientOcclusionTexture = false;
             float roughness = 0.5f;
             float metallic = 0.0f;
+            float ambientOcclusion = 1.0f; // AOの強さ（0: 無効、1: テクスチャどおり）
             float normalScale = 1.0f;
             // 発光（emissive）。テクスチャはsRGBで読む。強さ0なら発光なし。
             std::string emissiveTexturePath;
@@ -193,8 +208,8 @@ private:
         Core::Color cameraPosition{0.0f, 0.0f, 0.0f, 0.0f}; // xyz: カメラのワールド位置
         // x: 粗さ、y: 金属感、z: 法線マップの強さ、w: 法線マップ有効（1で有効）
         Core::Color materialParams{0.5f, 0.0f, 1.0f, 0.0f};
-        // x: 半球環境光の強さ、y: リムライトの強さ
-        Core::Color ambientParams{1.0f, 0.35f, 0.0f, 0.0f};
+        // x: 半球環境光の強さ、y: リムライトの強さ、z: AOの強さ
+        Core::Color ambientParams{1.0f, 0.35f, 1.0f, 0.0f};
         Core::Color morphWeights[128]; // チャンネルごとのウェイト（512チャンネル分）
         // x: HDR出力（1でリニア色のまま浮動小数点ターゲットへ出す）
         Core::Color postParams{0.0f, 0.0f, 0.0f, 0.0f};
@@ -222,22 +237,41 @@ private:
         Shadow,
         Outline,
     };
+    // メッシュ描画に使うマテリアル情報。
+    // asset が非nullptr の場合はマテリアルアセットの値で描画する。
+    // nullptr の場合はインライン上書き値を使う（-1 はモデル側の値、
+    // テクスチャパスが空ならモデル側のテクスチャを使う）。
+    // アセット割り当て時も、テクスチャ未設定のスロットはモデル側の
+    // テクスチャへフォールバックする。発光はモデル側の発光とは別に
+    // 加算される（アセット割り当て時はアセットの発光を使う）。
+    struct MeshMaterialParams {
+        const MaterialData* asset = nullptr;
+        float roughnessOverride = -1.0f;
+        float metallicOverride = -1.0f;
+        float normalScaleOverride = -1.0f;
+        float ambientOcclusionOverride = -1.0f;
+        std::string normalTexturePath;
+        std::string roughnessTexturePath;
+        std::string metallicTexturePath;
+        std::string ambientOcclusionTexturePath;
+        Core::Color emissiveColor{0.0f, 0.0f, 0.0f, 1.0f};
+        float emissiveIntensity = 0.0f;
+        std::string emissiveTexturePath;
+    };
+    // DrawMesh の既定マテリアル（モデル側の値で描く従来挙動）。
+    static const MeshMaterialParams& DefaultMeshMaterialParams();
     // useSubMeshTextures が true の場合、サブメッシュごとのテクスチャで描く
     // （texture はテクスチャ未設定サブメッシュの代替として使う）。
     // transparentPass が true の場合は半透明サブメッシュだけを描く（false はそれ以外）。
     // receiveShadow が false の場合は影を受けない（グリッド・ワイヤーフレーム用）。
-    // materialRoughness / materialMetallic が0以上の場合はモデル側のマテリアル値を上書きする。
-    // emissiveColor / emissiveIntensity / emissiveTexture はエンティティ側の発光
-    // （モデル側の発光とは別に加算される。emissiveTexture が nullptr なら色のみ）。
+    // material はマテリアル情報（既定値は従来どおりモデル側の値で描く）。
     // drawCallKind はドローコール統計の分類（選択枠・コライダ枠は Outline）。
     void DrawMesh(Mesh& mesh, const Core::Mat4& world, const Core::Mat4& viewProjection,
                   Graphics::Texture& texture, const Core::Color& tint, float uvRepeat,
                   D3D11_PRIMITIVE_TOPOLOGY topology, bool useSubMeshTextures = false,
                   bool transparentPass = false, const SkinningData* skinning = nullptr,
-                  bool receiveShadow = true, float materialRoughness = -1.0f,
-                  float materialMetallic = -1.0f,
-                  const Core::Color& emissiveColor = {0.0f, 0.0f, 0.0f, 1.0f},
-                  float emissiveIntensity = 0.0f, Graphics::Texture* emissiveTexture = nullptr,
+                  bool receiveShadow = true,
+                  const MeshMaterialParams& material = DefaultMeshMaterialParams(),
                   DrawCallKind drawCallKind = DrawCallKind::Main);
     // メッシュエンティティ1件分の描画情報（影・本体・半透明・輪郭で共通）。
     // スキニング入力は1回だけ作り、全パスで同じポーズを使う。
@@ -250,12 +284,7 @@ private:
         Core::Mat4 world;
         Core::Color tint{1.0f, 1.0f, 1.0f, 1.0f};
         float uvRepeat = 1.0f;
-        float materialRoughness = -1.0f; // -1: モデル側の値を使う
-        float materialMetallic = -1.0f;
-        // エンティティ側の発光（モデル側の発光とは別に加算される）。
-        Core::Color emissiveColor{0.0f, 0.0f, 0.0f, 1.0f};
-        float emissiveIntensity = 0.0f;
-        Graphics::Texture* emissiveTexture = nullptr; // nullptr なら色のみ
+        MeshMaterialParams material; // マテリアル情報（アセットまたはインライン）
         SkinningData skinning;
         bool hasSkinning = false;
     };
@@ -345,6 +374,14 @@ private:
     // 相対パスのOBJモデルを取得する（キャッシュ付き）。失敗時は立方体。
     Mesh& GetModelMesh(const std::string& relativePath);
     std::wstring ResolveAssetPath(const std::string& relativePath) const;
+    // マテリアルアセットを解決する（キャッシュ付き）。編集中プレビューが
+    // あればそれを優先する。読み込めない場合は nullptr（呼び出し側は
+    // インライン値へフォールバックする）。返したポインタはキャッシュの
+    // ノードを指すため、ForgetAsset までは安定する。
+    const MaterialData* ResolveMaterialAsset(const std::string& relativePath);
+    // マテリアルファイルの変更（サイズ・更新時刻）を検知して読み直す。
+    // Render の開始時に呼ぶ（外部エディタでの編集にも追随するため）。
+    void RefreshMaterialCache();
 
     Graphics::GraphicsDevice* m_graphics = nullptr;
     Graphics::VertexShader m_vertexShader;
@@ -441,6 +478,19 @@ private:
     std::map<std::string, Graphics::Texture> m_modelTextureCache; // sRGBで読んだモデル用
     std::map<std::string, Mesh> m_modelCache;
     std::set<std::string> m_failedAssets; // 読み込み失敗済み（再試行とログ連発を防ぐ）
+    // マテリアルアセットのキャッシュ。ファイルのサイズと更新時刻で
+    // 変更を検知し、外部編集にも追随する。
+    struct MaterialEntry {
+        MaterialData data;
+        bool loaded = false;       // 読み込み成功（data が有効）
+        bool loadAttempted = false;
+        bool stampValid = false;   // fileSize / writeTime が有効
+        std::uint64_t fileSize = 0;
+        std::int64_t writeTime = 0;
+    };
+    std::map<std::string, MaterialEntry> m_materialCache;
+    std::map<std::string, MaterialData> m_materialPreviews; // 編集中プレビュー
+    std::uint64_t m_materialGeneration = 0;
     // テクスチャの非同期デコード。大きな画像の同期デコードがメインスレッドを
     // 数秒以上占有してフリーズに見えるのを防ぐ。キーは用途プレフィックス付き。
     Graphics::AsyncImageDecoder m_textureDecoder;
@@ -521,5 +571,10 @@ private:
     int m_postFailedSamples = 0;
     RetryCooldown m_postRetryCooldown;
 };
+
+inline const SceneRenderer::MeshMaterialParams& SceneRenderer::DefaultMeshMaterialParams() {
+    static const MeshMaterialParams params{};
+    return params;
+}
 
 } // namespace MuDX::Engine
