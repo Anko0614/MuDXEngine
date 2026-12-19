@@ -18,6 +18,7 @@
 
 // CHANGELOG
 // (minor and older changes stripped away, please see git history for details)
+// 2026-12-19: [MuDXEngine local change] Secondary viewport swap chains now prefer the flip model (DXGI_SWAP_EFFECT_FLIP_DISCARD, 2 buffers) with the legacy DISCARD template as fallback, to avoid the DXGI debug-layer warning about Blt-model swap effects. The back buffer render target view is refreshed per frame (ImGui_ImplDX11_RefreshBackBuffer) because flip-model buffers rotate on Present. Also fixed ImGui_ImplDX11_SetSwapChainDescs() copying only one template.
 //  2026-XX-XX: Platform: Added support for multiple windows via the ImGuiPlatformIO interface.
 //  2026-04-23: DirectX11: Added support for standard draw callbacks (in platform_io): DrawCallback_ResetRenderState, DrawCallback_SetSamplerLinear, DrawCallback_SetSamplerNearest. Obsoleting samplers from ImGui_ImplDX11_RenderState. (#9378)
 //  2026-01-19: DirectX11: Added 'SamplerNearest' in ImGui_ImplDX11_RenderState. Renamed 'SamplerDefault' to 'SamplerLinear'.
@@ -713,10 +714,11 @@ void ImGui_ImplDX11_NewFrame()
 struct ImGui_ImplDX11_ViewportData
 {
     IDXGISwapChain*                 SwapChain;
+    ID3D11Texture2D*                BackBuffer; // RTView の対象テクスチャ（フリップモデルでは Present のたびに入れ替わる）
     ID3D11RenderTargetView*         RTView;
 
-    ImGui_ImplDX11_ViewportData()   { SwapChain = nullptr; RTView = nullptr; }
-    ~ImGui_ImplDX11_ViewportData()  { IM_ASSERT(SwapChain == nullptr && RTView == nullptr); }
+    ImGui_ImplDX11_ViewportData()   { SwapChain = nullptr; BackBuffer = nullptr; RTView = nullptr; }
+    ~ImGui_ImplDX11_ViewportData()  { IM_ASSERT(SwapChain == nullptr && BackBuffer == nullptr && RTView == nullptr); }
 };
 
 // Multi-Viewports: configure templates used when creating swapchains for secondary viewports. Will try them in order.
@@ -726,7 +728,42 @@ void ImGui_ImplDX11_SetSwapChainDescs(const DXGI_SWAP_CHAIN_DESC* desc_templates
 {
     ImGui_ImplDX11_Data* bd = ImGui_ImplDX11_GetBackendData();
     bd->SwapChainDescsForViewports.resize(desc_templates_count);
-    memcpy(bd->SwapChainDescsForViewports.Data, desc_templates, sizeof(DXGI_SWAP_CHAIN_DESC));
+    // テンプレートを個数分すべてコピーする（1件分だけだと2件目以降が未初期化になる）
+    memcpy(bd->SwapChainDescsForViewports.Data, desc_templates, sizeof(DXGI_SWAP_CHAIN_DESC) * (size_t)desc_templates_count);
+}
+
+// 現在のバックバッファに合わせてレンダーターゲットビューを取り直す。
+// フリップモデルでは Present のたびにバックバッファが入れ替わるため、
+// GetBuffer(0) で現在のバッファを取り直さないと古いバッファへ描いてしまう。
+// バッファが変わっていない場合は既存のビューを使い回す（従来方式でも同じ手順でよい）。
+// 取得に失敗した場合はビューを破棄して false を返し、呼び出し側は描画を止める。
+static bool ImGui_ImplDX11_RefreshBackBuffer(ImGui_ImplDX11_Data* bd, ImGui_ImplDX11_ViewportData* vd)
+{
+    if (vd->SwapChain == nullptr)
+        return false;
+    ID3D11Texture2D* pBackBuffer = nullptr;
+    if (FAILED(vd->SwapChain->GetBuffer(0, IID_PPV_ARGS(&pBackBuffer))) || pBackBuffer == nullptr)
+    {
+        if (vd->RTView)     { vd->RTView->Release();     vd->RTView = nullptr; }
+        if (vd->BackBuffer) { vd->BackBuffer->Release(); vd->BackBuffer = nullptr; }
+        return false;
+    }
+    if (pBackBuffer == vd->BackBuffer && vd->RTView != nullptr)
+    {
+        pBackBuffer->Release();
+        return true;
+    }
+    if (vd->RTView)     { vd->RTView->Release();     vd->RTView = nullptr; }
+    if (vd->BackBuffer) { vd->BackBuffer->Release(); vd->BackBuffer = nullptr; }
+    vd->BackBuffer = pBackBuffer;
+    if (FAILED(bd->pd3dDevice->CreateRenderTargetView(vd->BackBuffer, nullptr, &vd->RTView)))
+    {
+        vd->RTView = nullptr;
+        vd->BackBuffer->Release();
+        vd->BackBuffer = nullptr;
+        return false;
+    }
+    return true;
 }
 
 static void ImGui_ImplDX11_CreateWindow(ImGuiViewport* viewport)
@@ -750,6 +787,7 @@ static void ImGui_ImplDX11_CreateWindow(ImGuiViewport* viewport)
         sd.BufferDesc.Width = (UINT)viewport->Size.x;
         sd.BufferDesc.Height = (UINT)viewport->Size.y;
         sd.OutputWindow = hwnd;
+        vd->SwapChain = nullptr;
         hr = bd->pFactory->CreateSwapChain(bd->pd3dDevice, &sd, &vd->SwapChain);
         if (SUCCEEDED(hr))
             break;
@@ -758,13 +796,7 @@ static void ImGui_ImplDX11_CreateWindow(ImGuiViewport* viewport)
     bd->pFactory->MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER | DXGI_MWA_NO_WINDOW_CHANGES); // Disable e.g. Alt+Enter
 
     // Create the render target
-    if (vd->SwapChain != nullptr)
-    {
-        ID3D11Texture2D* pBackBuffer;
-        vd->SwapChain->GetBuffer(0, IID_PPV_ARGS(&pBackBuffer));
-        bd->pd3dDevice->CreateRenderTargetView(pBackBuffer, nullptr, &vd->RTView);
-        pBackBuffer->Release();
-    }
+    ImGui_ImplDX11_RefreshBackBuffer(bd, vd);
 }
 
 static void ImGui_ImplDX11_DestroyWindow(ImGuiViewport* viewport)
@@ -772,12 +804,15 @@ static void ImGui_ImplDX11_DestroyWindow(ImGuiViewport* viewport)
     // The main viewport (owned by the application) will always have RendererUserData == 0 since we didn't create the data for it.
     if (ImGui_ImplDX11_ViewportData* vd = (ImGui_ImplDX11_ViewportData*)viewport->RendererUserData)
     {
-        if (vd->SwapChain)
-            vd->SwapChain->Release();
-        vd->SwapChain = nullptr;
         if (vd->RTView)
             vd->RTView->Release();
         vd->RTView = nullptr;
+        if (vd->BackBuffer)
+            vd->BackBuffer->Release();
+        vd->BackBuffer = nullptr;
+        if (vd->SwapChain)
+            vd->SwapChain->Release();
+        vd->SwapChain = nullptr;
         IM_DELETE(vd);
     }
     viewport->RendererUserData = nullptr;
@@ -787,19 +822,21 @@ static void ImGui_ImplDX11_SetWindowSize(ImGuiViewport* viewport, ImVec2 size)
 {
     ImGui_ImplDX11_Data* bd = ImGui_ImplDX11_GetBackendData();
     ImGui_ImplDX11_ViewportData* vd = (ImGui_ImplDX11_ViewportData*)viewport->RendererUserData;
+    // ResizeBuffers の前に、バックバッファへの参照をすべて解放する
     if (vd->RTView)
     {
         vd->RTView->Release();
         vd->RTView = nullptr;
     }
+    if (vd->BackBuffer)
+    {
+        vd->BackBuffer->Release();
+        vd->BackBuffer = nullptr;
+    }
     if (vd->SwapChain)
     {
-        ID3D11Texture2D* pBackBuffer = nullptr;
         vd->SwapChain->ResizeBuffers(0, (UINT)size.x, (UINT)size.y, DXGI_FORMAT_UNKNOWN, 0);
-        vd->SwapChain->GetBuffer(0, IID_PPV_ARGS(&pBackBuffer));
-        if (pBackBuffer == nullptr) { fprintf(stderr, "ImGui_ImplDX11_SetWindowSize() failed creating buffers.\n"); return; }
-        bd->pd3dDevice->CreateRenderTargetView(pBackBuffer, nullptr, &vd->RTView);
-        pBackBuffer->Release();
+        if (!ImGui_ImplDX11_RefreshBackBuffer(bd, vd)) { fprintf(stderr, "ImGui_ImplDX11_SetWindowSize() failed creating buffers.\n"); return; }
     }
 }
 
@@ -807,6 +844,8 @@ static void ImGui_ImplDX11_RenderWindow(ImGuiViewport* viewport, void*)
 {
     ImGui_ImplDX11_Data* bd = ImGui_ImplDX11_GetBackendData();
     ImGui_ImplDX11_ViewportData* vd = (ImGui_ImplDX11_ViewportData*)viewport->RendererUserData;
+    // フリップモデルでは前回の Present でバックバッファが入れ替わっているため、描画前に取り直す
+    ImGui_ImplDX11_RefreshBackBuffer(bd, vd);
     if (vd->RTView == nullptr) // Swap chain creation or resize failed (e.g. device removed)
         return;
     ImVec4 clear_color = ImVec4(0.0f, 0.0f, 0.0f, 1.0f);
@@ -833,17 +872,27 @@ static void ImGui_ImplDX11_InitMultiViewportSupport()
     platform_io.Renderer_SwapBuffers = ImGui_ImplDX11_SwapBuffers;
 
     // Default swapchain format
-    DXGI_SWAP_CHAIN_DESC sd;
-    ZeroMemory(&sd, sizeof(sd));
-    sd.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-    sd.SampleDesc.Count = 1;
-    sd.SampleDesc.Quality = 0;
-    sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-    sd.BufferCount = 1;
-    sd.Windowed = TRUE;
-    sd.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
-    sd.Flags = 0;
-    ImGui_ImplDX11_SetSwapChainDescs(&sd, 1);
+    // 副ウィンドウもフリップモデル（バッファ2枚）を優先する。旧来の DISCARD は
+    // DXGI のデバッグレイヤーが警告（Blt-model swap effects are legacy）を出すため、
+    // フリップモデルが使えない環境でのみ従来方式へフォールバックする。
+    // テンプレートは ImGui_ImplDX11_CreateWindow で順に試される。
+    DXGI_SWAP_CHAIN_DESC sd_flip;
+    ZeroMemory(&sd_flip, sizeof(sd_flip));
+    sd_flip.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    sd_flip.SampleDesc.Count = 1;
+    sd_flip.SampleDesc.Quality = 0;
+    sd_flip.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    sd_flip.BufferCount = 2;
+    sd_flip.Windowed = TRUE;
+    sd_flip.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    sd_flip.Flags = 0;
+
+    DXGI_SWAP_CHAIN_DESC sd_legacy = sd_flip;
+    sd_legacy.BufferCount = 1;
+    sd_legacy.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
+
+    const DXGI_SWAP_CHAIN_DESC sd_templates[2] = { sd_flip, sd_legacy };
+    ImGui_ImplDX11_SetSwapChainDescs(sd_templates, 2);
 }
 
 static void ImGui_ImplDX11_ShutdownMultiViewportSupport()
