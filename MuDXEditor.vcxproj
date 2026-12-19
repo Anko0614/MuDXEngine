@@ -188,6 +188,7 @@
     <ClInclude Include="src\Editor\GameViewMath.h" />
     <ClInclude Include="src\Editor\ConsoleLog.h" />
     <ClInclude Include="src\Editor\SelectionMath.h" />
+    <ClInclude Include="src\Editor\AlignmentMath.h" />
     <ClInclude Include="src\Editor\PlayEditCopy.h" />
     <ClInclude Include="src\Editor\BuildAssetCollect.h" />
     <ClInclude Include="src\Editor\RecentItems.h" />
