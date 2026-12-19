@@ -12,30 +12,44 @@ namespace MuDX::Editor {
 // 操作中（interactionActive）は確定せず、操作が終わった時点で
 // 最後に確定した状態と異なる場合だけ、直前の状態を1件積む。
 // 描画やシーン本体には依存しない（確定判定を単体テストできるようにするため）。
+//
+// 各履歴エントリは「その状態から次の状態へ進んだ操作のラベル」を持つ。
+// 履歴パネルでは、Undo側エントリのラベルを古い順に並べたものが
+// 操作の時系列になり、現在位置はUndo件数と一致する。
+// Redo側エントリのラベルは「その状態へ進む操作」を表す。
 class UndoHistory {
 public:
     static constexpr std::size_t kMaxUndoEntries = 100;
+
+    struct Entry {
+        std::string json;
+        // この状態から次の状態へ進んだ操作の表示名（履歴パネル用）。
+        std::string label;
+    };
 
     // 履歴を空にし、現在の状態を確定済みとして記録する（シーン切り替え時）。
     void Reset(std::string currentJson) {
         m_undoStack.clear();
         m_redoStack.clear();
         m_lastCommitted = std::move(currentJson);
+        m_droppedOldest = false;
     }
 
     // フレーム末尾に呼ぶ。変化があれば直前の確定状態をUndoへ1件積み、
     // 現在の状態を確定済みにする。確定したら true を返す。
     // Play中と操作中（ドラッグ・ギズモ・文字入力）は確定しない。
     // 変化のない操作（ドラッグして元の値に戻す等）では履歴に積まない。
+    // label は「直前の状態から現在の状態へ進んだ操作」の表示名。
     bool CommitIfChanged(bool playing, bool interactionActive,
-                         const std::string& currentJson) {
+                         const std::string& currentJson,
+                         const std::string& label = "編集") {
         if (playing || interactionActive) {
             return false;
         }
         if (currentJson == m_lastCommitted) {
             return false;
         }
-        PushUndoEntry(m_lastCommitted);
+        PushUndoEntry(Entry{m_lastCommitted, label});
         m_redoStack.clear();
         m_lastCommitted = currentJson;
         return true;
@@ -43,8 +57,8 @@ public:
 
     // 明示的にスナップショットをUndoへ積む（Copy to Edit Sceneの書き戻し用）。
     // Redoは消去する。確定済み状態は呼び出し側で SetLastCommitted する。
-    void PushSnapshot(std::string json) {
-        PushUndoEntry(std::move(json));
+    void PushSnapshot(std::string json, const std::string& label = "編集") {
+        PushUndoEntry(Entry{std::move(json), label});
         m_redoStack.clear();
     }
 
@@ -56,11 +70,11 @@ public:
     // 新しいパスを指し続けるようにする。
     template <typename Transform>
     void TransformSnapshots(Transform&& transform) {
-        for (std::string& json : m_undoStack) {
-            transform(json);
+        for (Entry& entry : m_undoStack) {
+            transform(entry.json);
         }
-        for (std::string& json : m_redoStack) {
-            transform(json);
+        for (Entry& entry : m_redoStack) {
+            transform(entry.json);
         }
         transform(m_lastCommitted);
     }
@@ -70,43 +84,106 @@ public:
     std::size_t UndoCount() const { return m_undoStack.size(); }
     std::size_t RedoCount() const { return m_redoStack.size(); }
 
+    // 上限で古い履歴を切り捨てたことがあるか（パネルの省略表示用）。
+    bool DroppedOldest() const { return m_droppedOldest; }
+
+    // 履歴パネル用の操作ラベル列。Undo側は古い順（時系列）、
+    // Redo側は次に進む操作から順に返す。
+    // 現在位置は UndoCount()（0 = 開始状態）になる。
+    std::vector<std::string> UndoLabels() const {
+        std::vector<std::string> labels;
+        labels.reserve(m_undoStack.size());
+        for (const Entry& entry : m_undoStack) {
+            labels.push_back(entry.label);
+        }
+        return labels;
+    }
+    std::vector<std::string> RedoLabels() const {
+        std::vector<std::string> labels;
+        labels.reserve(m_redoStack.size());
+        for (auto it = m_redoStack.rbegin(); it != m_redoStack.rend(); ++it) {
+            labels.push_back(it->label);
+        }
+        return labels;
+    }
+
     // Undoで戻る先のJSON（無ければ nullptr）。適用に成功したら
     // ConfirmUndo で履歴を進める（失敗時に履歴を壊さないため2段階にしている）。
     const std::string* UndoTarget() const {
-        return m_undoStack.empty() ? nullptr : &m_undoStack.back();
+        return m_undoStack.empty() ? nullptr : &m_undoStack.back().json;
     }
     void ConfirmUndo(const std::string& currentJson) {
         if (m_undoStack.empty()) {
             return;
         }
-        m_redoStack.push_back(currentJson);
-        m_lastCommitted = m_undoStack.back();
+        // 進んだ操作のラベルはRedo側へ引き継ぐ（Redoで同じ操作名を出すため）。
+        m_redoStack.push_back(Entry{currentJson, m_undoStack.back().label});
+        m_lastCommitted = m_undoStack.back().json;
         m_undoStack.pop_back();
     }
 
     const std::string* RedoTarget() const {
-        return m_redoStack.empty() ? nullptr : &m_redoStack.back();
+        return m_redoStack.empty() ? nullptr : &m_redoStack.back().json;
     }
     void ConfirmRedo(const std::string& currentJson) {
         if (m_redoStack.empty()) {
             return;
         }
-        PushUndoEntry(currentJson);
-        m_lastCommitted = m_redoStack.back();
+        PushUndoEntry(Entry{currentJson, m_redoStack.back().label});
+        m_lastCommitted = m_redoStack.back().json;
         m_redoStack.pop_back();
     }
 
-private:
-    void PushUndoEntry(std::string json) {
-        m_undoStack.push_back(std::move(json));
-        if (m_undoStack.size() > kMaxUndoEntries) {
-            m_undoStack.erase(m_undoStack.begin());
+    // 複数段の移動先JSON。delta は負でUndo方向、正でRedo方向の段数。
+    // 移動できない場合（0段・範囲外）は nullptr を返す。
+    const std::string* JumpTarget(int delta) const {
+        if (delta < 0) {
+            const std::size_t steps = static_cast<std::size_t>(-delta);
+            if (steps > m_undoStack.size()) {
+                return nullptr;
+            }
+            return &m_undoStack[m_undoStack.size() - steps].json;
+        }
+        if (delta > 0) {
+            const std::size_t steps = static_cast<std::size_t>(delta);
+            if (steps > m_redoStack.size()) {
+                return nullptr;
+            }
+            return &m_redoStack[m_redoStack.size() - steps].json;
+        }
+        return nullptr;
+    }
+
+    // JumpTarget の適用に成功したら呼ぶ。delta 段ぶん履歴を進める。
+    // 途中の状態は確定済み状態として引き継ぐため、1段ずつ確定する。
+    void ConfirmJump(int delta, const std::string& currentJson) {
+        std::string current = currentJson;
+        if (delta < 0) {
+            for (int i = 0; i < -delta; ++i) {
+                ConfirmUndo(current);
+                current = m_lastCommitted;
+            }
+        } else if (delta > 0) {
+            for (int i = 0; i < delta; ++i) {
+                ConfirmRedo(current);
+                current = m_lastCommitted;
+            }
         }
     }
 
-    std::vector<std::string> m_undoStack;
-    std::vector<std::string> m_redoStack;
+private:
+    void PushUndoEntry(Entry entry) {
+        m_undoStack.push_back(std::move(entry));
+        if (m_undoStack.size() > kMaxUndoEntries) {
+            m_undoStack.erase(m_undoStack.begin());
+            m_droppedOldest = true;
+        }
+    }
+
+    std::vector<Entry> m_undoStack;
+    std::vector<Entry> m_redoStack;
     std::string m_lastCommitted; // 最後に確定した編集状態
+    bool m_droppedOldest = false;
 };
 
 } // namespace MuDX::Editor

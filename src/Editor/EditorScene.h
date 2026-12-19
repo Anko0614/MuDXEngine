@@ -26,6 +26,8 @@
 #include "Shortcuts.h"
 #include "ThumbnailCache.h"
 #include "UndoHistory.h"
+#include "UndoHistoryPanel.h"
+#include "UndoLabel.h"
 
 #include "../Engine/Camera.h"
 #include "../Engine/Engine.h"
@@ -194,6 +196,8 @@ private:
     // アセットの参照先表示（Asset Referencesパネル）。選択中アセットが
     // どのシーン・プレハブ・エンティティで使われているかを表示する。
     void DrawAssetReferencesPanel();
+    // Undo/Redo履歴の一覧表示（Undo Historyパネル）。
+    void DrawUndoHistoryPanel();
     // プロジェクト内のシーン・プレハブファイルを走査し、参照インデックスを
     // 作り直す（現在のシーンのファイルは除く。メモリ上の内容で置き換える）。
     void RefreshAssetReferenceIndex();
@@ -451,6 +455,8 @@ private:
     // Undo/Redo（シーンJSONスナップショット方式）。
     void Undo();
     void Redo();
+    // 履歴パネルから複数段まとめて移動する（delta は負でUndo方向、正でRedo方向）。
+    void JumpUndoHistory(int delta);
     // 編集が確定していたら（ドラッグ中でなければ）履歴へ積む。
     void CommitUndoIfChanged();
     // ドラッグ操作（Inspectorの数値ドラッグ・ギズモ・文字入力）が進行中か。
@@ -499,6 +505,8 @@ private:
     SceneStats m_sceneStats;
     // アセットの参照先表示（Asset Referencesパネル）。
     bool m_showAssetReferences = false;
+    // Undo/Redo履歴の一覧表示（Undo Historyパネル）。
+    bool m_showUndoHistory = false;
     bool m_assetRefFocusRequested = false; // 次の描画でパネルへフォーカスを移す
     AssetReferenceIndex m_assetRefIndex;   // ファイル走査のキャッシュ
     bool m_assetRefCacheValid = false;

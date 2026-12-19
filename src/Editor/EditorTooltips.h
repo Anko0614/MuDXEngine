@@ -55,6 +55,17 @@ namespace MuDX::Editor {
     X(MenuShowSceneStats, "シーンの描画コストや重いエンティティの一覧を表示します。")   \
     X(MenuShowAssetReferences,                                                            \
       "選択中のアセットがどこで使われているかを表示します。")                             \
+    X(MenuShowUndoHistory,                                                                \
+      "編集の履歴（Undo/Redo）を一覧表示します。\\nクリックでその時点へ移動できます。")   \
+    /* ---- Undo履歴パネル ---- */                                                        \
+    X(UndoHistoryPanel,                                                                   \
+      "編集操作の履歴です。行をクリックすると、\\nその操作の直後の状態へ移動します。")     \
+    X(UndoHistoryCurrent, "いまのシーンの状態です。")                                     \
+    X(UndoHistoryPast, "クリックすると、この操作の直後の状態へ戻ります。")                 \
+    X(UndoHistoryFuture,                                                                  \
+      "取り消し済みの操作です。クリックすると、\\nこの操作の直後の状態へ進みます。")     \
+    X(UndoHistoryPlayReason,                                                              \
+      "Play中は履歴を移動できません。Stop後に操作してください。")                         \
     X(MenuMultiViewport,                                                                  \
       "パネルをメインウィンドウの外へドラッグできるようにします。\n変更はエディタの再起動後に反映されます。") \
     /* ---- ツールバー ---- */                                                             \
