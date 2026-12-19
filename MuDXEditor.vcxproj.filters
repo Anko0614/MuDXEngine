@@ -74,6 +74,9 @@
     <ClInclude Include="src\Editor\UndoHistoryPanel.h">
       <Filter>src\Editor</Filter>
     </ClInclude>
+    <ClInclude Include="src\Editor\HelpWindow.h">
+      <Filter>src\Editor</Filter>
+    </ClInclude>
     <ClInclude Include="src\Editor\UndoLabel.h">
       <Filter>src\Editor</Filter>
     </ClInclude>
