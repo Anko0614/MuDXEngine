@@ -32,6 +32,7 @@
 #include <shobjidl.h>
 #include <wrl/client.h>
 
+#include "../Core/AssetPath.h"
 #include "../Core/Log.h"
 #include "../Core/ThumbnailMath.h"
 #include "../Engine/Font.h"
