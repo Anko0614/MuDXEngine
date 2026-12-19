@@ -1121,8 +1121,14 @@ void AnimationSystem::Update(Scene& scene, float deltaTime) {
         }
     }
     // プレビュー対象が消えたらプレビューも終了する（復元先が無いため破棄する）。
-    if (m_preview.active && !scene.FindEntity(m_preview.entityId)) {
-        m_preview = PreviewInfo{};
+    // Animator が外れた場合は通常の停止として開始前の再生状態へ復元する。
+    if (m_preview.active) {
+        const Entity* previewEntity = scene.FindEntity(m_preview.entityId);
+        if (!previewEntity) {
+            m_preview = PreviewInfo{};
+        } else if (!previewEntity->animator) {
+            StopPreview();
+        }
     }
 }
 
@@ -1421,6 +1427,29 @@ void AnimationSystem::ResetPreviewRootBaseline(State& state) {
     state.carriedBlendActive = false;
     state.prevHasRootTo = false;
     state.pendingRootDelta = {};
+    // クリップ途中での基準取り直しのため、クリップ開始からの移動を
+    // 数え直さない（数えると停止後の通常再生で移動が二重計上される）。
+    state.rootCreditFromClipStart = false;
+}
+
+void AnimationSystem::ResetIkRuntime(State& state) {
+    // IKの実行時状態（足ロック・接地ウェイト・骨盤調整・視線平滑化）を捨て、
+    // 現在のポーズから測り直す。プレビューのポーズ不連続（開始・停止・
+    // シーク・クリップ切替）で旧ポーズのロック位置へ足が引かれないようにする。
+    for (State::IkCache::LegChain& leg : state.ikCache.legs) {
+        leg.hasPrevFootPosition = false;
+        leg.plantWeightInitialized = false;
+        leg.lockActive = false;
+        leg.lockWeight = 0.0f;
+    }
+    state.pelvisShift = 0.0f;
+    state.pelvisShiftInitialized = false;
+    state.smoothedLookTarget = {};
+    state.smoothedLookWeight = 0.0f;
+    state.lookSmoothingInitialized = false;
+    state.hasPrevIkEntityPosition = false;
+    state.lockRootOffsetValid = false;
+    state.ikAccumulatedTime = 0.0f;
 }
 
 bool AnimationSystem::StartPreview(std::uint32_t entityId, const std::string& motionPath,
@@ -1449,6 +1478,7 @@ bool AnimationSystem::StartPreview(std::uint32_t entityId, const std::string& mo
     m_preview.playing = true;
     // loop / speed は呼び出し側（エディタUI）の設定を引き継ぐ。
     ResetSpringBones(entityId);
+    ResetIkRuntime(state);
     ResetPreviewRootBaseline(state);
     return true;
 }
@@ -1468,6 +1498,7 @@ void AnimationSystem::StopPreview() {
         state.clipName = m_previewSnapshot.clipName;
         state.clipTime = m_previewSnapshot.clipTime;
         state.fadeElapsed = m_previewSnapshot.fadeElapsed;
+        ResetIkRuntime(state);
         ResetPreviewRootBaseline(state);
     }
     ResetSpringBones(entityId);
@@ -1481,8 +1512,10 @@ void AnimationSystem::SetPreviewPlaying(bool playing) {
     if (playing && !m_preview.loop && m_preview.duration > 0.0f &&
         m_preview.time >= m_preview.duration) {
         m_preview.time = 0.0f;
+        ResetSpringBones(m_preview.entityId);
         const auto it = m_states.find(m_preview.entityId);
         if (it != m_states.end()) {
+            ResetIkRuntime(it->second);
             ResetPreviewRootBaseline(it->second);
         }
     }
@@ -1493,11 +1526,20 @@ void AnimationSystem::SetPreviewTime(float time) {
     if (!m_preview.active || !std::isfinite(time)) {
         return;
     }
-    m_preview.time =
-        m_preview.duration > 0.0f ? std::clamp(time, 0.0f, m_preview.duration)
-                                  : std::max(time, 0.0f);
+    const float newTime =
+        m_preview.duration > 0.0f ? std::clamp(time, 0.0f, m_preview.duration) : 0.0f;
+    const bool changed = newTime != m_preview.time;
+    m_preview.time = newTime;
+    if (changed) {
+        // ポーズが不連続に跳ぶため、スプリングとIKの状態を測り直す
+        // （旧ポーズの粒子・足ロックが新ポーズへ持ち越されないように）。
+        ResetSpringBones(m_preview.entityId);
+    }
     const auto it = m_states.find(m_preview.entityId);
     if (it != m_states.end()) {
+        if (changed) {
+            ResetIkRuntime(it->second);
+        }
         ResetPreviewRootBaseline(it->second);
     }
 }
@@ -1526,8 +1568,36 @@ void AnimationSystem::SetPreviewClip(const std::string& motionPath,
     ResetSpringBones(m_preview.entityId);
     const auto it = m_states.find(m_preview.entityId);
     if (it != m_states.end()) {
+        ResetIkRuntime(it->second);
         ResetPreviewRootBaseline(it->second);
     }
+}
+
+std::string AnimationSystem::ResolvePreviewClipName(const std::string& motionPath,
+                                                    const std::string& clipName) const {
+    const MotionData* motion = GetMotion(motionPath);
+    const AnimationClipData* clip = motion ? motion->FindClip(clipName) : nullptr;
+    return clip ? clip->name : std::string{};
+}
+
+bool AnimationSystem::IsPreviewValidForAnimator(const AnimatorComponent& animator) const {
+    if (!m_preview.active) {
+        return false;
+    }
+    if (animator.HasStateMachine()) {
+        for (const AnimationState& state : animator.states) {
+            const std::string motionPath =
+                state.motionPath.empty() ? animator.motionPath : state.motionPath;
+            if (motionPath == m_preview.motionPath &&
+                ResolvePreviewClipName(motionPath, state.clipName) == m_preview.clipName) {
+                return true;
+            }
+        }
+        return false;
+    }
+    return animator.motionPath == m_preview.motionPath &&
+           ResolvePreviewClipName(animator.motionPath, m_preview.clipName) ==
+               m_preview.clipName;
 }
 
 void AnimationSystem::AdvancePreview(float dt) {
@@ -1538,6 +1608,11 @@ void AnimationSystem::AdvancePreview(float dt) {
     const float duration = GetMotionClipDuration(m_preview.motionPath, m_preview.clipName);
     if (duration > 0.0f) {
         m_preview.duration = duration;
+    }
+    if (m_preview.duration <= 0.0f) {
+        // 尺の無いクリップでは時刻を進めない（無限に増やさない）。
+        m_preview.time = 0.0f;
+        return;
     }
     const float advance = dt * m_preview.speed;
     m_preview.time += std::isfinite(advance) ? advance : 0.0f;

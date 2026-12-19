@@ -5980,10 +5980,12 @@ void EditorScene::UpdateAnimationPreviewStopConditions() {
     if (!preview.active) {
         return;
     }
-    // Play開始・選択解除・別エンティティ選択・対象消失でプレビューを止める。
+    // Play開始・選択解除・別エンティティ選択・対象消失・モーション参照の
+    // 変更（Inspector編集やUndoでプレビュー対象が設定から外れた場合）で止める。
     const Engine::Entity* entity = m_scene.FindEntity(preview.entityId);
     if (m_playing || !entity || !entity->animator ||
-        PrimarySelectedId() != preview.entityId) {
+        PrimarySelectedId() != preview.entityId ||
+        !m_animationSystem.IsPreviewValidForAnimator(*entity->animator)) {
         m_animationSystem.StopPreview();
     }
 }
@@ -6007,14 +6009,11 @@ void EditorScene::DrawAnimationPreviewControls(Engine::Entity& entity) {
         for (const Engine::AnimationState& state : animator.states) {
             const std::string motionPath =
                 state.motionPath.empty() ? animator.motionPath : state.motionPath;
-            // クリップ名が空のステートは先頭クリップとして解決する
-            // （プレビュー側の解決済みクリップ名と照合できるようにするため）。
-            std::string clipName = state.clipName;
-            if (clipName.empty()) {
-                const std::vector<std::string> names =
-                    m_animationSystem.GetMotionClipNames(motionPath);
-                clipName = names.empty() ? std::string{} : names[0];
-            }
+            // クリップ名は通常再生と同じ解決（空・実在しない名前は先頭
+            // クリップ）で解決する（プレビュー側の解決済みクリップ名と
+            // 照合でき、実在しない名前のステートでも即停止しないため）。
+            const std::string clipName =
+                m_animationSystem.ResolvePreviewClipName(motionPath, state.clipName);
             entries.push_back({state.name, motionPath, clipName});
         }
     } else if (!animator.motionPath.empty()) {
@@ -6073,13 +6072,15 @@ void EditorScene::DrawAnimationPreviewControls(Engine::Entity& entity) {
     }
     const PreviewEntry& selected = entries[selectedIndex];
 
-    const bool previewPlaying = previewActive && preview.playing;
+    bool previewPlaying = previewActive && preview.playing;
     if (ImGui::Button(previewPlaying ? "Pause Preview" : "Play Preview")) {
         if (!previewActive) {
             if (m_animationSystem.StartPreview(entity.id, selected.motionPath,
                                                selected.clipName)) {
                 m_animationSystem.SetPreviewLoop(m_previewLoop);
                 m_animationSystem.SetPreviewSpeed(m_previewSpeed);
+                // 実効速度（クランプ後）をUI側へ反映し、表示と実際を揃える。
+                m_previewSpeed = m_animationSystem.GetPreview().speed;
                 m_previewMotionPath = selected.motionPath;
                 m_previewClipName = selected.clipName;
             }
@@ -6091,6 +6092,9 @@ void EditorScene::DrawAnimationPreviewControls(Engine::Entity& entity) {
     if (ImGui::Button("Stop Preview")) {
         m_animationSystem.StopPreview();
     }
+    // ボタン操作で変わったプレビュー状態を同一フレームの表示へ反映する。
+    previewActive = m_animationSystem.IsPreviewActiveFor(entity.id);
+    previewPlaying = previewActive && m_animationSystem.GetPreview().playing;
     ImGui::SameLine();
     ImGui::TextUnformatted(previewActive ? (previewPlaying ? "Previewing"
                                                             : "Preview paused")
@@ -6109,6 +6113,7 @@ void EditorScene::DrawAnimationPreviewControls(Engine::Entity& entity) {
                                                selected.clipName)) {
                 m_animationSystem.SetPreviewLoop(m_previewLoop);
                 m_animationSystem.SetPreviewSpeed(m_previewSpeed);
+                m_previewSpeed = m_animationSystem.GetPreview().speed;
                 m_animationSystem.SetPreviewPlaying(false);
                 m_previewMotionPath = selected.motionPath;
                 m_previewClipName = selected.clipName;
@@ -6124,6 +6129,8 @@ void EditorScene::DrawAnimationPreviewControls(Engine::Entity& entity) {
     if (SliderFloatField("Preview Speed", &m_previewSpeed, 0.1f, 2.0f, "%.2fx") &&
         previewActive) {
         m_animationSystem.SetPreviewSpeed(m_previewSpeed);
+        // 直接入力の範囲外値（100など）は実効速度へ寄せて表示と揃える。
+        m_previewSpeed = m_animationSystem.GetPreview().speed;
     }
 }
 

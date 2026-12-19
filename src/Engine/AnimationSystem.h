@@ -89,6 +89,14 @@ public:
     // プレビュー中のモーション/クリップを切り替える（時刻は先頭へ戻す）。
     // 読めない場合は何もしない。
     void SetPreviewClip(const std::string& motionPath, const std::string& clipName);
+    // モーション内のクリップ名を解決する（実在すればその名前、無ければ
+    // 先頭クリップ名。通常再生の FindClip フォールバックと揃える。
+    // モーションが読めない・クリップが無い場合は空）。
+    std::string ResolvePreviewClipName(const std::string& motionPath,
+                                       const std::string& clipName) const;
+    // プレビュー対象が Animator の現在の設定でも提供されているか
+    // （モーション参照の変更・ステート削除などで外れたら false）。
+    bool IsPreviewValidForAnimator(const AnimatorComponent& animator) const;
     // 指定パスのモーションキャッシュを忘れる（エディタのアセット操作用）。
     // ファイルの移動・改名・削除後に古い内容が再生されないようにする。
     void ForgetMotion(const std::string& motionPath) {
@@ -337,6 +345,8 @@ private:
     void AdvancePreview(float dt);
     // ルート変位の基準を取り直す（プレビューの開始・シーク・巻き戻し時）。
     void ResetPreviewRootBaseline(State& state);
+    // IKの実行時状態を捨てる（プレビューのポーズ不連続時）。
+    static void ResetIkRuntime(State& state);
     bool m_applyRootMotionToEntities = false;
     std::wstring m_assetBaseDirectory;
     mutable std::map<std::string, MotionData> m_motionCache;
