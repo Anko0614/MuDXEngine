@@ -136,7 +136,9 @@ namespace MuDX::Editor {
     X(CreateAudioSource, "音を再生するエンティティを作ります。")                         \
     X(CreateText, "3D空間に文字を表示するエンティティを作ります。")                      \
     X(CreateCamera, "カメラのエンティティを作ります。")                                   \
-    X(CreateLight, "光源（ライト）のエンティティを作ります。")                           \
+    X(CreateLight, "方向性ライトのエンティティを作ります。") \
+    X(CreatePointLight, "ポイントライト（全方向へ放射）のエンティティを作ります。") \
+    X(CreateSpotLight, "スポットライト（前方へ円錐状に放射）のエンティティを作ります。") \
     X(CreateUiImage, "画面に固定表示する画像（UI）を作ります。")                         \
     X(CreateUiText, "画面に固定表示する文字（UI）を作ります。")                           \
     X(CreateUiButton, "画面に固定表示するボタン（UI）を作ります。")                       \
@@ -194,7 +196,7 @@ namespace MuDX::Editor {
     X(SectionParticleEmitter, "粒子（パーティクル）を発生させるための欄です。")          \
     X(SectionAnimator,                                                                    \
       "ボーンアニメーション（モーションの再生・遷移・揺れ・IK）の欄です。")             \
-    X(SectionLight, "光源（ライト）の欄です。シーンの明るさと影を決めます。\n有効なのは影を出すライト（無ければ最初のライト）1灯だけです。")           \
+    X(SectionLight, "光源（ライト）の欄です。シーンの明るさと影を決めます。\nライトは複数置けます。局所ライトは最大256灯、\n影は方向性1灯・スポット4灯・ポイント4灯までです。")           \
     X(SectionCamera, "カメラの欄です。Gameパネルと実行時の見え方を決めます。")           \
     X(SectionRotator, "エンティティを自動で回し続けるための欄です。")                    \
     X(SectionCollider, "当たり判定の形を決める欄です。")                                 \
@@ -400,11 +402,15 @@ namespace MuDX::Editor {
     X(LightIntensity, "光の強さです。大きいほど明るくなります。")                         \
     X(LightAmbientStrength,                                                               \
       "環境光（周りから回り込む光）の強さです。\n影の中の明るさに影響し、IBL有効時はIBLの強さと掛け合わされます。")           \
-    X(LightCastShadow, "このライトで影を作ります。")                                      \
+    X(LightCastShadow, "このライトで影を作ります。\n影の上限は方向性1灯・スポット4灯・ポイント4灯で、超えた場合は理由が表示されます。")                                      \
     X(LightShadowStrength, "影の濃さです。0で影が消え、1で最も濃くなります。")           \
-    X(LightShadowDistance, "カメラを中心に影を描く範囲（半径）です。\n広いほど遠くまで影が出ますが、影は粗くなります。")      \
+    X(LightShadowDistance, "方向性ライトで、カメラを中心に影を描く範囲（半径）です。\n広いほど遠くまで影が出ますが、影は粗くなります。")      \
     X(LightShadowMapSize,                                                                 \
-      "影の解像度です。大きいほど影が細かくなりますが、描画コストが上がります。")         \
+      "影の解像度です。大きいほど影が細かくなりますが、描画コストが上がります。\nスポット影は最大2048、ポイント影は最大1024で描かれます。")         \
+    X(LightType, "ライトの種類です。\nDirectionalは全体を照らす方向性ライト、\nPointは全方向へ放射する点光源、\nSpotは前方へ円錐状に放射する光源です。") \
+    X(LightRange, "光が届く距離です。この距離の外側は照らされません。\n選択中は届く範囲が枠で表示されます。") \
+    X(LightSpotInnerAngle, "スポットの内側の半角（度）です。この内側は最大の明るさになります。") \
+    X(LightSpotOuterAngle, "スポットの外側の半角（度）です。この外側は光らず、内側との間は滑らかに暗くなります。") \
     /* ---- Camera ---- */                                                                 \
     X(CameraOrthographic,                                                                 \
       "平行投影（2D向け）のカメラにします。\n遠近感がなくなり、Ortho Sizeで見える範囲を決めます。") \

@@ -208,6 +208,11 @@ void StructuredBuffer::BindVertexShader(ID3D11DeviceContext* context,
     context->VSSetShaderResources(slot, 1, m_view.GetAddressOf());
 }
 
+void StructuredBuffer::BindPixelShader(ID3D11DeviceContext* context,
+                                       std::uint32_t slot) const {
+    context->PSSetShaderResources(slot, 1, m_view.GetAddressOf());
+}
+
 bool ConstantBuffer::Create(ID3D11Device* device, std::uint32_t size) {
     if (size == 0 || size > 0xFFFFFFF0u) {
         Core::LogError("CreateBuffer (constant) failed: invalid size");

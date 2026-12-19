@@ -168,6 +168,7 @@
     <ClInclude Include="src\Engine\IblMath.h" />
     <ClInclude Include="src\Engine\FogMath.h" />
     <ClInclude Include="src\Engine\MeshStatsInfo.h" />
+    <ClInclude Include="src\Engine\LightMath.h" />
     <ClInclude Include="src\Engine\ShadowMapMath.h" />
     <ClInclude Include="src\Engine\ShadingMath.h" />
     <ClInclude Include="src\Engine\SimulationClock.h" />

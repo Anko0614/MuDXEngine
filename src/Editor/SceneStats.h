@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <functional>
 #include <map>
 #include <string>
@@ -14,6 +15,7 @@
 #include "imgui.h"
 
 #include "../Engine/IblMath.h"
+#include "../Engine/LightMath.h"
 #include "../Engine/MeshStatsInfo.h"
 #include "../Engine/Scene.h"
 
@@ -42,7 +44,10 @@ struct SceneStats {
     // コンポーネント種別ごとの個数（表示順に並べたもの）。
     std::vector<std::pair<std::string, std::uint32_t>> componentCounts;
     std::uint32_t lightCount = 0;
-    std::uint32_t shadowLightCount = 0; // 影を描くライト数
+    std::uint32_t directionalLightCount = 0;
+    std::uint32_t pointLightCount = 0;
+    std::uint32_t spotLightCount = 0;
+    std::uint32_t shadowLightCount = 0; // 影を描くライト数（上限適用後）
     std::uint32_t particleEmitterCount = 0;
     std::uint32_t scriptCount = 0;
     std::uint32_t audioSourceCount = 0;
@@ -200,6 +205,11 @@ inline SceneStats ComputeSceneStats(const Engine::Scene& scene,
         }
         if (entity.light) {
             ++stats.lightCount;
+            switch (entity.light->type) {
+            case Engine::LightType::Directional: ++stats.directionalLightCount; break;
+            case Engine::LightType::Point: ++stats.pointLightCount; break;
+            case Engine::LightType::Spot: ++stats.spotLightCount; break;
+            }
         }
         if (entity.camera) {
             ++cameraCount;
@@ -267,11 +277,24 @@ inline SceneStats ComputeSceneStats(const Engine::Scene& scene,
                                               info.triangleCount, info.vertexCount});
     }
 
-    // 影を描くライトは描画側と同じ選択（castShadow の最小IDのライト）で決まる。
-    // そのライトの影の強さが0以下なら、他のライトが強くても影は描かれない。
-    const Engine::Entity* shadowLight = scene.FindShadowLight();
-    stats.shadowLightCount =
-        (shadowLight && shadowLight->light->shadowStrength > 0.0f) ? 1u : 0u;
+    // 影を描くライトは描画側と同じ選択（方向性1灯＋スポット4灯＋ポイント4灯）で決まる。
+    {
+        std::vector<Engine::ShadowCandidate> candidates;
+        for (const Engine::Entity& entity : scene.GetEntities()) {
+            if (entity.light) {
+                const Engine::LightComponent light =
+                    Engine::SanitizeLightComponent(*entity.light);
+                candidates.push_back(Engine::ShadowCandidate{
+                    entity.id, light.type, light.castShadow, light.shadowStrength,
+                    Engine::LightImportance(light)});
+            }
+        }
+        const Engine::ShadowSelection selection = Engine::SelectShadowLights(candidates);
+        stats.shadowLightCount =
+            (selection.hasDirectional ? 1u : 0u) +
+            static_cast<std::uint32_t>(selection.spotIndexByEntity.size()) +
+            static_cast<std::uint32_t>(selection.pointIndexByEntity.size());
+    }
 
     stats.uniqueMeshCount = static_cast<std::uint32_t>(uniqueMeshes.size());
     for (const auto& [key, info] : uniqueMeshes) {
@@ -408,6 +431,13 @@ inline std::uint64_t SceneStatsFingerprint(const Engine::Scene& scene) {
         if (entity.light) {
             mix(entity.light->castShadow ? 1u : 0u);
             mix(entity.light->shadowStrength > 0.0f ? 1u : 0u);
+            mix(static_cast<std::uint32_t>(entity.light->type));
+            std::uint32_t rangeBits = 0;
+            std::memcpy(&rangeBits, &entity.light->range, sizeof(rangeBits));
+            mix(rangeBits);
+            std::uint32_t intensityBits = 0;
+            std::memcpy(&intensityBits, &entity.light->intensity, sizeof(intensityBits));
+            mix(intensityBits);
         }
     }
     return hash;
@@ -515,6 +545,13 @@ struct SceneStatsRuntimeInfo {
     std::uint32_t drawCallsShadow = 0;
     std::uint32_t drawCallsOutline = 0;
     std::size_t aliveParticles = 0;
+    // ライト統計（描画側の実測）。
+    std::uint32_t lightCount = 0;
+    std::uint32_t localLightCount = 0;
+    std::uint32_t droppedLightCount = 0;
+    std::uint32_t clusterMaxLights = 0;
+    std::uint32_t clusterAssignments = 0;
+    std::uint32_t shadowLightCount = 0;
 };
 
 // パネル描画の結果（重いエンティティ行のクリック）。
@@ -572,6 +609,9 @@ inline SceneStatsPanelResult DrawSceneStatsPanelContent(
                 detail::StatsRow(label.c_str(), FormatCount(count));
             }
             detail::StatsRow("Shadow-casting Lights", FormatCount(stats.shadowLightCount));
+            detail::StatsRow("Directional Lights", FormatCount(stats.directionalLightCount));
+            detail::StatsRow("Point Lights", FormatCount(stats.pointLightCount));
+            detail::StatsRow("Spot Lights", FormatCount(stats.spotLightCount));
             ImGui::EndTable();
         }
     }
@@ -645,6 +685,14 @@ inline SceneStatsPanelResult DrawSceneStatsPanelContent(
             detail::StatsRow("Draw Calls (outline)", FormatCount(runtime.drawCallsOutline));
             detail::StatsRow("Alive Particles",
                              FormatCount(static_cast<std::uint64_t>(runtime.aliveParticles)));
+            detail::StatsRow("Lights (local)", FormatCount(runtime.localLightCount));
+            detail::StatsRow("Shadow Lights", FormatCount(runtime.shadowLightCount));
+            detail::StatsRow("Max Lights / Cluster", FormatCount(runtime.clusterMaxLights));
+            detail::StatsRow("Cluster Assignments",
+                             FormatCount(runtime.clusterAssignments));
+            if (runtime.droppedLightCount > 0) {
+                detail::StatsRow("Dropped Lights", FormatCount(runtime.droppedLightCount));
+            }
             ImGui::EndTable();
         }
         // ドローコールはGameビュー分を数える（Game非表示時はSceneビュー分）。

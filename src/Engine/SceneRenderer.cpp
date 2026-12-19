@@ -76,7 +76,40 @@ cbuffer Scene : register(b0)
     float4 entityEmissiveParams; // rgb: エンティティ発光（リニア色×強さ）、w: 発光テクスチャ有効
     float4 fogColor;  // rgb: フォグ色（リニア）、w: フォグ有効（1で有効）
     float4 fogParams; // x: 開始距離、y: 終了距離、z: 密度、w: 方式（0: 線形、1: 指数）
+    float4 clusterParams;      // x: タイルX数、y: タイルY数、z: 深度スライス数、w: 平行投影
+    float4 clusterDepthParams; // x: 近平面、y: 遠平面、z: 対数分割の倍率、w: 対数分割の偏り
+    float4 directionalParams;  // x: 主方向性ライトが影を持つ、y: 追加方向性ライト数、z: 局所ライト数、w: クラスタ評価有効
+    float4 shadowDepthParams;  // 深度パス用。x: 深度方式（1で線形深度）、y: range
+    float4 shadowLightPosition; // 深度パス用。xyz: ポイントライト位置
 };
+
+// Forward+ のライトデータ（SceneRenderer.h の Gpu* 構造体とレイアウト一致）。
+struct LocalLight
+{
+    float4 positionRange;     // xyz: 位置、w: range
+    float4 colorType;         // rgb: リニア色×強さ、w: 種類（1: ポイント、2: スポット）
+    float4 directionCosOuter; // xyz: スポットの進行方向、w: 外側半角のcos
+    float4 spotShadow;        // x: 内側半角のcos、y: 影データ添字（-1: なし）
+};
+struct DirectionalLight
+{
+    float4 directionIntensity; // xyz: 光源への方向、w: 強さ
+    float4 colorShadow;        // rgb: 色（表示用sRGB）、w: 影を持つ（1で有効）
+};
+struct ShadowLight
+{
+    row_major float4x4 viewProjection;
+    float4 params;        // x: 影の強さ、y: 1テクセル分のUV、z: 深度バイアス、w: 法線バイアス
+    float4 positionRange; // xyz: ライト位置、w: range（ポイント影用）
+    float4 kindIndex;     // x: 種類（0: スポット、1: ポイント）、y: テクスチャ添字、z: 解像度
+};
+StructuredBuffer<LocalLight> localLights : register(t14);
+StructuredBuffer<uint2> clusterRanges : register(t15);
+StructuredBuffer<uint> clusterLightIndices : register(t16);
+Texture2DArray<float> spotShadowMaps : register(t17);
+TextureCubeArray<float> pointShadowMaps : register(t18);
+StructuredBuffer<ShadowLight> shadowLights : register(t19);
+StructuredBuffer<DirectionalLight> directionalLights : register(t20);
 
 Texture2D meshTexture : register(t0);
 SamplerState meshSampler : register(s0);
@@ -221,7 +254,8 @@ VSOutput VSMain(VSInput input)
 // シャドウマップから影係数を求める（1: 影なし、0: 完全に影）。
 // PCF 3x3で境界を柔らかくし、法線バイアスと傾きに応じた深度バイアスで
 // シャドウアクネを抑える。影の範囲外は影なしとして扱う。
-float ComputeShadowFactor(float3 worldPosition, float3 normal)
+// lightDir は影を持つ方向性ライトへの方向（バイアスの傾き補正用）。
+float ComputeShadowFactor(float3 worldPosition, float3 normal, float3 lightDir)
 {
     if (shadowParams.x <= 0.0f) {
         return 1.0f;
@@ -237,7 +271,7 @@ float ComputeShadowFactor(float3 worldPosition, float3 normal)
         shadowNdc.z < 0.0f || shadowNdc.z > 1.0f) {
         return 1.0f;
     }
-    float dotNL = saturate(dot(normal, normalize(lightDirection.xyz)));
+    float dotNL = saturate(dot(normal, lightDir));
     float bias = shadowParams.z * (1.0f + 3.0f * (1.0f - dotNL));
     float receiverDepth = shadowNdc.z - bias;
     float lit = 0.0f;
@@ -252,6 +286,119 @@ float ComputeShadowFactor(float3 worldPosition, float3 normal)
     }
     lit /= 9.0f;
     return lerp(1.0f, lit, shadowParams.x);
+}
+
+// スポットライトの影係数（透視シャドウマップ、PCF 3x3）。
+float ComputeSpotShadowFactor(ShadowLight shadow, float3 worldPosition, float3 normal,
+                              float3 lightDir)
+{
+    float3 biasedPosition = worldPosition + normal * shadow.params.w;
+    float4 shadowClip = mul(float4(biasedPosition, 1.0f), shadow.viewProjection);
+    if (shadowClip.w <= 0.0f) {
+        return 1.0f;
+    }
+    float3 shadowNdc = shadowClip.xyz / shadowClip.w;
+    float2 shadowUv = float2(shadowNdc.x * 0.5f + 0.5f, 0.5f - shadowNdc.y * 0.5f);
+    if (shadowUv.x < 0.0f || shadowUv.x > 1.0f || shadowUv.y < 0.0f || shadowUv.y > 1.0f ||
+        shadowNdc.z < 0.0f || shadowNdc.z > 1.0f) {
+        return 1.0f;
+    }
+    float dotNL = saturate(dot(normal, lightDir));
+    float bias = shadow.params.z * (1.0f + 3.0f * (1.0f - dotNL));
+    float receiverDepth = shadowNdc.z - bias;
+    float lit = 0.0f;
+    [unroll]
+    for (int offsetY = -1; offsetY <= 1; ++offsetY) {
+        [unroll]
+        for (int offsetX = -1; offsetX <= 1; ++offsetX) {
+            lit += spotShadowMaps.SampleCmpLevelZero(
+                shadowSampler,
+                float3(shadowUv + float2(offsetX, offsetY) * shadow.params.y,
+                       shadow.kindIndex.y),
+                receiverDepth);
+        }
+    }
+    lit /= 9.0f;
+    return lerp(1.0f, lit, shadow.params.x);
+}
+
+// ポイントライトの影係数（キューブマップ、線形深度、PCF 3x3）。
+// 深度は距離÷rangeで書かれているため、参照深度も同じ式で求める。
+float ComputePointShadowFactor(ShadowLight shadow, float3 worldPosition, float3 normal,
+                               float3 lightDir)
+{
+    float3 biasedPosition = worldPosition + normal * shadow.params.w;
+    float3 toFragment = biasedPosition - shadow.positionRange.xyz;
+    float biasedDist = length(toFragment);
+    if (biasedDist <= 1e-4f) {
+        return 1.0f;
+    }
+    float3 dir = toFragment / biasedDist;
+    float dotNL = saturate(dot(normal, lightDir));
+    float bias = shadow.params.z * (1.0f + 3.0f * (1.0f - dotNL));
+    float receiverDepth = biasedDist / max(shadow.positionRange.w, 1e-4f) - bias;
+    // 方向に直交する基底でPCFのずらし方向を作る。
+    float3 upCandidate = abs(dir.y) > 0.95f ? float3(1.0f, 0.0f, 0.0f)
+                                            : float3(0.0f, 1.0f, 0.0f);
+    float3 tangent = normalize(cross(upCandidate, dir));
+    float3 bitangent = cross(dir, tangent);
+    float texel = shadow.params.y * 2.0f; // 面の広がり（-1..1）に対する1テクセル
+    float lit = 0.0f;
+    [unroll]
+    for (int offsetY = -1; offsetY <= 1; ++offsetY) {
+        [unroll]
+        for (int offsetX = -1; offsetX <= 1; ++offsetX) {
+            float3 sampleDir = normalize(dir + (tangent * offsetX + bitangent * offsetY) *
+                                               texel);
+            lit += pointShadowMaps.SampleCmpLevelZero(
+                shadowSampler, float4(sampleDir, shadow.kindIndex.y), receiverDepth);
+        }
+    }
+    lit /= 9.0f;
+    return lerp(1.0f, lit, shadow.params.x);
+}
+
+// 局所ライトの距離減衰（ShadingMath.h の ComputeDistanceAttenuation と同じ式）。
+float ComputeDistanceAttenuation(float distance, float range)
+{
+    if (range <= 0.0f || distance >= range) {
+        return 0.0f;
+    }
+    float ratio = distance / range;
+    float ratio2 = ratio * ratio;
+    float window = saturate(1.0f - ratio2 * ratio2);
+    return window * window / max(distance * distance, 1.0f);
+}
+
+// スポットライトの円錐減衰（ShadingMath.h の ComputeSpotAttenuation と同じ式）。
+float ComputeSpotAttenuation(float cosAngle, float cosInner, float cosOuter)
+{
+    if (cosOuter >= cosInner) {
+        return cosAngle >= cosInner ? 1.0f : 0.0f;
+    }
+    float t = saturate((cosAngle - cosOuter) / (cosInner - cosOuter));
+    return t * t * (3.0f - 2.0f * t);
+}
+
+// ピクセル位置とワールド座標からクラスタ番号を求める
+// （LightMath.h の ClusterIndexForPixel と同じ式）。
+uint ComputeClusterIndex(float3 worldPosition, float2 pixelPosition)
+{
+    float viewZ = mul(float4(worldPosition, 1.0f), view).z;
+    uint tilesX = uint(clusterParams.x);
+    uint tilesY = uint(clusterParams.y);
+    uint tileX = min(uint(max(pixelPosition.x, 0.0f) / 16.0f), tilesX - 1);
+    uint tileY = min(uint(max(pixelPosition.y, 0.0f) / 16.0f), tilesY - 1);
+    float sliceF;
+    if (clusterParams.w > 0.5f) {
+        sliceF = (viewZ - clusterDepthParams.x) /
+                 max(clusterDepthParams.y - clusterDepthParams.x, 1e-4f) * clusterParams.z;
+    } else {
+        sliceF = log(max(viewZ, clusterDepthParams.x)) * clusterDepthParams.z +
+                 clusterDepthParams.w;
+    }
+    uint slice = uint(clamp(sliceF, 0.0f, clusterParams.z - 1.0f));
+    return (slice * tilesY + tileY) * tilesX + tileX;
 }
 
 // GGX鏡面反射（ShadingMath.hのCPU実装と同じ式）。
@@ -329,10 +476,73 @@ float4 PSMain(VSOutput input, bool isFrontFace : SV_IsFrontFace) : SV_TARGET
     float3 lightDir = normalize(lightDirection.xyz);
     float3 viewDir = normalize(cameraPosition.xyz - input.worldPosition);
     float ndl = saturate(dot(normal, lightDir));
-    float shadowFactor = ComputeShadowFactor(input.worldPosition, normal);
+    // 方向性ライトの影は影を持つライトの寄与にだけ掛ける
+    // （主方向性ライトが影を持つ場合は directionalParams.x が立つ）。
+    float shadowFactor = ComputeShadowFactor(input.worldPosition, normal, lightDir);
     float3 lightLinear = SrgbToLinear(lightColor.rgb) * lightDirection.w;
     float3 specular = GgxSpecular(normal, lightDir, viewDir, roughness, metallic, albedo, ndl);
-    float3 direct = lightLinear * (albedo * ndl * (1.0f - metallic) + specular) * shadowFactor;
+    float primaryShadow = directionalParams.x > 0.5f ? shadowFactor : 1.0f;
+    float3 direct =
+        lightLinear * (albedo * ndl * (1.0f - metallic) + specular) * primaryShadow;
+    // 追加の方向性ライト（主方向性ライト以外）。
+    for (uint dirIndex = 0; dirIndex < uint(directionalParams.y); ++dirIndex) {
+        DirectionalLight dirLight = directionalLights[dirIndex];
+        float3 dirLightDir = normalize(dirLight.directionIntensity.xyz);
+        float dirNdl = saturate(dot(normal, dirLightDir));
+        if (dirNdl <= 0.0f) {
+            continue;
+        }
+        float dirShadow = dirLight.colorShadow.w > 0.5f
+                              ? ComputeShadowFactor(input.worldPosition, normal, dirLightDir)
+                              : 1.0f;
+        float3 dirSpecular =
+            GgxSpecular(normal, dirLightDir, viewDir, roughness, metallic, albedo, dirNdl);
+        direct += SrgbToLinear(dirLight.colorShadow.rgb) * dirLight.directionIntensity.w *
+                  (albedo * dirNdl * (1.0f - metallic) + dirSpecular) * dirShadow;
+    }
+    // 局所ライト（Forward+）: 自分のクラスタの一覧だけを評価する。
+    if (directionalParams.w > 0.5f) {
+        uint clusterIndex = ComputeClusterIndex(input.worldPosition, input.position.xy);
+        uint2 clusterRange = clusterRanges[clusterIndex];
+        for (uint localIndex = 0; localIndex < clusterRange.y; ++localIndex) {
+            LocalLight localLight = localLights[clusterLightIndices[clusterRange.x + localIndex]];
+            float3 toLight = localLight.positionRange.xyz - input.worldPosition;
+            float dist = length(toLight);
+            float attenuation =
+                ComputeDistanceAttenuation(dist, localLight.positionRange.w);
+            if (attenuation <= 0.0f) {
+                continue;
+            }
+            float3 localDir = dist > 1e-4f ? toLight / dist : float3(0.0f, 1.0f, 0.0f);
+            float spotFactor = 1.0f;
+            if (localLight.colorType.w > 1.5f) {
+                float cosAngle =
+                    dot(-localDir, normalize(localLight.directionCosOuter.xyz));
+                spotFactor = ComputeSpotAttenuation(cosAngle, localLight.spotShadow.x,
+                                                    localLight.directionCosOuter.w);
+                if (spotFactor <= 0.0f) {
+                    continue;
+                }
+            }
+            float localNdl = saturate(dot(normal, localDir));
+            if (localNdl <= 0.0f) {
+                continue;
+            }
+            float localShadow = 1.0f;
+            if (localLight.spotShadow.y >= 0.0f) {
+                ShadowLight shadowLight = shadowLights[uint(localLight.spotShadow.y)];
+                localShadow = shadowLight.kindIndex.x < 0.5f
+                                  ? ComputeSpotShadowFactor(shadowLight, input.worldPosition,
+                                                            normal, localDir)
+                                  : ComputePointShadowFactor(shadowLight, input.worldPosition,
+                                                             normal, localDir);
+            }
+            float3 localSpecular = GgxSpecular(normal, localDir, viewDir, roughness,
+                                               metallic, albedo, localNdl);
+            direct += localLight.colorType.rgb * attenuation * spotFactor * localShadow *
+                      (albedo * localNdl * (1.0f - metallic) + localSpecular);
+        }
+    }
     float3 f0 = 0.04f * (1.0f - metallic) + albedo * metallic;
     float3 ambient;
     if (iblParams.x > 0.5f) {
@@ -399,12 +609,19 @@ float4 PSMain(VSOutput input, bool isFrontFace : SV_IsFrontFace) : SV_TARGET
 // シャドウマップ用ピクセルシェーダ。色は書かず、アルファ切り抜きだけ効かせる
 // （髪カード等の影が四角くならないようにする）。
 // シャドウマップは1サンプルのため、方式によらずdiscardで切り抜く。
-void PSDepthMain(VSOutput input)
+// ポイント影では距離÷rangeの線形深度を書く（キューブ面の継ぎ目で
+// 深度の式が変わらないようにするため）。
+float PSDepthMain(VSOutput input) : SV_Depth
 {
     float4 texColor = meshTexture.Sample(meshSampler, input.uv);
     if (alphaCutout > 0.5f && texColor.a < 0.5f) {
         discard;
     }
+    if (shadowDepthParams.x > 0.5f) {
+        float dist = length(input.worldPosition - shadowLightPosition.xyz);
+        return saturate(dist / max(shadowDepthParams.y, 1e-4f));
+    }
+    return input.position.z;
 }
 )";
 
@@ -965,6 +1182,41 @@ bool CreateWireSphereMesh(Graphics::GraphicsDevice& graphics,
     return CreateMesh(graphics, vertices, indices, vb, ib);
 }
 
+// スポットライト表示用のワイヤーフレーム円錐（頂点が原点、+Z方向へ
+// 半径1・長さ1で開く。線リスト用）。
+bool CreateWireConeMesh(Graphics::GraphicsDevice& graphics,
+                        Graphics::VertexBuffer& vb, Graphics::IndexBuffer& ib) {
+    constexpr int kSegments = 24;
+    constexpr float kPi = 3.14159265f;
+    std::vector<Vertex> vertices;
+    std::vector<std::uint32_t> indices;
+    vertices.push_back({{0.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f}, {0.0f, 0.0f}, kWhite});
+    const auto addCircle = [&vertices, &indices](float z, float radius) {
+        const std::uint32_t base = static_cast<std::uint32_t>(vertices.size());
+        for (int i = 0; i < kSegments; ++i) {
+            const float angle = 2.0f * kPi * static_cast<float>(i) / kSegments;
+            vertices.push_back({{radius * std::cos(angle), radius * std::sin(angle), z},
+                                {0.0f, 1.0f, 0.0f},
+                                {0.0f, 0.0f},
+                                kWhite});
+        }
+        for (int i = 0; i < kSegments; ++i) {
+            indices.push_back(base + static_cast<std::uint32_t>(i));
+            indices.push_back(base + static_cast<std::uint32_t>((i + 1) % kSegments));
+        }
+        return base;
+    };
+    const std::uint32_t midBase = addCircle(0.5f, 0.5f);
+    const std::uint32_t baseBase = addCircle(1.0f, 1.0f);
+    for (int i = 0; i < kSegments; i += 3) {
+        indices.push_back(0);
+        indices.push_back(midBase + static_cast<std::uint32_t>(i));
+        indices.push_back(midBase + static_cast<std::uint32_t>(i));
+        indices.push_back(baseBase + static_cast<std::uint32_t>(i));
+    }
+    return CreateMesh(graphics, vertices, indices, vb, ib);
+}
+
 // 地面グリッド（±10、1間隔の線）。
 bool CreateGridMesh(Graphics::GraphicsDevice& graphics,
                     Graphics::VertexBuffer& vb, Graphics::IndexBuffer& ib) {
@@ -1244,6 +1496,23 @@ bool SceneRenderer::Initialize(Graphics::GraphicsDevice& graphics) {
     if (!CreateWireSphereMesh(graphics, m_wireSphereMesh.vertexBuffer,
                               m_wireSphereMesh.indexBuffer)) {
         return false;
+    }
+    if (!CreateWireConeMesh(graphics, m_wireConeMesh.vertexBuffer,
+                            m_wireConeMesh.indexBuffer)) {
+        return false;
+    }
+    // マルチライト用バッファ。作成に失敗しても主方向性ライトの従来描画は
+    // 続けられるため、初期化失敗にはしない（クラスタ評価だけ無効になる）。
+    m_lightBuffersReady =
+        m_localLightBuffer.CreateDynamic(device, sizeof(GpuLocalLight), kMaxLocalLights) &&
+        m_directionalLightBuffer.CreateDynamic(device, sizeof(GpuDirectionalLight),
+                                               kMaxDirectionalLights) &&
+        m_shadowLightBuffer.CreateDynamic(device, sizeof(GpuShadowLight),
+                                          kMaxSpotShadows + kMaxPointShadows) &&
+        m_clusterRangeBuffer.CreateDynamic(device, sizeof(GpuClusterRange), 65536) &&
+        m_clusterIndexBuffer.CreateDynamic(device, sizeof(std::uint32_t), 262144);
+    if (!m_lightBuffersReady) {
+        Core::LogWarning("Light buffers creation failed; clustered lighting disabled");
     }
     if (!CreateGridMesh(graphics, m_gridMesh.vertexBuffer, m_gridMesh.indexBuffer)) {
         return false;
@@ -1715,16 +1984,153 @@ bool SceneRenderer::EnsureShadowMap(std::uint32_t mapSize) {
     return true;
 }
 
-void SceneRenderer::DrawShadowMesh(RenderItem& item, const ShadowCamera& shadowCamera) {
+bool SceneRenderer::EnsureSpotShadowMaps(std::uint32_t mapSize) {
+    mapSize = std::clamp(NormalizeShadowMapSize(static_cast<int>(mapSize)), 1024u,
+                         kMaxSpotShadowMapSize);
+    if (m_spotShadowTexture && m_spotShadowMapSize == mapSize) {
+        return true;
+    }
+    if (m_spotShadowFailedSize == mapSize) {
+        return false;
+    }
+    ID3D11Device* device = m_graphics->GetDevice();
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = mapSize;
+    desc.Height = mapSize;
+    desc.MipLevels = 1;
+    desc.ArraySize = kMaxSpotShadows;
+    desc.Format = DXGI_FORMAT_R32_TYPELESS;
+    desc.SampleDesc.Count = 1;
+    desc.SampleDesc.Quality = 0;
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.BindFlags = D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
+    if (FAILED(device->CreateTexture2D(&desc, nullptr, &texture))) {
+        Core::LogError("CreateTexture2D (spot shadow maps) failed");
+        m_spotShadowFailedSize = mapSize;
+        return false;
+    }
+    std::vector<Microsoft::WRL::ComPtr<ID3D11DepthStencilView>> depthViews;
+    for (std::uint32_t i = 0; i < kMaxSpotShadows; ++i) {
+        D3D11_DEPTH_STENCIL_VIEW_DESC depthViewDesc{};
+        depthViewDesc.Format = DXGI_FORMAT_D32_FLOAT;
+        depthViewDesc.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2DARRAY;
+        depthViewDesc.Texture2DArray.FirstArraySlice = i;
+        depthViewDesc.Texture2DArray.ArraySize = 1;
+        Microsoft::WRL::ComPtr<ID3D11DepthStencilView> depthView;
+        if (FAILED(device->CreateDepthStencilView(texture.Get(), &depthViewDesc,
+                                                  &depthView))) {
+            Core::LogError("CreateDepthStencilView (spot shadow maps) failed");
+            m_spotShadowFailedSize = mapSize;
+            return false;
+        }
+        depthViews.push_back(depthView);
+    }
+    D3D11_SHADER_RESOURCE_VIEW_DESC resourceViewDesc{};
+    resourceViewDesc.Format = DXGI_FORMAT_R32_FLOAT;
+    resourceViewDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
+    resourceViewDesc.Texture2DArray.MostDetailedMip = 0;
+    resourceViewDesc.Texture2DArray.MipLevels = 1;
+    resourceViewDesc.Texture2DArray.FirstArraySlice = 0;
+    resourceViewDesc.Texture2DArray.ArraySize = kMaxSpotShadows;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> resourceView;
+    if (FAILED(device->CreateShaderResourceView(texture.Get(), &resourceViewDesc,
+                                                &resourceView))) {
+        Core::LogError("CreateShaderResourceView (spot shadow maps) failed");
+        m_spotShadowFailedSize = mapSize;
+        return false;
+    }
+    m_spotShadowTexture = texture;
+    m_spotShadowView = resourceView;
+    m_spotShadowDepthViews = std::move(depthViews);
+    m_spotShadowMapSize = mapSize;
+    m_spotShadowFailedSize = 0;
+    Core::LogInfo("Spot shadow maps created: " + std::to_string(mapSize) + "x" +
+                  std::to_string(mapSize) + " x" + std::to_string(kMaxSpotShadows));
+    return true;
+}
+
+bool SceneRenderer::EnsurePointShadowMaps(std::uint32_t mapSize) {
+    mapSize = std::clamp(NormalizeShadowMapSize(static_cast<int>(mapSize)), 512u,
+                         kMaxPointShadowMapSize);
+    if (m_pointShadowTexture && m_pointShadowMapSize == mapSize) {
+        return true;
+    }
+    if (m_pointShadowFailedSize == mapSize) {
+        return false;
+    }
+    ID3D11Device* device = m_graphics->GetDevice();
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = mapSize;
+    desc.Height = mapSize;
+    desc.MipLevels = 1;
+    desc.ArraySize = kMaxPointShadows * 6;
+    desc.Format = DXGI_FORMAT_R32_TYPELESS;
+    desc.SampleDesc.Count = 1;
+    desc.SampleDesc.Quality = 0;
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.BindFlags = D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE;
+    desc.MiscFlags = D3D11_RESOURCE_MISC_TEXTURECUBE;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
+    if (FAILED(device->CreateTexture2D(&desc, nullptr, &texture))) {
+        Core::LogError("CreateTexture2D (point shadow maps) failed");
+        m_pointShadowFailedSize = mapSize;
+        return false;
+    }
+    std::vector<Microsoft::WRL::ComPtr<ID3D11DepthStencilView>> depthViews;
+    for (std::uint32_t i = 0; i < kMaxPointShadows * 6; ++i) {
+        D3D11_DEPTH_STENCIL_VIEW_DESC depthViewDesc{};
+        depthViewDesc.Format = DXGI_FORMAT_D32_FLOAT;
+        depthViewDesc.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2DARRAY;
+        depthViewDesc.Texture2DArray.FirstArraySlice = i;
+        depthViewDesc.Texture2DArray.ArraySize = 1;
+        Microsoft::WRL::ComPtr<ID3D11DepthStencilView> depthView;
+        if (FAILED(device->CreateDepthStencilView(texture.Get(), &depthViewDesc,
+                                                  &depthView))) {
+            Core::LogError("CreateDepthStencilView (point shadow maps) failed");
+            m_pointShadowFailedSize = mapSize;
+            return false;
+        }
+        depthViews.push_back(depthView);
+    }
+    D3D11_SHADER_RESOURCE_VIEW_DESC resourceViewDesc{};
+    resourceViewDesc.Format = DXGI_FORMAT_R32_FLOAT;
+    resourceViewDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURECUBEARRAY;
+    resourceViewDesc.TextureCubeArray.MostDetailedMip = 0;
+    resourceViewDesc.TextureCubeArray.MipLevels = 1;
+    resourceViewDesc.TextureCubeArray.First2DArrayFace = 0;
+    resourceViewDesc.TextureCubeArray.NumCubes = kMaxPointShadows;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> resourceView;
+    if (FAILED(device->CreateShaderResourceView(texture.Get(), &resourceViewDesc,
+                                                &resourceView))) {
+        Core::LogError("CreateShaderResourceView (point shadow maps) failed");
+        m_pointShadowFailedSize = mapSize;
+        return false;
+    }
+    m_pointShadowTexture = texture;
+    m_pointShadowView = resourceView;
+    m_pointShadowDepthViews = std::move(depthViews);
+    m_pointShadowMapSize = mapSize;
+    m_pointShadowFailedSize = 0;
+    Core::LogInfo("Point shadow maps created: " + std::to_string(mapSize) + "x" +
+                  std::to_string(mapSize) + " x" +
+                  std::to_string(kMaxPointShadows * 6));
+    return true;
+}
+
+void SceneRenderer::DrawShadowMesh(RenderItem& item, const ShadowPassParams& params) {
     ID3D11DeviceContext* context = m_graphics->GetContext();
     Mesh& mesh = *item.mesh;
 
     SceneConstants constants;
     constants.world = item.world;
-    constants.view = shadowCamera.view;
-    constants.projection = shadowCamera.projection;
-    constants.shadowViewProjection = shadowCamera.viewProjection;
-    constants.mvp = Core::Mat4Multiply(item.world, shadowCamera.viewProjection);
+    constants.view = params.view;
+    constants.projection = params.projection;
+    constants.shadowViewProjection = params.viewProjection;
+    constants.mvp = Core::Mat4Multiply(item.world, params.viewProjection);
+    constants.shadowDepthParams = {params.depthMode, params.range, 0.0f, 0.0f};
+    constants.shadowLightPosition = {params.lightPosition.x, params.lightPosition.y,
+                                     params.lightPosition.z, 0.0f};
     constants.tint = {1.0f, 1.0f, 1.0f, 1.0f};
     constants.lightDirection = {0.0f, 0.0f, 0.0f, 0.0f};
     constants.lightColor = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -1771,8 +2177,8 @@ void SceneRenderer::DrawShadowMesh(RenderItem& item, const ShadowCamera& shadowC
     CountDrawCall(DrawCallKind::Shadow);
 }
 
-void SceneRenderer::DrawShadowMap(std::vector<RenderItem>& items,
-                                  const ShadowCamera& shadowCamera) {
+void SceneRenderer::DrawShadowPass(std::vector<RenderItem>& items,
+                                   const ShadowPassParams& params) {
     ID3D11DeviceContext* context = m_graphics->GetContext();
 
     // 現在の出力先（バックバッファ／エディタのViewportターゲット）を退避する。
@@ -1785,17 +2191,18 @@ void SceneRenderer::DrawShadowMap(std::vector<RenderItem>& items,
     context->RSGetViewports(&savedViewportCount, &savedViewport);
 
     // シャドウマップをSRVとして使っている間はDSVにできないため、先に外す。
-    ID3D11ShaderResourceView* nullView = nullptr;
-    context->PSSetShaderResources(5, 1, &nullView);
+    ID3D11ShaderResourceView* nullViews[3] = {nullptr, nullptr, nullptr};
+    context->PSSetShaderResources(5, 1, &nullViews[0]);
+    context->PSSetShaderResources(17, 2, &nullViews[1]);
 
-    context->OMSetRenderTargets(0, nullptr, m_shadowDepthView.Get());
+    context->OMSetRenderTargets(0, nullptr, params.depthView);
     D3D11_VIEWPORT viewport{};
-    viewport.Width = static_cast<float>(shadowCamera.mapSize);
-    viewport.Height = static_cast<float>(shadowCamera.mapSize);
+    viewport.Width = static_cast<float>(params.mapSize);
+    viewport.Height = static_cast<float>(params.mapSize);
     viewport.MinDepth = 0.0f;
     viewport.MaxDepth = 1.0f;
     context->RSSetViewports(1, &viewport);
-    context->ClearDepthStencilView(m_shadowDepthView.Get(), D3D11_CLEAR_DEPTH, 1.0f, 0);
+    context->ClearDepthStencilView(params.depthView, D3D11_CLEAR_DEPTH, 1.0f, 0);
     context->OMSetDepthStencilState(nullptr, 0);
     context->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
     context->RSSetState(m_shadowRasterizerState.Get());
@@ -1808,7 +2215,7 @@ void SceneRenderer::DrawShadowMap(std::vector<RenderItem>& items,
     context->PSSetSamplers(0, 1, m_samplerState.GetAddressOf());
 
     for (RenderItem& item : items) {
-        DrawShadowMesh(item, shadowCamera);
+        DrawShadowMesh(item, params);
     }
 
     // 出力先とビューポートを元へ戻す（後続の本体描画で状態は設定し直される）。
@@ -1822,6 +2229,421 @@ void SceneRenderer::DrawShadowMap(std::vector<RenderItem>& items,
         context->RSSetViewports(1, &savedViewport);
     }
     context->RSSetState(m_defaultRasterizerState.Get());
+}
+
+bool SceneRenderer::EnsureStructuredCapacity(Graphics::StructuredBuffer& buffer,
+                                             std::uint32_t slot, std::uint32_t stride,
+                                             std::uint32_t needed) {
+    if (needed == 0) {
+        needed = 1;
+    }
+    if (buffer.GetCapacity() >= needed) {
+        return true;
+    }
+    ID3D11DeviceContext* context = m_graphics->GetContext();
+    // 作り直す前にバインドを外す（古いビューが残らないようにする）。
+    ID3D11ShaderResourceView* nullView = nullptr;
+    context->PSSetShaderResources(slot, 1, &nullView);
+    const std::uint32_t capacity =
+        std::max(needed, buffer.GetCapacity() > 0 ? buffer.GetCapacity() * 2 : needed);
+    return buffer.CreateDynamic(m_graphics->GetDevice(), stride, capacity);
+}
+
+void SceneRenderer::BindLightingBuffers(ID3D11DeviceContext* context) {
+    if (!m_lightBuffersReady) {
+        return;
+    }
+    m_localLightBuffer.BindPixelShader(context, 14);
+    m_clusterRangeBuffer.BindPixelShader(context, 15);
+    m_clusterIndexBuffer.BindPixelShader(context, 16);
+    ID3D11ShaderResourceView* spotView =
+        m_spotShadowView ? m_spotShadowView.Get() : nullptr;
+    context->PSSetShaderResources(17, 1, &spotView);
+    ID3D11ShaderResourceView* pointView =
+        m_pointShadowView ? m_pointShadowView.Get() : nullptr;
+    context->PSSetShaderResources(18, 1, &pointView);
+    m_shadowLightBuffer.BindPixelShader(context, 19);
+    m_directionalLightBuffer.BindPixelShader(context, 20);
+}
+
+void SceneRenderer::PrepareLights(const Scene& scene, const Core::Mat4& view,
+                                  const Core::Mat4& projection,
+                                  std::uint32_t viewportWidth,
+                                  std::uint32_t viewportHeight) {
+    ID3D11DeviceContext* context = m_graphics->GetContext();
+    m_preparedLights = PreparedLights{};
+    m_lightFrameStats = LightFrameStats{};
+    m_clustersReady = false;
+    m_primaryHasShadow = false;
+    m_clusterParams = {0.0f, 0.0f, 0.0f, 0.0f};
+    m_clusterDepthParams = {0.0f, 0.0f, 0.0f, 0.0f};
+    m_directionalParams = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    // カメラ位置（優先順位の距離計算用）。
+    const Core::Mat4 inverseView = Core::Mat4Inverse(view);
+    const Core::Vec3 cameraPosition{inverseView.m[3][0], inverseView.m[3][1],
+                                    inverseView.m[3][2]};
+    m_cameraPosition = cameraPosition;
+
+    struct GatheredLight {
+        const Entity* entity = nullptr;
+        LightComponent light; // 丸め済み
+        Core::Vec3 position{};
+        Core::Vec3 forward{0.0f, 0.0f, 1.0f}; // 光の進行方向
+    };
+    std::vector<GatheredLight> directionals;
+    std::vector<GatheredLight> locals;
+    std::vector<ShadowCandidate> shadowCandidates;
+    for (const Entity& entity : scene.GetEntities()) {
+        if (!entity.light) {
+            continue;
+        }
+        GatheredLight gathered;
+        gathered.entity = &entity;
+        gathered.light = SanitizeLightComponent(*entity.light);
+        const Core::Mat4 world = WorldMatrixOf(scene, entity);
+        gathered.position = {world.m[3][0], world.m[3][1], world.m[3][2]};
+        Core::Vec3 forward =
+            Core::Mat4TransformDirection(world, {0.0f, 0.0f, 1.0f}).Normalized();
+        if (forward.Length() <= 0.0f) {
+            forward = {0.0f, 0.0f, 1.0f};
+        }
+        gathered.forward = forward;
+        shadowCandidates.push_back(ShadowCandidate{entity.id, gathered.light.type,
+                                                   gathered.light.castShadow,
+                                                   gathered.light.shadowStrength,
+                                                   LightImportance(gathered.light)});
+        if (gathered.light.type == LightType::Directional) {
+            directionals.push_back(gathered);
+        } else {
+            locals.push_back(gathered);
+        }
+    }
+    const auto byEntityId = [](const GatheredLight& a, const GatheredLight& b) {
+        return a.entity->id < b.entity->id;
+    };
+    std::sort(directionals.begin(), directionals.end(), byEntityId);
+    m_lightFrameStats.totalLights =
+        static_cast<std::uint32_t>(directionals.size() + locals.size());
+    m_lightFrameStats.directionalLights = static_cast<std::uint32_t>(directionals.size());
+
+    // 方向性ライトの上限（主方向性ライトを含む）。ID順で先頭を残す。
+    std::uint32_t droppedDirectionals = 0;
+    if (directionals.size() > kMaxDirectionalLights) {
+        droppedDirectionals =
+            static_cast<std::uint32_t>(directionals.size()) - kMaxDirectionalLights;
+        directionals.resize(kMaxDirectionalLights);
+    }
+    m_lightFrameStats.droppedDirectionalLights = droppedDirectionals;
+
+    // 主方向性ライト（最小ID）。無い場合は従来の既定光で照らす。
+    const GatheredLight* primary = directionals.empty() ? nullptr : &directionals[0];
+    if (primary != nullptr) {
+        m_preparedLights.hasPrimaryDirectional = true;
+        m_preparedLights.primaryDirectionalId = primary->entity->id;
+        m_lightDirection = {-primary->forward.x, -primary->forward.y, -primary->forward.z,
+                            primary->light.intensity};
+        m_lightColor = primary->light.color;
+        m_ambientStrength = primary->light.ambientStrength;
+    } else {
+        m_lightDirection = {0.4f, 0.8f, -0.3f, 1.0f};
+        m_lightColor = kWhite;
+        // 方向性ライトが無い場合、環境光の強さは最初のライトから取る。
+        const Entity* anyLight = scene.FindLight();
+        m_ambientStrength =
+            anyLight != nullptr
+                ? SanitizeLightComponent(*anyLight->light).ambientStrength
+                : 1.0f;
+    }
+
+    // 影の選択（方向性1灯＋スポット4灯＋ポイント4灯）。
+    ShadowSelection shadowSelection = SelectShadowLights(shadowCandidates);
+    m_lightFrameStats.droppedShadowLights = shadowSelection.droppedCount;
+    m_lightFrameStats.shadowStatusByEntity = shadowSelection.statusByEntity;
+    if (shadowSelection.hasDirectional) {
+        for (const GatheredLight& dir : directionals) {
+            if (dir.entity->id == shadowSelection.directionalEntityId) {
+                m_preparedLights.hasShadowDirectional = true;
+                m_preparedLights.shadowDirectionalId = dir.entity->id;
+                m_preparedLights.shadowDirectionalToLight = dir.forward * -1.0f;
+                m_preparedLights.shadowDirectionalStrength = dir.light.shadowStrength;
+                m_preparedLights.shadowDirectionalMapSize =
+                    NormalizeShadowMapSize(dir.light.shadowMapSize);
+                m_preparedLights.shadowDirectionalDistance = dir.light.shadowDistance;
+                break;
+            }
+        }
+        // 上限で落とした方向性ライトの中に影選択が含まれていた場合は無効化する。
+        if (!m_preparedLights.hasShadowDirectional) {
+            m_lightFrameStats.shadowStatusByEntity[shadowSelection.directionalEntityId] =
+                ShadowLightStatus::OverCap;
+            ++m_lightFrameStats.droppedShadowLights;
+        }
+    }
+
+    // 局所ライトの選択（優先順位の高い順に上限まで）。
+    std::vector<ClusterLightInput> clusterInputs;
+    clusterInputs.reserve(locals.size());
+    for (const GatheredLight& local : locals) {
+        const float distance = (local.position - cameraPosition).Length();
+        clusterInputs.push_back(ClusterLightInput{
+            local.entity->id, local.light.type, local.position, local.forward,
+            local.light.range, LocalLightPriority(local.light, distance)});
+    }
+    const LocalLightSelection localSelection = SelectLocalLights(clusterInputs);
+    m_lightFrameStats.localLights =
+        static_cast<std::uint32_t>(localSelection.selectedIndices.size());
+    m_lightFrameStats.droppedLocalLights = localSelection.droppedCount;
+    {
+        std::unordered_set<std::uint32_t> selectedIds;
+        for (std::uint32_t index : localSelection.selectedIndices) {
+            selectedIds.insert(locals[index].entity->id);
+        }
+        for (const GatheredLight& local : locals) {
+            if (selectedIds.count(local.entity->id) == 0) {
+                m_lightFrameStats.droppedLocalLightIds.insert(local.entity->id);
+            }
+        }
+    }
+    // 選択済みライト（優先順位順）と対応する入力を作る。
+    std::vector<const GatheredLight*> selectedLocals;
+    std::vector<ClusterLightInput> selectedInputs;
+    for (std::uint32_t index : localSelection.selectedIndices) {
+        selectedLocals.push_back(&locals[index]);
+        selectedInputs.push_back(clusterInputs[index]);
+    }
+
+    // 影テクスチャの用意。失敗した種類は影なしとして扱う。
+    bool spotShadowsReady = false;
+    bool pointShadowsReady = false;
+    if (!shadowSelection.spotIndexByEntity.empty()) {
+        std::uint32_t desiredSize = 1024;
+        for (const GatheredLight& local : locals) {
+            if (shadowSelection.spotIndexByEntity.count(local.entity->id) > 0) {
+                desiredSize = std::max(
+                    desiredSize, NormalizeShadowMapSize(local.light.shadowMapSize));
+            }
+        }
+        spotShadowsReady = EnsureSpotShadowMaps(desiredSize);
+        if (!spotShadowsReady) {
+            for (const auto& [entityId, index] : shadowSelection.spotIndexByEntity) {
+                (void)index;
+                m_lightFrameStats.shadowStatusByEntity[entityId] =
+                    ShadowLightStatus::ResourceFailed;
+            }
+        }
+    }
+    if (!shadowSelection.pointIndexByEntity.empty()) {
+        std::uint32_t desiredSize = 512;
+        for (const GatheredLight& local : locals) {
+            if (shadowSelection.pointIndexByEntity.count(local.entity->id) > 0) {
+                desiredSize = std::max(
+                    desiredSize, NormalizeShadowMapSize(local.light.shadowMapSize));
+            }
+        }
+        pointShadowsReady = EnsurePointShadowMaps(desiredSize);
+        if (!pointShadowsReady) {
+            for (const auto& [entityId, index] : shadowSelection.pointIndexByEntity) {
+                (void)index;
+                m_lightFrameStats.shadowStatusByEntity[entityId] =
+                    ShadowLightStatus::ResourceFailed;
+            }
+        }
+    }
+
+    // GPU用データを作る。影データはスポット→ポイントの順に並べる。
+    std::vector<GpuShadowLight> gpuShadows;
+    std::map<std::uint32_t, std::int32_t> shadowIndexByEntity;
+    if (spotShadowsReady) {
+        std::vector<const GatheredLight*> spotsByIndex(kMaxSpotShadows, nullptr);
+        for (const GatheredLight& local : locals) {
+            const auto it = shadowSelection.spotIndexByEntity.find(local.entity->id);
+            if (it != shadowSelection.spotIndexByEntity.end()) {
+                spotsByIndex[it->second] = &local;
+            }
+        }
+        for (std::uint32_t i = 0; i < kMaxSpotShadows; ++i) {
+            const GatheredLight* spot = spotsByIndex[i];
+            if (spot == nullptr) {
+                continue;
+            }
+            const SpotShadowCamera camera = ComputeSpotShadowCamera(
+                spot->position, spot->forward, spot->light.spotOuterAngle,
+                spot->light.range, m_spotShadowMapSize);
+            m_preparedLights.spotCameras.push_back(camera);
+            GpuShadowLight gpu{};
+            gpu.viewProjection = camera.viewProjection;
+            gpu.params = {spot->light.shadowStrength,
+                          1.0f / static_cast<float>(m_spotShadowMapSize), 0.0005f,
+                          camera.texelWorldSize};
+            gpu.positionRange = {spot->position.x, spot->position.y, spot->position.z,
+                                 spot->light.range};
+            gpu.kindIndex = {0.0f, static_cast<float>(i),
+                             static_cast<float>(m_spotShadowMapSize), 0.0f};
+            shadowIndexByEntity[spot->entity->id] =
+                static_cast<std::int32_t>(gpuShadows.size());
+            gpuShadows.push_back(gpu);
+        }
+        m_lightFrameStats.spotShadowCount =
+            static_cast<std::uint32_t>(m_preparedLights.spotCameras.size());
+    }
+    if (pointShadowsReady) {
+        std::vector<const GatheredLight*> pointsByIndex(kMaxPointShadows, nullptr);
+        for (const GatheredLight& local : locals) {
+            const auto it = shadowSelection.pointIndexByEntity.find(local.entity->id);
+            if (it != shadowSelection.pointIndexByEntity.end()) {
+                pointsByIndex[it->second] = &local;
+            }
+        }
+        for (std::uint32_t i = 0; i < kMaxPointShadows; ++i) {
+            const GatheredLight* point = pointsByIndex[i];
+            if (point == nullptr) {
+                continue;
+            }
+            PreparedLights::PointShadowEntry entry;
+            entry.position = point->position;
+            entry.range = point->light.range;
+            entry.mapSize = m_pointShadowMapSize;
+            m_preparedLights.pointEntries.push_back(entry);
+            GpuShadowLight gpu{};
+            gpu.viewProjection = Core::Mat4Identity(); // ポイント影では使わない
+            gpu.params = {point->light.shadowStrength,
+                          1.0f / static_cast<float>(m_pointShadowMapSize), 0.002f,
+                          2.0f * point->light.range /
+                              static_cast<float>(m_pointShadowMapSize)};
+            gpu.positionRange = {point->position.x, point->position.y,
+                                 point->position.z, point->light.range};
+            gpu.kindIndex = {1.0f, static_cast<float>(i),
+                             static_cast<float>(m_pointShadowMapSize), 0.0f};
+            shadowIndexByEntity[point->entity->id] =
+                static_cast<std::int32_t>(gpuShadows.size());
+            gpuShadows.push_back(gpu);
+        }
+        m_lightFrameStats.pointShadowCount =
+            static_cast<std::uint32_t>(m_preparedLights.pointEntries.size());
+    }
+    m_lightFrameStats.directionalShadowCount =
+        m_preparedLights.hasShadowDirectional ? 1u : 0u;
+
+    std::vector<GpuLocalLight> gpuLocals;
+    gpuLocals.reserve(selectedLocals.size());
+    constexpr float kDegToRad = 3.14159265f / 180.0f;
+    for (const GatheredLight* local : selectedLocals) {
+        GpuLocalLight gpu{};
+        gpu.positionRange = {local->position.x, local->position.y, local->position.z,
+                             local->light.range};
+        const Core::Vec3 linear = SrgbToLinearVec3(
+            {local->light.color.r, local->light.color.g, local->light.color.b});
+        gpu.colorType = {linear.x * local->light.intensity,
+                         linear.y * local->light.intensity,
+                         linear.z * local->light.intensity,
+                         local->light.type == LightType::Spot ? 2.0f : 1.0f};
+        gpu.directionCosOuter = {local->forward.x, local->forward.y, local->forward.z,
+                                 std::cos(local->light.spotOuterAngle * kDegToRad)};
+        const auto shadowIt = shadowIndexByEntity.find(local->entity->id);
+        gpu.spotShadow = {std::cos(local->light.spotInnerAngle * kDegToRad),
+                          shadowIt != shadowIndexByEntity.end()
+                              ? static_cast<float>(shadowIt->second)
+                              : -1.0f,
+                          0.0f, 0.0f};
+        gpuLocals.push_back(gpu);
+    }
+    std::vector<GpuDirectionalLight> gpuDirectionals;
+    for (std::size_t i = 1; i < directionals.size(); ++i) {
+        const GatheredLight& dir = directionals[i];
+        GpuDirectionalLight gpu{};
+        gpu.directionIntensity = {-dir.forward.x, -dir.forward.y, -dir.forward.z,
+                                  dir.light.intensity};
+        gpu.colorShadow = {dir.light.color.r, dir.light.color.g, dir.light.color.b,
+                           (m_preparedLights.hasShadowDirectional &&
+                            dir.entity->id == m_preparedLights.shadowDirectionalId)
+                               ? 1.0f
+                               : 0.0f};
+        gpuDirectionals.push_back(gpu);
+    }
+
+    // クラスタ割り当てを作る。
+    const ClusterBuildResult clusters =
+        BuildClusters(selectedInputs, view, projection, viewportWidth, viewportHeight);
+    m_lightFrameStats.clusterCount = clusters.stats.clusterCount;
+    m_lightFrameStats.activeClusters = clusters.stats.activeClusters;
+    m_lightFrameStats.maxLightsPerCluster = clusters.stats.maxLightsPerCluster;
+    m_lightFrameStats.clusterAssignments = clusters.stats.totalAssignments;
+    m_lightFrameStats.truncatedClusterAssignments = clusters.stats.truncatedAssignments;
+
+    // 上限で落としたライトがある場合は、内容が変わったときだけログへ出す。
+    const std::uint64_t dropSignature =
+        (static_cast<std::uint64_t>(m_lightFrameStats.droppedLocalLights) << 32) |
+        (static_cast<std::uint64_t>(m_lightFrameStats.droppedDirectionalLights) << 16) |
+        m_lightFrameStats.droppedShadowLights;
+    if (dropSignature != m_lastLightDropSignature) {
+        m_lastLightDropSignature = dropSignature;
+        if (m_lightFrameStats.droppedLocalLights > 0 ||
+            m_lightFrameStats.droppedDirectionalLights > 0 ||
+            m_lightFrameStats.droppedShadowLights > 0) {
+            Core::LogWarning(
+                "Light limits reached: dropped local=" +
+                std::to_string(m_lightFrameStats.droppedLocalLights) +
+                " directional=" +
+                std::to_string(m_lightFrameStats.droppedDirectionalLights) +
+                " shadow=" + std::to_string(m_lightFrameStats.droppedShadowLights));
+        }
+    }
+
+    if (!m_lightBuffersReady) {
+        return;
+    }
+    // GPUバッファへ送る。容量が足りなければ作り直す。
+    const bool rangesReady = EnsureStructuredCapacity(
+        m_clusterRangeBuffer, 15, sizeof(GpuClusterRange),
+        static_cast<std::uint32_t>(clusters.ranges.size()));
+    const bool indicesReady = EnsureStructuredCapacity(
+        m_clusterIndexBuffer, 16, sizeof(std::uint32_t),
+        static_cast<std::uint32_t>(clusters.lightIndices.size()));
+    if (!rangesReady || !indicesReady) {
+        Core::LogWarning("Cluster buffer creation failed; clustered lighting disabled");
+        return;
+    }
+    if (!gpuLocals.empty()) {
+        m_localLightBuffer.Update(context, gpuLocals.data(),
+                                  static_cast<std::uint32_t>(gpuLocals.size()));
+    }
+    if (!gpuDirectionals.empty()) {
+        m_directionalLightBuffer.Update(
+            context, gpuDirectionals.data(),
+            static_cast<std::uint32_t>(gpuDirectionals.size()));
+    }
+    if (!gpuShadows.empty()) {
+        m_shadowLightBuffer.Update(context, gpuShadows.data(),
+                                   static_cast<std::uint32_t>(gpuShadows.size()));
+    }
+    std::vector<GpuClusterRange> gpuRanges;
+    gpuRanges.reserve(clusters.ranges.size());
+    for (const ClusterRange& range : clusters.ranges) {
+        gpuRanges.push_back(GpuClusterRange{range.offset, range.count});
+    }
+    if (!gpuRanges.empty()) {
+        m_clusterRangeBuffer.Update(context, gpuRanges.data(),
+                                    static_cast<std::uint32_t>(gpuRanges.size()));
+    }
+    if (!clusters.lightIndices.empty()) {
+        m_clusterIndexBuffer.Update(
+            context, clusters.lightIndices.data(),
+            static_cast<std::uint32_t>(clusters.lightIndices.size()));
+    }
+    m_clustersReady = true;
+    m_clusterParams = {static_cast<float>(clusters.tilesX),
+                       static_cast<float>(clusters.tilesY),
+                       static_cast<float>(clusters.slices),
+                       clusters.orthographic ? 1.0f : 0.0f};
+    const float logScale = clusters.orthographic
+                               ? 0.0f
+                               : static_cast<float>(clusters.slices) /
+                                     std::log(clusters.farZ / clusters.nearZ);
+    const float logBias = clusters.orthographic ? 0.0f : -std::log(clusters.nearZ) * logScale;
+    m_clusterDepthParams = {clusters.nearZ, clusters.farZ, logScale, logBias};
+    m_directionalParams = {0.0f, static_cast<float>(gpuDirectionals.size()),
+                           static_cast<float>(gpuLocals.size()), 1.0f};
 }
 
 void SceneRenderer::DrawSelectionOutline(const std::vector<RenderItem*>& items,
@@ -1968,6 +2790,17 @@ void SceneRenderer::DrawMesh(Mesh& mesh, const Core::Mat4& world, const Core::Ma
     constants.lightDirection = m_lightDirection;
     constants.lightColor = m_lightColor;
     constants.shadowParams = receiveShadow ? m_shadowParams : Core::Color{0.0f, 0.0f, 0.0f, 0.0f};
+    // マルチライト定数。グリッドや枠などのエディタ表示（receiveShadow=false）は
+    // 主方向性ライトだけの従来の明るさに保ち、追加ライトの影響を受けない。
+    constants.clusterParams = m_clusterParams;
+    constants.clusterDepthParams = m_clusterDepthParams;
+    constants.directionalParams = {
+        (receiveShadow && m_primaryHasShadow) ? 1.0f : 0.0f,
+        receiveShadow ? m_directionalParams.g : 0.0f,
+        receiveShadow ? m_directionalParams.b : 0.0f,
+        (receiveShadow && m_clustersReady) ? 1.0f : 0.0f};
+    constants.shadowDepthParams = {0.0f, 0.0f, 0.0f, 0.0f};
+    constants.shadowLightPosition = {0.0f, 0.0f, 0.0f, 0.0f};
     constants.cameraPosition = {m_cameraPosition.x, m_cameraPosition.y, m_cameraPosition.z, 0.0f};
     // z（AOの強さ）はマテリアル解決で描画ごとに設定する。
     constants.ambientParams = {m_ambientStrength, 0.35f, 1.0f, 0.0f};
@@ -2514,6 +3347,7 @@ void SceneRenderer::DrawSky(const Scene& scene, const Core::Mat4& viewProjection
         context->PSSetShaderResources(5, 1, &shadowView);
         context->PSSetSamplers(1, 1, m_shadowSampler.GetAddressOf());
     }
+    BindLightingBuffers(context);
     {
         // 環境マップ（IBL用）をバインドする。無効時はSRVを外し、
         // シェーダ側の分岐で従来の半球環境光になる。
@@ -3193,29 +4027,23 @@ void SceneRenderer::Render(const Scene& scene, const Core::Mat4& view,
     m_currentView = view;
     m_currentProjection = projection;
 
-    // ライト: 影を有効にした最初のライトを優先し、その前方を光の進行方向とする。
-    // ライティング自体もそのライトで行い、影の向きと光の向きを一致させる。
-    const Entity* shadowLight = scene.FindShadowLight();
-    const Entity* light = shadowLight ? shadowLight : scene.FindLight();
-    if (light) {
-        const Core::Mat4 world = WorldMatrixOf(scene, *light);
-        Core::Vec3 forward =
-            Core::Mat4TransformDirection(world, {0.0f, 0.0f, 1.0f}).Normalized();
-        if (forward.Length() <= 0.0f) {
-            forward = {0.0f, 0.0f, 1.0f};
-        }
-        m_lightDirection = {-forward.x, -forward.y, -forward.z, light->light->intensity};
-        m_lightColor = light->light->color;
-        m_ambientStrength = light->light->ambientStrength;
-    } else {
-        m_lightDirection = {0.4f, 0.8f, -0.3f, 1.0f};
-        m_lightColor = kWhite;
-        m_ambientStrength = 1.0f;
-    }
+    // ライト: 全ライトを集め、Forward+ のクラスタ割り当てと影選択を行う。
+    // 主方向性ライト（最小ID）が全体光と太陽の向きを決める。
     {
-        // 鏡面反射の視線方向に使うカメラ位置をビュー行列から求める。
-        const Core::Mat4 inverseView = Core::Mat4Inverse(view);
-        m_cameraPosition = {inverseView.m[3][0], inverseView.m[3][1], inverseView.m[3][2]};
+        D3D11_VIEWPORT lightViewport{};
+        UINT lightViewportCount = 1;
+        context->RSGetViewports(&lightViewportCount, &lightViewport);
+        const std::uint32_t lightViewportWidth =
+            lightViewportCount > 0 && std::isfinite(lightViewport.Width) &&
+                    lightViewport.Width > 0.0f
+                ? static_cast<std::uint32_t>(lightViewport.Width + 0.5f)
+                : 0;
+        const std::uint32_t lightViewportHeight =
+            lightViewportCount > 0 && std::isfinite(lightViewport.Height) &&
+                    lightViewport.Height > 0.0f
+                ? static_cast<std::uint32_t>(lightViewport.Height + 0.5f)
+                : 0;
+        PrepareLights(scene, view, projection, lightViewportWidth, lightViewportHeight);
     }
 
     // IBL: 空から環境マップを用意する（スカイ設定変更時とパノラマ
@@ -3312,30 +4140,76 @@ void SceneRenderer::Render(const Scene& scene, const Core::Mat4& view,
         renderItems.push_back(std::move(item));
     }
 
-    // シャドウマップ: カメラ位置を中心とする球を囲む平行投影で深度を描く。
+    // シャドウマップ: 方向性ライトはカメラ位置を中心とする球を囲む平行投影、
+    // スポットは透視投影、ポイントはキューブ6面で深度を描く。
     m_shadowEnabled = false;
     m_shadowViewProjection = Core::Mat4Identity();
     m_shadowParams = {0.0f, 0.0f, 0.0f, 0.0f};
-    if (shadowLight && shadowLight->light->shadowStrength > 0.0f &&
-        EnsureShadowMap(NormalizeShadowMapSize(shadowLight->light->shadowMapSize))) {
-        const Core::Mat4 inverseView = Core::Mat4Inverse(view);
-        const Core::Vec3 cameraPosition{inverseView.m[3][0], inverseView.m[3][1],
-                                        inverseView.m[3][2]};
-        Core::Vec3 directionToLight{m_lightDirection.r, m_lightDirection.g, m_lightDirection.b};
-        directionToLight = directionToLight.Normalized();
-        if (directionToLight.Length() <= 0.0f) {
-            directionToLight = Core::Vec3{0.4f, 0.8f, -0.3f}.Normalized();
+    m_primaryHasShadow = false;
+    if (m_preparedLights.hasShadowDirectional &&
+        m_preparedLights.shadowDirectionalStrength > 0.0f) {
+        if (EnsureShadowMap(m_preparedLights.shadowDirectionalMapSize)) {
+            Core::Vec3 directionToLight = m_preparedLights.shadowDirectionalToLight;
+            directionToLight = directionToLight.Normalized();
+            if (directionToLight.Length() <= 0.0f) {
+                directionToLight = Core::Vec3{0.4f, 0.8f, -0.3f}.Normalized();
+            }
+            const ShadowCamera shadowCamera = ComputeShadowCamera(
+                m_cameraPosition, directionToLight,
+                m_preparedLights.shadowDirectionalDistance, m_shadowMapSize);
+            ShadowPassParams pass{};
+            pass.depthView = m_shadowDepthView.Get();
+            pass.mapSize = shadowCamera.mapSize;
+            pass.view = shadowCamera.view;
+            pass.projection = shadowCamera.projection;
+            pass.viewProjection = shadowCamera.viewProjection;
+            DrawShadowPass(renderItems, pass);
+            m_shadowEnabled = true;
+            m_shadowViewProjection = shadowCamera.viewProjection;
+            // 深度バイアスは深度範囲に対する割合、法線バイアスはテクセル長に比例させる。
+            m_shadowParams = {m_preparedLights.shadowDirectionalStrength,
+                              1.0f / static_cast<float>(shadowCamera.mapSize), 0.0005f,
+                              shadowCamera.texelWorldSize * 1.0f};
+            m_primaryHasShadow = m_preparedLights.hasPrimaryDirectional &&
+                                 m_preparedLights.primaryDirectionalId ==
+                                     m_preparedLights.shadowDirectionalId;
+        } else {
+            m_lightFrameStats.shadowStatusByEntity[m_preparedLights
+                                                       .shadowDirectionalId] =
+                ShadowLightStatus::ResourceFailed;
+            m_lightFrameStats.directionalShadowCount = 0;
         }
-        const ShadowCamera shadowCamera = ComputeShadowCamera(
-            cameraPosition, directionToLight, shadowLight->light->shadowDistance, m_shadowMapSize);
-        DrawShadowMap(renderItems, shadowCamera);
-        m_shadowEnabled = true;
-        m_shadowViewProjection = shadowCamera.viewProjection;
-        // 深度バイアスは深度範囲に対する割合、法線バイアスはテクセル長に比例させる。
-        m_shadowParams = {shadowLight->light->shadowStrength,
-                          1.0f / static_cast<float>(shadowCamera.mapSize), 0.0005f,
-                          shadowCamera.texelWorldSize * 1.0f};
     }
+    // スポット影: 選択された各スポットの透視シャドウマップを描く。
+    for (std::size_t i = 0; i < m_preparedLights.spotCameras.size(); ++i) {
+        const SpotShadowCamera& camera = m_preparedLights.spotCameras[i];
+        ShadowPassParams pass{};
+        pass.depthView = m_spotShadowDepthViews[i].Get();
+        pass.mapSize = camera.mapSize;
+        pass.view = camera.view;
+        pass.projection = camera.projection;
+        pass.viewProjection = camera.viewProjection;
+        DrawShadowPass(renderItems, pass);
+    }
+    // ポイント影: 選択された各ポイントのキューブ6面を線形深度で描く。
+    for (std::size_t i = 0; i < m_preparedLights.pointEntries.size(); ++i) {
+        const PreparedLights::PointShadowEntry& entry = m_preparedLights.pointEntries[i];
+        for (std::uint32_t face = 0; face < 6; ++face) {
+            const SpotShadowCamera camera = ComputePointShadowFaceCamera(
+                entry.position, face, entry.range, entry.mapSize);
+            ShadowPassParams pass{};
+            pass.depthView = m_pointShadowDepthViews[i * 6 + face].Get();
+            pass.mapSize = camera.mapSize;
+            pass.view = camera.view;
+            pass.projection = camera.projection;
+            pass.viewProjection = camera.viewProjection;
+            pass.depthMode = 1.0f;
+            pass.lightPosition = entry.position;
+            pass.range = entry.range;
+            DrawShadowPass(renderItems, pass);
+        }
+    }
+    m_directionalParams.r = m_primaryHasShadow ? 1.0f : 0.0f;
 
     context->OMSetDepthStencilState(nullptr, 0);
     context->RSSetState(m_defaultRasterizerState.Get());
@@ -3353,6 +4227,8 @@ void SceneRenderer::Render(const Scene& scene, const Core::Mat4& view,
         context->PSSetShaderResources(5, 1, &shadowView);
         context->PSSetSamplers(1, 1, m_shadowSampler.GetAddressOf());
     }
+    // マルチライト用バッファと局所影テクスチャをバインドする。
+    BindLightingBuffers(context);
     {
         // 環境マップ（IBL用）をバインドする。無効時はSRVを外し、
         // シェーダ側の分岐で従来の半球環境光になる。
@@ -3633,6 +4509,58 @@ void SceneRenderer::Render(const Scene& scene, const Core::Mat4& view,
                          colliderWorld, viewProjection, m_whiteTexture, colliderColor, 1.0f,
                          D3D11_PRIMITIVE_TOPOLOGY_LINELIST, false, false, nullptr, false,
                          MeshMaterialParams{}, DrawCallKind::Outline);
+            }
+
+            // 選択中ライトの届く範囲（ポイントは球、スポットは円錐）。
+            if (selected->light && selected->light->type != LightType::Directional) {
+                const LightComponent light = SanitizeLightComponent(*selected->light);
+                const Core::Mat4 entityWorld = WorldMatrixOf(scene, *selected);
+                const Core::Vec3 position{entityWorld.m[3][0], entityWorld.m[3][1],
+                                          entityWorld.m[3][2]};
+                const Core::Color lightFrameColor{1.0f, 0.9f, 0.35f, 1.0f};
+                if (light.type == LightType::Point) {
+                    const float diameter = light.range * 2.0f;
+                    const Core::Mat4 sphereWorld = Core::Mat4Multiply(
+                        Core::Mat4Scaling(diameter, diameter, diameter),
+                        Core::Mat4Translation(position.x, position.y, position.z));
+                    DrawMesh(m_wireSphereMesh, sphereWorld, viewProjection, m_whiteTexture,
+                             lightFrameColor, 1.0f, D3D11_PRIMITIVE_TOPOLOGY_LINELIST,
+                             false, false, nullptr, false, MeshMaterialParams{},
+                             DrawCallKind::Outline);
+                } else {
+                    Core::Vec3 forward = Core::Mat4TransformDirection(
+                                             entityWorld, {0.0f, 0.0f, 1.0f})
+                                             .Normalized();
+                    if (forward.Length() <= 0.0f) {
+                        forward = {0.0f, 0.0f, 1.0f};
+                    }
+                    const Core::Vec3 upCandidate =
+                        std::abs(forward.y) > 0.95f ? Core::Vec3{1.0f, 0.0f, 0.0f}
+                                                    : Core::Vec3{0.0f, 1.0f, 0.0f};
+                    const Core::Vec3 right =
+                        Core::Vec3Cross(upCandidate, forward).Normalized();
+                    const Core::Vec3 up = Core::Vec3Cross(forward, right).Normalized();
+                    const float radius =
+                        std::tan(light.spotOuterAngle * 3.14159265f / 180.0f) * light.range;
+                    // 行ベクトル方式: 各行がローカル軸のワールド方向×倍率。
+                    Core::Mat4 coneWorld{};
+                    coneWorld.m[0][0] = right.x * radius;
+                    coneWorld.m[0][1] = right.y * radius;
+                    coneWorld.m[0][2] = right.z * radius;
+                    coneWorld.m[1][0] = up.x * radius;
+                    coneWorld.m[1][1] = up.y * radius;
+                    coneWorld.m[1][2] = up.z * radius;
+                    coneWorld.m[2][0] = forward.x * light.range;
+                    coneWorld.m[2][1] = forward.y * light.range;
+                    coneWorld.m[2][2] = forward.z * light.range;
+                    coneWorld.m[3][0] = position.x;
+                    coneWorld.m[3][1] = position.y;
+                    coneWorld.m[3][2] = position.z;
+                    DrawMesh(m_wireConeMesh, coneWorld, viewProjection, m_whiteTexture,
+                             lightFrameColor, 1.0f, D3D11_PRIMITIVE_TOPOLOGY_LINELIST,
+                             false, false, nullptr, false, MeshMaterialParams{},
+                             DrawCallKind::Outline);
+                }
             }
         }
     }
@@ -4348,6 +5276,7 @@ bool SceneRenderer::RenderModelThumbnail(const std::string& relativePath,
     // サムネイル描画はシーン描画のドローコール統計に含めない
     // （Render が統計を確定するため、退避して戻す）。
     const DrawCallStats savedDrawCallStats = m_lastDrawCallStats;
+    const LightFrameStats savedLightFrameStats = m_lightFrameStats;
     // サムネイルは1回描いて結果を保持するため、テクスチャを同期読み込みして
     // 実テクスチャで描く（非同期のままだと白いまま保持されてしまう）。
     bool rendered = true;
@@ -4364,6 +5293,7 @@ bool SceneRenderer::RenderModelThumbnail(const std::string& relativePath,
     }
     m_syncTextureLoads = false;
     m_lastDrawCallStats = savedDrawCallStats;
+    m_lightFrameStats = savedLightFrameStats;
     if (rendered) {
         // MSAA結果を表示用テクスチャへ解決してから状態を戻す。
         m_graphics->ResolveRenderTarget(target);
