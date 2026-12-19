@@ -5,6 +5,7 @@
 #include <functional>
 #include <string>
 
+#include "EditorTooltips.h"
 #include "InspectorFields.h"
 #include "imgui.h"
 #include "../Engine/Scene.h"
@@ -47,7 +48,7 @@ inline void CopyUtf8Truncated(char* destination, std::size_t destinationSize,
 inline bool DrawAssetPathField(const char* label, std::string& path,
                                const std::function<std::string()>& pick,
                                const std::function<bool(const std::string&)>& isValidPath,
-                               const char* emptyLabel) {
+                               const char* emptyLabel, const char* tooltip) {
     bool changed = false;
     const std::string buttonLabel = path.empty() ? emptyLabel : path;
     if (ImGui::Button(buttonLabel.c_str())) {
@@ -70,6 +71,7 @@ inline bool DrawAssetPathField(const char* label, std::string& path,
         }
         ImGui::EndDragDropTarget();
     }
+    ItemTip(tooltip);
     ImGui::SameLine();
     ImGui::TextUnformatted(label);
     if (!path.empty()) {
@@ -79,6 +81,7 @@ inline bool DrawAssetPathField(const char* label, std::string& path,
             path.clear();
             changed = true;
         }
+        ItemTip(kTipAssetPathClear);
         ImGui::PopID();
     }
     return changed;
@@ -94,6 +97,7 @@ inline void DrawUiElementInspectorFields(Engine::UiElementComponent& ui, Engine:
     if (ImGui::Combo("Kind", &kindIndex, kinds, 3)) {
         ui.kind = static_cast<Engine::UiElementKind>(kindIndex);
     }
+    ItemTip(kTipUiKind);
     const char* anchors[] = {"Top Left",    "Top Center",    "Top Right",
                              "Middle Left", "Center",        "Middle Right",
                              "Bottom Left", "Bottom Center", "Bottom Right"};
@@ -101,22 +105,33 @@ inline void DrawUiElementInspectorFields(Engine::UiElementComponent& ui, Engine:
     if (ImGui::Combo("Anchor", &anchorIndex, anchors, 9)) {
         ui.anchor = static_cast<Engine::UiAnchor>(anchorIndex);
     }
+    ItemTip(kTipUiAnchor);
     DragFloat2Field("Offset", &ui.offset.x, 1.0f, -10000.0f, 10000.0f);
+    NumericItemTip(kTipUiOffset);
     DragFloat2Field("Size", &ui.size.x, 1.0f, 0.0f, 10000.0f);
+    NumericItemTip(kTipUiSize);
     DragIntField("Sorting Order", &ui.sortingOrder, 1.0f, -100, 100);
+    NumericItemTip(kTipSortingOrder);
     ImGui::Checkbox("Visible", &ui.visible);
+    ItemTip(kTipUiVisible);
 
     if (ui.kind != Engine::UiElementKind::Text) {
         ui_inspector_detail::DrawAssetPathField("Texture", ui.texturePath, callbacks.pickTexture,
                                                callbacks.isTexturePath,
-                                               "(Drop texture / Click to select)");
+                                               "(Drop texture / Click to select)",
+                                               kTipUiTexture);
         ColorEdit4Field(ui.kind == Engine::UiElementKind::Button ? "Normal Color" : "Color",
                         &ui.color.r);
+        ItemTip(ui.kind == Engine::UiElementKind::Button ? kTipUiNormalColor
+                                                         : kTipUiColor);
     }
     if (ui.kind == Engine::UiElementKind::Button) {
         ColorEdit4Field("Hover Color", &ui.hoverColor.r);
+        ItemTip(kTipUiHoverColor);
         ColorEdit4Field("Pressed Color", &ui.pressedColor.r);
+        ItemTip(kTipUiPressedColor);
         ImGui::Checkbox("Interactable", &ui.interactable);
+        ItemTip(kTipUiInteractable);
     }
     if (ui.kind != Engine::UiElementKind::Image) {
         char textBuffer[512];
@@ -125,16 +140,21 @@ inline void DrawUiElementInspectorFields(Engine::UiElementComponent& ui, Engine:
                                       textBuffer, sizeof(textBuffer), ImVec2(-1.0f, 60.0f))) {
             ui.text = textBuffer;
         }
+        ItemTip(ui.kind == Engine::UiElementKind::Button ? kTipUiLabel : kTipUiText);
         ui_inspector_detail::DrawAssetPathField("Font", ui.fontPath, callbacks.pickFont,
                                                callbacks.isFontPath,
-                                               "(Default font / Click to select)");
+                                               "(Default font / Click to select)",
+                                               kTipUiFont);
         DragFloatField("Font Size", &ui.fontSize, 0.5f, 1.0f, 1000.0f);
+        NumericItemTip(kTipUiFontSize);
         ColorEdit4Field("Text Color", &ui.textColor.r);
+        ItemTip(kTipUiTextColor);
         const char* alignments[] = {"Left", "Center", "Right"};
         int alignmentIndex = static_cast<int>(ui.alignment);
         if (ImGui::Combo("Alignment", &alignmentIndex, alignments, 3)) {
             ui.alignment = static_cast<Engine::TextAlignment>(alignmentIndex);
         }
+        ItemTip(kTipUiAlignment);
     }
 
     ImGui::Separator();
@@ -144,6 +164,7 @@ inline void DrawUiElementInspectorFields(Engine::UiElementComponent& ui, Engine:
         scene.uiReferenceWidth = std::clamp(reference[0], 16.0f, 16384.0f);
         scene.uiReferenceHeight = std::clamp(reference[1], 16.0f, 16384.0f);
     }
+    NumericItemTip(kTipUiReferenceSize);
     ImGui::TextDisabled("Offset / Size / Font Size are in reference pixels.");
 }
 

@@ -10,9 +10,9 @@
 #include <utility>
 #include <vector>
 
-#include "imgui.h"
-
 #include "AssetTree.h"
+#include "EditorTooltips.h"
+#include "imgui.h"
 #include "../Engine/IblMath.h"
 #include "../Engine/Scene.h"
 
@@ -565,25 +565,26 @@ inline bool DrawReferenceHitRow(const AssetReferenceHit& hit, int hitIndex, bool
         clicked = ImGui::Selectable(label.c_str());
         if (ImGui::IsItemHovered()) {
             if (hit.sourceIsProjectSettings) {
-                ImGui::SetTooltip("Open Project Settings");
+                ImGui::SetTooltip("Project Settingsを開きます。");
             } else if (hit.isCurrentScene) {
-                ImGui::SetTooltip("Select this entity");
+                ImGui::SetTooltip("このエンティティを選択します。");
             } else if (hit.record.entityId == 0) {
-                ImGui::SetTooltip("Open %s", hit.sourceFile.c_str());
+                ImGui::SetTooltip("%s を開きます。", hit.sourceFile.c_str());
             } else {
-                ImGui::SetTooltip("Open %s and select this entity", hit.sourceFile.c_str());
+                ImGui::SetTooltip("%s を開いてこのエンティティを選択します。",
+                                  hit.sourceFile.c_str());
             }
         }
     } else {
         ImGui::TextUnformatted(label.c_str());
         if (ImGui::IsItemHovered()) {
             if (hit.sourceIsPrefab) {
-                ImGui::SetTooltip("Defined in this prefab file.\n"
-                                  "Scenes using the prefab are listed under Scenes.");
+                ImGui::SetTooltip("このプレハブファイル内の定義です。\n"
+                                  "このプレハブを使うシーンは Scenes の下に表示されます。");
             } else if (hit.isCurrentScene && hit.record.entityId == 0) {
-                ImGui::SetTooltip("Scene setting (no entity to select)");
+                ImGui::SetTooltip("シーン設定です（選択できるエンティティはありません）。");
             } else {
-                ImGui::SetTooltip("Stop Play to jump to another scene");
+                ImGui::SetTooltip("別のシーンへ移動するにはPlayを停止してください。");
             }
         }
     }
@@ -649,6 +650,7 @@ inline AssetReferencesPanelResult DrawAssetReferencesPanelContent(
         layout->refreshButton =
             AssetReferencesPanelLayout::RowRect{min.x, min.y, max.x, max.y, -1};
     }
+    ItemTip(kTipReferencesRefresh);
     ImGui::SameLine();
     ImGui::TextDisabled("Where the selected asset is used");
 

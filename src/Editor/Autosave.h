@@ -18,6 +18,7 @@
 #include <unistd.h>
 #endif
 
+#include "EditorTooltips.h"
 #include "imgui.h"
 #include "nlohmann/json.hpp"
 
@@ -598,6 +599,7 @@ inline RecoveryActionResult DrawSceneRecoveryPopup(const std::vector<RecoveryCan
             layout->recoverButtons.emplace_back(ImGui::GetItemRectMin(),
                                                 ImGui::GetItemRectMax());
         }
+        ItemTip(kTipRecoveryRecover);
         ImGui::SameLine();
         if (ImGui::Button("Discard", {100.0f, 0.0f})) {
             result.action = RecoveryAction::Discard;
@@ -607,6 +609,7 @@ inline RecoveryActionResult DrawSceneRecoveryPopup(const std::vector<RecoveryCan
             layout->discardButtons.emplace_back(ImGui::GetItemRectMin(),
                                                 ImGui::GetItemRectMax());
         }
+        ItemTip(kTipRecoveryDiscard);
         ImGui::Separator();
         ImGui::PopID();
     }
@@ -618,6 +621,7 @@ inline RecoveryActionResult DrawSceneRecoveryPopup(const std::vector<RecoveryCan
         layout->discardAllMin = ImGui::GetItemRectMin();
         layout->discardAllMax = ImGui::GetItemRectMax();
     }
+    ItemTip(kTipRecoveryDiscardAll);
     ImGui::SameLine();
     if (ImGui::Button("Keep for Later", {140.0f, 0.0f})) {
         result.action = RecoveryAction::KeepLater;
@@ -626,6 +630,7 @@ inline RecoveryActionResult DrawSceneRecoveryPopup(const std::vector<RecoveryCan
         layout->keepLaterMin = ImGui::GetItemRectMin();
         layout->keepLaterMax = ImGui::GetItemRectMax();
     }
+    ItemTip(kTipRecoveryKeepLater);
 
     if (candidates.empty() || result.action == RecoveryAction::KeepLater) {
         ImGui::CloseCurrentPopup();

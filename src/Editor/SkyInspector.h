@@ -4,6 +4,7 @@
 #include <functional>
 #include <string>
 
+#include "EditorTooltips.h"
 #include "InspectorFields.h"
 #include "UiInspector.h"
 #include "imgui.h"
@@ -26,6 +27,7 @@ inline bool DrawSkyInspectorFields(Engine::SkySettings& sky,
                                    const SkyInspectorCallbacks& callbacks) {
     bool changed = false;
     changed |= ImGui::Checkbox("Sky Enabled", &sky.enabled);
+    ItemTip(kTipSkyEnabled);
     if (!sky.enabled) {
         ImGui::TextDisabled("The clear color is shown as the background.");
         return changed;
@@ -37,24 +39,32 @@ inline bool DrawSkyInspectorFields(Engine::SkySettings& sky,
         sky.useTexture = modeIndex == 1;
         changed = true;
     }
+    ItemTip(kTipSkyMode);
 
     if (sky.useTexture) {
         changed |= ui_inspector_detail::DrawAssetPathField(
             "Panorama", sky.texturePath, callbacks.pickTexture, callbacks.isTexturePath,
-            "(Click to select panorama image)");
+            "(Click to select panorama image)", kTipSkyPanorama);
         ImGui::TextDisabled("Equirectangular image. Falls back to the gradient\n"
                             "when the image cannot be loaded.");
     } else {
         changed |= ColorEdit3Field("Zenith Color", &sky.zenithColor.r);
+        ItemTip(kTipSkyZenithColor);
         changed |= ColorEdit3Field("Horizon Color", &sky.horizonColor.r);
+        ItemTip(kTipSkyHorizonColor);
         changed |= ColorEdit3Field("Ground Color", &sky.groundColor.r);
+        ItemTip(kTipSkyGroundColor);
         changed |= SliderFloatField("Gradient Exponent", &sky.gradientExponent, 0.05f, 4.0f);
+        NumericItemTip(kTipSkyGradientExponent);
     }
 
     changed |= ImGui::Checkbox("Sun", &sky.sunEnabled);
+    ItemTip(kTipSkySun);
     if (sky.sunEnabled) {
         changed |= SliderFloatField("Sun Size (deg)", &sky.sunSizeDegrees, 0.1f, 10.0f);
+        NumericItemTip(kTipSkySunSize);
         changed |= SliderFloatField("Sun Intensity", &sky.sunIntensity, 0.0f, 5.0f);
+        NumericItemTip(kTipSkySunIntensity);
         ImGui::TextDisabled("The sun follows the directional light.");
     }
     // スライダー範囲外の直接入力でも壊れた値を持ち込まない。

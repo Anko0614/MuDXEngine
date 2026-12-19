@@ -5,6 +5,7 @@
 #include <string>
 #include <vector>
 
+#include "EditorTooltips.h"
 #include "imgui.h"
 #include "nlohmann/json.hpp"
 
@@ -518,12 +519,14 @@ inline bool DrawShortcutsWindow(ShortcutManager& manager, ShortcutWindowState& s
     ImGui::SetNextItemWidth(220.0f);
     ImGui::InputTextWithHint("##ShortcutSearch", "Search commands...", state.searchBuffer,
                              sizeof(state.searchBuffer));
+    ItemTip(kTipShortcutSearch);
     ImGui::SameLine();
     if (ImGui::Button("Reset All")) {
         manager.ResetAll();
         state.capture.Cancel();
         changed = true;
     }
+    ItemTip(kTipShortcutResetAll);
     ImGui::Separator();
 
     std::string loweredSearch;
@@ -569,8 +572,8 @@ inline bool DrawShortcutsWindow(ShortcutManager& manager, ShortcutWindowState& s
                 if (!partner.empty()) {
                     ImGui::TextColored({1.0f, 0.45f, 0.45f, 1.0f}, "%s", label.c_str());
                     if (ImGui::IsItemHovered()) {
-                        ImGui::SetTooltip("Conflicts with \"%s\".\nThe command listed "
-                                          "earlier wins.",
+                        ImGui::SetTooltip("「%s」と競合しています。\n"
+                                          "一覧で先にあるコマンドが優先されます。",
                                           partner.c_str());
                     }
                 } else {
@@ -586,6 +589,7 @@ inline bool DrawShortcutsWindow(ShortcutManager& manager, ShortcutWindowState& s
             if (ImGui::SmallButton("Change")) {
                 state.capture.commandId = command.id;
             }
+            ItemTip(kTipShortcutChange);
             ImGui::SameLine();
             if (ImGui::SmallButton("Clear")) {
                 manager.SetBinding(command.id, ShortcutBinding{});
@@ -594,6 +598,7 @@ inline bool DrawShortcutsWindow(ShortcutManager& manager, ShortcutWindowState& s
                 }
                 changed = true;
             }
+            ItemTip(kTipShortcutClear);
             ImGui::SameLine();
             ImGui::BeginDisabled(manager.IsDefault(command.id));
             if (ImGui::SmallButton("Reset")) {
@@ -603,6 +608,7 @@ inline bool DrawShortcutsWindow(ShortcutManager& manager, ShortcutWindowState& s
                 }
                 changed = true;
             }
+            ItemTip(kTipShortcutReset);
             ImGui::EndDisabled();
 
             ImGui::PopID();
