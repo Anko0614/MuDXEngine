@@ -9,6 +9,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "AlignmentMath.h"
 #include "AssetOperations.h"
 #include "AssetReferences.h"
 #include "AssetTree.h"
@@ -69,6 +70,15 @@ public:
 private:
     void BuildDefaultDockLayout(unsigned int dockspaceId);
     void DrawMenuBar();
+    // 整列・等間隔配置の対象（選択ルート）のワールド境界を求める。
+    // ルートとその子孫の見た目の境界をまとめ、境界が取れない場合は
+    // ルートのピボット位置の点境界にする。
+    AlignBounds ComputeAlignBounds(std::uint32_t rootId);
+    // 整列・配置の移動量を適用する。変換できない対象がある場合は
+    // シーンを変更せず false を返す。適用できたらUndo履歴へ1件積む。
+    bool ApplyAlignDeltas(const std::vector<AlignItem>& items,
+                          const std::vector<float>& deltas, AlignAxis axis,
+                          const std::string& undoLabel);
     void DrawHierarchyPanel();
     // childrenById は表示対象の子一覧（親ID→子ID列）、entityById はID→エンティティの
     // 対応表（どちらもパネル側で一度だけ作る。行ごとに全件走査しないため）。
@@ -344,6 +354,12 @@ private:
     void FocusSelected();
     // 選択全体のワールド境界（選択＋子孫）。選択が無ければ valid=false。
     SphereBounds ComputeSelectionBounds();
+    // 選択ルートを軸方向へ整列する（境界の端・中央を全体の基準へ合わせる）。
+    // 選択ルートが2個未満・Play中・変換できない親がある場合は何もしない。
+    void AlignSelection(AlignAxis axis, AlignMode mode);
+    // 選択ルートを軸方向へ等間隔に配置する（両端は固定、隙間を等しくする）。
+    // 選択ルートが3個未満・Play中・変換できない親がある場合は何もしない。
+    void DistributeSelection(AlignAxis axis);
 
     // Scene表示用レンダーターゲットをパネルサイズに合わせる。
     void EnsureViewportRenderTarget();

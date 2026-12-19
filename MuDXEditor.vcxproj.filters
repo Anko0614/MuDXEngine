@@ -113,6 +113,9 @@
     <ClInclude Include="src\Editor\SelectionMath.h">
       <Filter>src\Editor</Filter>
     </ClInclude>
+    <ClInclude Include="src\Editor\AlignmentMath.h">
+      <Filter>src\Editor</Filter>
+    </ClInclude>
     <ClInclude Include="src\Editor\PlayEditCopy.h">
       <Filter>src\Editor</Filter>
     </ClInclude>

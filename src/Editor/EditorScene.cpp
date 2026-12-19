@@ -100,6 +100,10 @@ void LoadEditorFont(ImGuiIO& io) {
         for (const char* text : kUndoHistoryPanelTexts) {
             builder.AddText(text);
         }
+        // 整列・等間隔配置のUndoラベルも描画できるよう足す。
+        for (const char* text : kAlignLabelTexts) {
+            builder.AddText(text);
+        }
         builder.BuildRanges(&glyphRanges);
     }
     ImFontConfig config;
@@ -1457,6 +1461,242 @@ SphereBounds EditorScene::ComputeSelectionBounds() {
         bounds = MergeSphereBounds(bounds, entityBounds);
     }
     return bounds;
+}
+
+namespace {
+
+// エンティティ1件のローカル境界（箱）を求める。境界が取れなければ false。
+// プリミティブは正確な大きさ、カスタムモデルはバウンディング球由来の箱
+// （球を包む箱のため実際の見た目より少し大きい）を使う。
+bool LocalBoxForEntity(Engine::SceneRenderer& renderer, const Engine::Entity& entity,
+                       Core::Vec3& outMin, Core::Vec3& outMax) {
+    if (entity.meshRenderer) {
+        switch (entity.meshRenderer->mesh) {
+        case Engine::MeshType::Cube:
+        case Engine::MeshType::Cylinder:
+        case Engine::MeshType::Sphere:
+            outMin = {-0.5f, -0.5f, -0.5f};
+            outMax = {0.5f, 0.5f, 0.5f};
+            return true;
+        case Engine::MeshType::Plane:
+            outMin = {-0.5f, 0.0f, -0.5f};
+            outMax = {0.5f, 0.0f, 0.5f};
+            return true;
+        case Engine::MeshType::Custom: {
+            Core::Vec3 center{};
+            float radius = 0.0f;
+            if (!renderer.GetMeshBounds(entity, center, radius)) {
+                return false;
+            }
+            outMin = center - Core::Vec3{radius, radius, radius};
+            outMax = center + Core::Vec3{radius, radius, radius};
+            return true;
+        }
+        }
+        return false;
+    }
+    if (entity.spriteRenderer) {
+        const float halfX = entity.spriteRenderer->size.x * 0.5f;
+        const float halfY = entity.spriteRenderer->size.y * 0.5f;
+        outMin = {-halfX, -halfY, 0.0f};
+        outMax = {halfX, halfY, 0.0f};
+        return true;
+    }
+    return false;
+}
+
+// 整列の軸名（Undoラベル用）。
+const char* AlignAxisLabel(AlignAxis axis) {
+    return axis == AlignAxis::X ? "X軸" : (axis == AlignAxis::Y ? "Y軸" : "Z軸");
+}
+
+// 整列の揃え方名（Undoラベル用）。
+const char* AlignModeLabel(AlignMode mode) {
+    return mode == AlignMode::Min
+               ? "最小端揃え"
+               : (mode == AlignMode::Max ? "最大端揃え" : "中央揃え");
+}
+
+} // namespace
+
+AlignBounds EditorScene::ComputeAlignBounds(std::uint32_t rootId) {
+    AlignBounds bounds;
+    const Engine::Entity* root = m_scene.FindEntity(rootId);
+    if (!root) {
+        return bounds;
+    }
+    // ルートとその子孫の見た目の境界をまとめる（移動で一緒に動く範囲）。
+    // 親をたどる判定は対応表で行う（FindEntity の線形探索を連鎖させない）。
+    std::unordered_map<std::uint32_t, std::uint32_t> parentById;
+    parentById.reserve(m_scene.GetEntities().size());
+    for (const Engine::Entity& entity : m_scene.GetEntities()) {
+        parentById.emplace(entity.id, entity.parentId);
+    }
+    for (const Engine::Entity& entity : m_scene.GetEntities()) {
+        bool inSubtree = false;
+        std::uint32_t cursorId = entity.id;
+        for (std::size_t depth = 0; depth <= m_scene.GetEntities().size(); ++depth) {
+            if (cursorId == rootId) {
+                inSubtree = true;
+                break;
+            }
+            const auto it = parentById.find(cursorId);
+            if (it == parentById.end() || it->second == 0) {
+                break;
+            }
+            cursorId = it->second;
+        }
+        if (!inSubtree) {
+            continue;
+        }
+        Core::Vec3 localMin{};
+        Core::Vec3 localMax{};
+        if (!LocalBoxForEntity(m_sceneRenderer, entity, localMin, localMax)) {
+            continue;
+        }
+        bounds = MergeAlignBounds(
+            bounds, WorldAabbFromLocalBox(m_scene.GetWorldMatrix(entity), localMin, localMax));
+    }
+    if (!bounds.valid) {
+        // 見た目の境界が無い（空オブジェクト等）場合はピボット位置を基準にする。
+        const Core::Vec3 position = m_scene.GetWorldPosition(*root);
+        bounds.min = position;
+        bounds.max = position;
+        bounds.valid = true;
+    }
+    return bounds;
+}
+
+bool EditorScene::ApplyAlignDeltas(const std::vector<AlignItem>& items,
+                                   const std::vector<float>& deltas, AlignAxis axis,
+                                   const std::string& undoLabel) {
+    if (items.empty() || items.size() != deltas.size()) {
+        return false;
+    }
+    bool anyMove = false;
+    for (float delta : deltas) {
+        if (std::abs(delta) > 1e-6f) {
+            anyMove = true;
+            break;
+        }
+    }
+    if (!anyMove) {
+        return true; // すでに揃っている場合は履歴に積まない
+    }
+    // 適用前に全対象の新しいローカル位置を求める。1件でも変換できなければ
+    // シーンを変更せずに中止する（半端に動いた状態を作らない）。
+    // 対象は選択ルート同士で親子関係に無いため、親のワールド行列は
+    // 適用中も変わらない。
+    struct PendingMove {
+        Engine::Entity* entity = nullptr;
+        Core::Vec3 localPosition{};
+    };
+    std::vector<PendingMove> pending;
+    pending.reserve(items.size());
+    for (std::size_t i = 0; i < items.size(); ++i) {
+        Engine::Entity* entity = m_scene.FindEntity(items[i].id);
+        if (!entity) {
+            return false;
+        }
+        Core::Vec3 targetWorld = items[i].worldPosition;
+        if (axis == AlignAxis::X) {
+            targetWorld.x += deltas[i];
+        } else if (axis == AlignAxis::Y) {
+            targetWorld.y += deltas[i];
+        } else {
+            targetWorld.z += deltas[i];
+        }
+        const Engine::Entity* parent = m_scene.FindEntity(entity->parentId);
+        Core::Vec3 localPosition{};
+        if (!ComputeNewLocalPosition(parent ? m_scene.GetWorldMatrix(*parent)
+                                            : Core::Mat4Identity(),
+                                     parent != nullptr, targetWorld, localPosition)) {
+            Core::LogWarning("Editor: align failed (parent transform of entity " +
+                             std::to_string(entity->id) + " cannot be converted)");
+            ShowResult("Align Failed",
+                       "Could not align the selection because a parent transform "
+                       "cannot be converted (for example, a zero scale).");
+            return false;
+        }
+        pending.push_back(PendingMove{entity, localPosition});
+    }
+    // 未確定の編集があれば先に確定し、整列を独立した1操作として積む。
+    CommitUndoIfChanged();
+    const std::string beforeJson = m_scene.Serialize();
+    for (const PendingMove& move : pending) {
+        move.entity->transform.position = move.localPosition;
+    }
+    const std::string afterJson = m_scene.Serialize();
+    if (afterJson == beforeJson) {
+        return true;
+    }
+    m_undoHistory.PushSnapshot(beforeJson, undoLabel);
+    m_undoHistory.SetLastCommitted(afterJson);
+    // 対象が差し替わったため、ギズモの開始状態を取り直す。
+    m_gizmoDragging = false;
+    m_multiDragSession.End();
+    Core::LogInfo("Editor: aligned selection (" + std::to_string(pending.size()) +
+                  " entit(ies))");
+    return true;
+}
+
+void EditorScene::AlignSelection(AlignAxis axis, AlignMode mode) {
+    if (m_playing) {
+        return;
+    }
+    const std::vector<std::uint32_t> roots = SelectionRoots();
+    if (roots.size() < 2) {
+        return;
+    }
+    std::vector<AlignItem> items;
+    items.reserve(roots.size());
+    for (std::uint32_t id : roots) {
+        const Engine::Entity* entity = m_scene.FindEntity(id);
+        if (!entity) {
+            return;
+        }
+        AlignItem item;
+        item.id = id;
+        item.worldPosition = m_scene.GetWorldPosition(*entity);
+        item.bounds = ComputeAlignBounds(id);
+        items.push_back(item);
+    }
+    const std::vector<float> deltas = ComputeAlignDeltas(items, axis, mode);
+    if (deltas.empty()) {
+        return;
+    }
+    const std::string label = std::string("整列（") + AlignAxisLabel(axis) + "・" +
+                              AlignModeLabel(mode) + "）";
+    ApplyAlignDeltas(items, deltas, axis, label);
+}
+
+void EditorScene::DistributeSelection(AlignAxis axis) {
+    if (m_playing) {
+        return;
+    }
+    const std::vector<std::uint32_t> roots = SelectionRoots();
+    if (roots.size() < 3) {
+        return;
+    }
+    std::vector<AlignItem> items;
+    items.reserve(roots.size());
+    for (std::uint32_t id : roots) {
+        const Engine::Entity* entity = m_scene.FindEntity(id);
+        if (!entity) {
+            return;
+        }
+        AlignItem item;
+        item.id = id;
+        item.worldPosition = m_scene.GetWorldPosition(*entity);
+        item.bounds = ComputeAlignBounds(id);
+        items.push_back(item);
+    }
+    const std::vector<float> deltas = ComputeDistributeDeltas(items, axis);
+    if (deltas.empty()) {
+        return;
+    }
+    const std::string label = std::string("等間隔配置（") + AlignAxisLabel(axis) + "）";
+    ApplyAlignDeltas(items, deltas, axis, label);
 }
 
 void EditorScene::FocusSelected() {
@@ -4060,6 +4300,51 @@ void EditorScene::DrawMenuBar() {
                 FocusSelected();
             }
             ItemTipWithReason(m_playing, kTipMenuFrameSelected, kTipPlayEditReason);
+            ImGui::Separator();
+            // 整列・等間隔配置（選択ルート数で有効/無効が決まる）。
+            const std::size_t alignRootCount = SelectionRoots().size();
+            const auto alignMenuItem = [this, alignRootCount](const char* label, AlignAxis axis,
+                                                              AlignMode mode,
+                                                              const char* tooltip) {
+                const bool enabled = !m_playing && alignRootCount >= 2;
+                if (ImGui::MenuItem(label, nullptr, false, enabled)) {
+                    AlignSelection(axis, mode);
+                }
+                ItemTipWithReason(!enabled, tooltip,
+                                  m_playing ? kTipPlayEditReason : kTipAlignNeedTwoReason);
+            };
+            if (ImGui::BeginMenu("Align")) {
+                alignMenuItem("X Min", AlignAxis::X, AlignMode::Min, kTipAlignMin);
+                alignMenuItem("X Center", AlignAxis::X, AlignMode::Center, kTipAlignCenter);
+                alignMenuItem("X Max", AlignAxis::X, AlignMode::Max, kTipAlignMax);
+                ImGui::Separator();
+                alignMenuItem("Y Min", AlignAxis::Y, AlignMode::Min, kTipAlignMin);
+                alignMenuItem("Y Center", AlignAxis::Y, AlignMode::Center, kTipAlignCenter);
+                alignMenuItem("Y Max", AlignAxis::Y, AlignMode::Max, kTipAlignMax);
+                ImGui::Separator();
+                alignMenuItem("Z Min", AlignAxis::Z, AlignMode::Min, kTipAlignMin);
+                alignMenuItem("Z Center", AlignAxis::Z, AlignMode::Center, kTipAlignCenter);
+                alignMenuItem("Z Max", AlignAxis::Z, AlignMode::Max, kTipAlignMax);
+                ImGui::EndMenu();
+            }
+            ItemTip(kTipMenuAlign);
+            if (ImGui::BeginMenu("Distribute")) {
+                const auto distributeMenuItem = [this, alignRootCount](const char* label,
+                                                                       AlignAxis axis) {
+                    const bool enabled = !m_playing && alignRootCount >= 3;
+                    if (ImGui::MenuItem(label, nullptr, false, enabled)) {
+                        DistributeSelection(axis);
+                    }
+                    ItemTipWithReason(!enabled, kTipDistributeAxis,
+                                      m_playing ? kTipPlayEditReason
+                                                : kTipDistributeNeedThreeReason);
+                };
+                distributeMenuItem("X", AlignAxis::X);
+                distributeMenuItem("Y", AlignAxis::Y);
+                distributeMenuItem("Z", AlignAxis::Z);
+                ImGui::EndMenu();
+            }
+            ItemTip(kTipMenuDistribute);
             ImGui::EndDisabled();
             ImGui::Separator();
             // Play制御はPlay中のみ有効（一時停止とコマ送り）。
@@ -4318,6 +4603,77 @@ void EditorScene::DrawMenuBar() {
             ImGui::SetNextItemWidth(56.0f);
             DragFloatFieldFormatted("Scale##SnapScale", &m_snapScale, 0.01f, 0.01f, 10.0f, "%.2f");
             NumericItemTip(kTipSnapScale);
+            ImGui::Separator();
+            // 整列・等間隔配置。複数選択時だけ使えるポップアップを開く。
+            const std::size_t toolbarRootCount = SelectionRoots().size();
+            const bool alignToolbarDisabled = m_playing || toolbarRootCount < 2;
+            ImGui::BeginDisabled(alignToolbarDisabled);
+            if (ImGui::Button("Align")) {
+                ImGui::OpenPopup("AlignPopup");
+            }
+            ImGui::EndDisabled();
+            ItemTipWithReason(alignToolbarDisabled, kTipToolbarAlign,
+                              m_playing ? kTipPlayEditReason : kTipAlignNeedTwoReason);
+            if (ImGui::BeginPopup("AlignPopup")) {
+                const auto alignButton = [this](const char* label, AlignAxis axis,
+                                                AlignMode mode, const char* tooltip) {
+                    ImGui::BeginDisabled(m_playing);
+                    if (ImGui::Button(label)) {
+                        AlignSelection(axis, mode);
+                        ImGui::CloseCurrentPopup();
+                    }
+                    ImGui::EndDisabled();
+                    ItemTipWithReason(m_playing, tooltip, kTipPlayEditReason);
+                };
+                const auto distributeButton = [this, toolbarRootCount](const char* label,
+                                                                        AlignAxis axis) {
+                    ImGui::BeginDisabled(m_playing || toolbarRootCount < 3);
+                    if (ImGui::Button(label)) {
+                        DistributeSelection(axis);
+                        ImGui::CloseCurrentPopup();
+                    }
+                    ImGui::EndDisabled();
+                    ItemTipWithReason(m_playing || toolbarRootCount < 3, kTipDistributeAxis,
+                                      m_playing ? kTipPlayEditReason
+                                                : kTipDistributeNeedThreeReason);
+                };
+                if (ImGui::BeginTable("AlignTable", 5)) {
+                    ImGui::TableNextRow();
+                    ImGui::TableNextColumn();
+                    ImGui::TextDisabled("Axis");
+                    ImGui::TableNextColumn();
+                    ImGui::TextDisabled("Min");
+                    ImGui::TableNextColumn();
+                    ImGui::TextDisabled("Center");
+                    ImGui::TableNextColumn();
+                    ImGui::TextDisabled("Max");
+                    ImGui::TableNextColumn();
+                    ImGui::TextDisabled("Distribute");
+                    const struct {
+                        const char* name;
+                        AlignAxis axis;
+                    } rows[] = {{"X", AlignAxis::X}, {"Y", AlignAxis::Y}, {"Z", AlignAxis::Z}};
+                    for (const auto& row : rows) {
+                        ImGui::TableNextRow();
+                        ImGui::TableNextColumn();
+                        ImGui::TextDisabled("%s", row.name);
+                        ImGui::TableNextColumn();
+                        alignButton((std::string("Min##") + row.name).c_str(), row.axis,
+                                    AlignMode::Min, kTipAlignMin);
+                        ImGui::TableNextColumn();
+                        alignButton((std::string("Center##") + row.name).c_str(), row.axis,
+                                    AlignMode::Center, kTipAlignCenter);
+                        ImGui::TableNextColumn();
+                        alignButton((std::string("Max##") + row.name).c_str(), row.axis,
+                                    AlignMode::Max, kTipAlignMax);
+                        ImGui::TableNextColumn();
+                        distributeButton((std::string("Distribute##") + row.name).c_str(),
+                                         row.axis);
+                    }
+                    ImGui::EndTable();
+                }
+                ImGui::EndPopup();
+            }
             if (!m_selectedIds.empty()) {
                 ImGui::Separator();
                 ImGui::TextDisabled("%zu selected", m_selectedIds.size());

@@ -37,6 +37,22 @@ namespace MuDX::Editor {
     X(MenuDuplicate, "選択中のエンティティを複製します。")                               \
     X(MenuDelete, "選択中のエンティティを削除します。")                                   \
     X(MenuFrameSelected, "選択中のエンティティが画面中央に来るようカメラを移動します。") \
+    X(MenuAlign,                                                                          \
+      "選択中のエンティティの端や中央を揃えます。\n2個以上選択してください。")          \
+    X(MenuDistribute,                                                                     \
+      "選択中のエンティティの間隔を等しくします。\n両端は動かさず、3個以上選択してください。") \
+    X(AlignMin,                                                                           \
+      "選択全体の最小端（-側の端）に、\n各エンティティの最小端を合わせます。")          \
+    X(AlignCenter, "選択全体の中央に、各エンティティの中央を合わせます。")               \
+    X(AlignMax,                                                                           \
+      "選択全体の最大端（+側の端）に、\n各エンティティの最大端を合わせます。")          \
+    X(DistributeAxis,                                                                     \
+      "両端のエンティティは動かさず、\n間の隙間が等しくなるよう配置します。")          \
+    X(AlignNeedTwoReason, "整列には2個以上のエンティティを選択してください。")           \
+    X(DistributeNeedThreeReason,                                                          \
+      "等間隔配置には3個以上のエンティティを選択してください。")                         \
+    X(ToolbarAlign,                                                                       \
+      "整列と等間隔配置のメニューを開きます。\n複数選択時に使えます。")                 \
     X(MenuPlayStop,                                                                       \
       "ゲームを実行します。実行中にもう一度押すと止まります。\nPlay中の変更はStopで元に戻ります。") \
     X(MenuPauseResume, "実行中のゲームを一時停止／再開します。")                         \
