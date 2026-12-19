@@ -563,7 +563,7 @@ inline bool DrawReferenceHitRow(const AssetReferenceHit& hit, int hitIndex, bool
     bool clicked = false;
     if (IsHitClickable(hit, playing)) {
         clicked = ImGui::Selectable(label.c_str());
-        if (ImGui::IsItemHovered()) {
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip)) {
             if (hit.sourceIsProjectSettings) {
                 ImGui::SetTooltip("Project Settingsを開きます。");
             } else if (hit.isCurrentScene) {
@@ -577,10 +577,13 @@ inline bool DrawReferenceHitRow(const AssetReferenceHit& hit, int hitIndex, bool
         }
     } else {
         ImGui::TextUnformatted(label.c_str());
-        if (ImGui::IsItemHovered()) {
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip)) {
             if (hit.sourceIsPrefab) {
                 ImGui::SetTooltip("このプレハブファイル内の定義です。\n"
-                                  "このプレハブを使うシーンは Scenes の下に表示されます。");
+                                  "このプレハブを使うシーンは Scenes の下に、"
+                                  "現在のシーン分は Current Scene の下に表示されます。");
+            } else if (hit.sourceIsProjectSettings) {
+                ImGui::SetTooltip("Project Settingsを開くにはPlayを停止してください。");
             } else if (hit.isCurrentScene && hit.record.entityId == 0) {
                 ImGui::SetTooltip("シーン設定です（選択できるエンティティはありません）。");
             } else {

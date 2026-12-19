@@ -647,7 +647,7 @@ inline CameraBookmarkPopupResult DrawCameraBookmarksPopup(
                         layout->bookmarkRows.push_back(
                             {ImGui::GetItemRectMin(), ImGui::GetItemRectMax()});
                     }
-                    if (ImGui::IsItemHovered()) {
+                    if (ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip)) {
                         ImGui::SetTooltip("%s\nクリックするとカメラがここへ移動します。",
                                           FormatEditorViewSummary(bookmark.view).c_str());
                     }
@@ -711,12 +711,12 @@ inline CameraBookmarkPopupResult DrawCameraBookmarksPopup(
             layout->slotButtons[static_cast<std::size_t>(slot - 1)] = {
                 ImGui::GetItemRectMin(), ImGui::GetItemRectMax()};
         }
-        if (ImGui::IsItemHovered()) {
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip)) {
             if (occupied) {
                 ImGui::SetTooltip("スロット %d: %s\nクリックで呼び出し。右クリックで操作メニュー。",
                                   slot, FormatEditorViewSummary(*slotView).c_str());
             } else {
-                ImGui::SetTooltip("スロット %d は空です。\n右クリックで現在の視点を保存します。",
+                ImGui::SetTooltip("スロット %d は空です。\n右クリックメニューから現在の視点を保存できます。",
                                   slot);
             }
         }

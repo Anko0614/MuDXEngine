@@ -571,7 +571,7 @@ inline bool DrawShortcutsWindow(ShortcutManager& manager, ShortcutWindowState& s
                 const std::string partner = manager.ConflictPartnerName(command.id);
                 if (!partner.empty()) {
                     ImGui::TextColored({1.0f, 0.45f, 0.45f, 1.0f}, "%s", label.c_str());
-                    if (ImGui::IsItemHovered()) {
+                    if (ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip)) {
                         ImGui::SetTooltip("「%s」と競合しています。\n"
                                           "一覧で先にあるコマンドが優先されます。",
                                           partner.c_str());
@@ -608,7 +608,8 @@ inline bool DrawShortcutsWindow(ShortcutManager& manager, ShortcutWindowState& s
                 }
                 changed = true;
             }
-            ItemTip(kTipShortcutReset);
+            ItemTipWithReason(manager.IsDefault(command.id), kTipShortcutReset,
+                              kTipShortcutResetReason);
             ImGui::EndDisabled();
 
             ImGui::PopID();

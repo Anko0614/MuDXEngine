@@ -74,6 +74,7 @@ inline bool DrawAssetPathField(const char* label, std::string& path,
     ItemTip(tooltip);
     ImGui::SameLine();
     ImGui::TextUnformatted(label);
+    ItemTip(tooltip); // ラベル側ホバーでも説明を出す
     if (!path.empty()) {
         ImGui::SameLine();
         ImGui::PushID(label);

@@ -599,7 +599,7 @@ inline RecoveryActionResult DrawSceneRecoveryPopup(const std::vector<RecoveryCan
             layout->recoverButtons.emplace_back(ImGui::GetItemRectMin(),
                                                 ImGui::GetItemRectMax());
         }
-        ItemTip(kTipRecoveryRecover);
+        ItemTipWithReason(!canRecover, kTipRecoveryRecover, kTipRecoveryRecoverReason);
         ImGui::SameLine();
         if (ImGui::Button("Discard", {100.0f, 0.0f})) {
             result.action = RecoveryAction::Discard;
