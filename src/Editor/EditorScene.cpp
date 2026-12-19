@@ -104,6 +104,10 @@ void LoadEditorFont(ImGuiIO& io) {
         for (const char* text : kAlignLabelTexts) {
             builder.AddText(text);
         }
+        // ヘルプウィンドウの文言も描画できるよう足す。
+        for (const char* text : HelpAllTexts()) {
+            builder.AddText(text);
+        }
         builder.BuildRanges(&glyphRanges);
     }
     ImFontConfig config;
@@ -4038,6 +4042,7 @@ void EditorScene::BuildDefaultDockLayout(unsigned int dockspaceId) {
     ImGui::DockBuilderDockWindow("Scene Stats", consoleId);
     ImGui::DockBuilderDockWindow("Asset References", consoleId);
     ImGui::DockBuilderDockWindow("Undo History", consoleId);
+    ImGui::DockBuilderDockWindow("Help", consoleId);
     ImGui::DockBuilderFinish(dockspaceId);
 }
 
@@ -4482,6 +4487,17 @@ void EditorScene::DrawMenuBar() {
                                       ? ""
                                       : "\n変更を反映するにはエディタを再起動してください。");
             }
+            ImGui::EndMenu();
+        }
+        if (ImGui::BeginMenu("Help")) {
+            if (ImGui::MenuItem("Help Window", nullptr, m_showHelp)) {
+                m_showHelp = !m_showHelp;
+            }
+            ItemTip(kTipMenuHelpWindow);
+            if (ImGui::MenuItem("Shortcuts...")) {
+                m_showShortcuts = true;
+            }
+            ItemTip(kTipMenuShortcuts);
             ImGui::EndMenu();
         }
         ImGui::Separator();
@@ -8799,6 +8815,22 @@ void EditorScene::DrawUndoHistoryPanel() {
     ImGui::End();
 }
 
+void EditorScene::DrawHelpWindow() {
+    if (!m_showHelp) {
+        return;
+    }
+    ImGui::SetNextWindowSize({640.0f, 560.0f}, ImGuiCond_FirstUseEver);
+    if (!ImGui::Begin("Help", &m_showHelp)) {
+        ImGui::End();
+        return;
+    }
+    const HelpWindowResult result = DrawHelpWindowContent(m_shortcuts, m_helpWindowState);
+    if (result.openShortcutsRequested) {
+        m_showShortcuts = true;
+    }
+    ImGui::End();
+}
+
 void EditorScene::RefreshAssetReferenceIndex() {
     namespace fs = std::filesystem;
     const fs::path baseDir(GetProjectDirectory());
@@ -9808,6 +9840,7 @@ void EditorScene::Render() {
     DrawSceneStatsPanel();
     DrawAssetReferencesPanel();
     DrawUndoHistoryPanel();
+    DrawHelpWindow();
     if (m_showShortcuts &&
         DrawShortcutsWindow(m_shortcuts, m_shortcutWindowState, m_showShortcuts)) {
         SaveShortcuts();

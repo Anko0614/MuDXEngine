@@ -18,6 +18,7 @@
 #include "CameraBookmarks.h"
 #include "ConsoleLog.h"
 #include "GameViewMath.h"
+#include "HelpWindow.h"
 #include "HierarchyDrag.h"
 #include "HierarchySearch.h"
 #include "PlayEditCopy.h"
@@ -208,6 +209,8 @@ private:
     void DrawAssetReferencesPanel();
     // Undo/Redo履歴の一覧表示（Undo Historyパネル）。
     void DrawUndoHistoryPanel();
+    // エディタの機能一覧と説明（Helpウィンドウ）。
+    void DrawHelpWindow();
     // プロジェクト内のシーン・プレハブファイルを走査し、参照インデックスを
     // 作り直す（現在のシーンのファイルは除く。メモリ上の内容で置き換える）。
     void RefreshAssetReferenceIndex();
@@ -523,6 +526,9 @@ private:
     bool m_showAssetReferences = false;
     // Undo/Redo履歴の一覧表示（Undo Historyパネル）。
     bool m_showUndoHistory = false;
+    // エディタの機能一覧と説明（Helpウィンドウ）。
+    bool m_showHelp = false;
+    HelpWindowState m_helpWindowState;
     bool m_assetRefFocusRequested = false; // 次の描画でパネルへフォーカスを移す
     AssetReferenceIndex m_assetRefIndex;   // ファイル走査のキャッシュ
     bool m_assetRefCacheValid = false;
