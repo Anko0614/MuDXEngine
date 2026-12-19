@@ -316,11 +316,11 @@ inline HierarchyDropPlan PlanHierarchyDropToRootEnd(
 inline const char* HierarchyDropDeniedReason(HierarchyDropVerdict verdict) {
     switch (verdict) {
     case HierarchyDropVerdict::DeniedCycle:
-        return "Cannot move an entity into its own subtree.";
+        return "自分の子孫の中へは移動できません。";
     case HierarchyDropVerdict::DeniedPrefab:
-        return "Cannot move entities into or out of a prefab instance.";
+        return "プレハブインスタンスの中へ移動したり、外へ出したりはできません。";
     case HierarchyDropVerdict::DeniedInvalid:
-        return "Cannot drop here.";
+        return "ここへはドロップできません。";
     case HierarchyDropVerdict::Allowed:
         break;
     }

@@ -172,6 +172,10 @@ inline bool DragFloat3MixedField(const char* label, float values[3],
                                  const std::array<bool, 3>& mixed, float speed,
                                  float minValue, float maxValue) {
     const float previous[3] = {values[0], values[1], values[2]};
+    // 欄全体（3成分＋ラベル）を1つの項目として扱い、ツールチップや
+    // アクティブ判定が欄のどこへのホバーでも効くようにする
+    // （ImGui標準の DragFloat3 と同じグループ方式）。
+    ImGui::BeginGroup();
     ImGui::PushID(label);
     const float spacing = ImGui::GetStyle().ItemInnerSpacing.x;
     const float totalWidth = ImGui::CalcItemWidth();
@@ -198,6 +202,7 @@ inline bool DragFloat3MixedField(const char* label, float values[3],
         ++labelEnd;
     }
     ImGui::TextUnformatted(label, labelEnd);
+    ImGui::EndGroup();
     if (!changed) {
         return false;
     }

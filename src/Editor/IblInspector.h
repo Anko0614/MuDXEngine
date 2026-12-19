@@ -1,5 +1,6 @@
 #pragma once
 
+#include "EditorTooltips.h"
 #include "InspectorFields.h"
 #include "imgui.h"
 #include "../Engine/IblMath.h"
@@ -13,6 +14,7 @@ namespace MuDX::Editor {
 inline bool DrawIblInspectorFields(Engine::IblSettings& settings) {
     bool changed = false;
     changed |= ImGui::Checkbox("Sky Lighting (IBL)", &settings.enabled);
+    ItemTip(kTipIblEnabled);
     if (!settings.enabled) {
         ImGui::TextDisabled("The fixed hemisphere ambient light is used.");
         return changed;
@@ -20,6 +22,7 @@ inline bool DrawIblInspectorFields(Engine::IblSettings& settings) {
 
     // スライダー範囲は ClampIblSettings の範囲と揃える。
     changed |= SliderFloatField("Environment Intensity", &settings.intensity, 0.0f, 4.0f);
+    NumericItemTip(kTipIblIntensity);
     ImGui::TextDisabled("The sky lights and reflects on materials.\n"
                         "It follows the sky settings above.");
     // スライダー範囲外の直接入力でも壊れた値を持ち込まない。

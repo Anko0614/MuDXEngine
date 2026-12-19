@@ -10,6 +10,7 @@
 #include <utility>
 #include <vector>
 
+#include "EditorTooltips.h"
 #include "imgui.h"
 
 #include "../Engine/IblMath.h"
@@ -614,6 +615,7 @@ inline SceneStatsPanelResult DrawSceneStatsPanelContent(
                 layout->heavyRows.push_back(
                     SceneStatsPanelLayout::RowRect{min.x, min.y, max.x, max.y, heavy.entityId});
             }
+            ItemTip(kTipStatsHeavyEntity);
             ImGui::PopID();
         }
         if (!stats.heavyEntities.empty()) {

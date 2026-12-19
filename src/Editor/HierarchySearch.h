@@ -9,6 +9,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "EditorTooltips.h"
 #include "imgui.h"
 
 namespace MuDX::Editor {
@@ -468,6 +469,7 @@ inline void DrawHierarchySearchControls(char* searchBuffer, std::size_t searchBu
         std::max(40.0f, ImGui::GetContentRegionAvail().x - reservedWidth));
     ImGui::InputTextWithHint("##HierarchySearch", "Search entities...", searchBuffer,
                              searchBufferSize);
+    ItemTip(kTipHierarchySearch);
     ImGui::SameLine();
     if (ImGui::Button(filterLabel, ImVec2(filterButtonWidth, 0.0f))) {
         ImGui::OpenPopup("HierarchyFilters");
@@ -475,10 +477,7 @@ inline void DrawHierarchySearchControls(char* searchBuffer, std::size_t searchBu
     if (layout) {
         RecordHierarchyFilterRect(layout, layout->filterButton, -1);
     }
-    if (ImGui::IsItemHovered()) {
-        ImGui::SetTooltip("Filter by components and other conditions.\n"
-                          "Selected components must all be present (AND).");
-    }
+    ItemTip(kTipHierarchyFilters);
     if (showClear) {
         ImGui::SameLine();
         if (ImGui::Button("Clear", ImVec2(clearButtonWidth, 0.0f))) {
@@ -488,9 +487,7 @@ inline void DrawHierarchySearchControls(char* searchBuffer, std::size_t searchBu
         if (layout) {
             RecordHierarchyFilterRect(layout, layout->clearButton, -1);
         }
-        if (ImGui::IsItemHovered()) {
-            ImGui::SetTooltip("Clear the search text and all filters.");
-        }
+        ItemTip(kTipHierarchySearchClear);
     }
 
     if (ImGui::BeginPopup("HierarchyFilters")) {
@@ -512,6 +509,7 @@ inline void DrawHierarchySearchControls(char* searchBuffer, std::size_t searchBu
                     RecordHierarchyFilterRect(layout, layout->componentItems[i],
                                               static_cast<int>(i));
                 }
+                ItemTip(kTipFilterComponent);
             }
             ImGui::EndTable();
         }
@@ -520,10 +518,12 @@ inline void DrawHierarchySearchControls(char* searchBuffer, std::size_t searchBu
         if (layout) {
             RecordHierarchyFilterRect(layout, layout->prefabOnlyItem, -1);
         }
+        ItemTip(kTipFilterPrefabOnly);
         ImGui::Checkbox("Roots only", &filters.rootOnly);
         if (layout) {
             RecordHierarchyFilterRect(layout, layout->rootOnlyItem, -1);
         }
+        ItemTip(kTipFilterRootsOnly);
         ImGui::Separator();
         ImGui::BeginDisabled(!filters.HasAny());
         if (ImGui::Button("Clear Filters")) {
@@ -532,6 +532,7 @@ inline void DrawHierarchySearchControls(char* searchBuffer, std::size_t searchBu
         if (layout) {
             RecordHierarchyFilterRect(layout, layout->clearFiltersItem, -1);
         }
+        ItemTip(kTipFilterClearFilters);
         ImGui::EndDisabled();
         ImGui::EndPopup();
     }

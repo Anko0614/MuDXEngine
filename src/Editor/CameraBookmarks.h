@@ -11,6 +11,7 @@
 #include <utility>
 #include <vector>
 
+#include "EditorTooltips.h"
 #include "imgui.h"
 #include "nlohmann/json.hpp"
 
@@ -579,6 +580,7 @@ inline CameraBookmarkPopupResult DrawCameraBookmarksPopup(
     ImGui::SetNextItemWidth(190.0f);
     ImGui::InputTextWithHint("##NewBookmarkName", "Name (optional)", ui.newNameBuffer,
                              sizeof(ui.newNameBuffer));
+    ItemTip(kTipBookmarkName);
     ImGui::SameLine();
     if (ImGui::Button("Save Current View")) {
         AddCameraBookmark(scene, currentView, ui.newNameBuffer);
@@ -589,6 +591,7 @@ inline CameraBookmarkPopupResult DrawCameraBookmarksPopup(
         layout->saveButtonMin = ImGui::GetItemRectMin();
         layout->saveButtonMax = ImGui::GetItemRectMax();
     }
+    ItemTip(kTipBookmarkSaveCurrent);
     ImGui::Separator();
 
     // 名前付きブックマーク一覧。
@@ -612,14 +615,17 @@ inline CameraBookmarkPopupResult DrawCameraBookmarksPopup(
                     const bool entered = ImGui::InputText(
                         "##RenameBookmark", ui.renameBuffer, sizeof(ui.renameBuffer),
                         ImGuiInputTextFlags_EnterReturnsTrue);
+                    ItemTip(kTipBookmarkName);
                     ImGui::SameLine();
                     const bool okClicked = ImGui::SmallButton("OK");
                     if (layout) {
                         layout->renameOkMin = ImGui::GetItemRectMin();
                         layout->renameOkMax = ImGui::GetItemRectMax();
                     }
+                    ItemTip(kTipConfirmButton);
                     ImGui::SameLine();
                     const bool cancelClicked = ImGui::SmallButton("Cancel");
+                    ItemTip(kTipDialogCancel);
                     if (entered || okClicked) {
                         if (!RenameCameraBookmark(scene, static_cast<int>(i),
                                                   ui.renameBuffer)
@@ -641,8 +647,8 @@ inline CameraBookmarkPopupResult DrawCameraBookmarksPopup(
                         layout->bookmarkRows.push_back(
                             {ImGui::GetItemRectMin(), ImGui::GetItemRectMax()});
                     }
-                    if (ImGui::IsItemHovered()) {
-                        ImGui::SetTooltip("%s\nClick to move the camera here.",
+                    if (ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip)) {
+                        ImGui::SetTooltip("%s\nクリックするとカメラがここへ移動します。",
                                           FormatEditorViewSummary(bookmark.view).c_str());
                     }
                     ImGui::SameLine();
@@ -656,6 +662,7 @@ inline CameraBookmarkPopupResult DrawCameraBookmarksPopup(
                         layout->renameButtons.push_back(
                             {ImGui::GetItemRectMin(), ImGui::GetItemRectMax()});
                     }
+                    ItemTip(kTipBookmarkRename);
                     ImGui::SameLine();
                     if (ImGui::SmallButton("Delete")) {
                         RemoveCameraBookmark(scene, static_cast<int>(i));
@@ -667,6 +674,7 @@ inline CameraBookmarkPopupResult DrawCameraBookmarksPopup(
                         layout->deleteButtons.push_back(
                             {ImGui::GetItemRectMin(), ImGui::GetItemRectMax()});
                     }
+                    ItemTip(kTipBookmarkDelete);
                 }
                 ImGui::PopID();
             }
@@ -703,12 +711,12 @@ inline CameraBookmarkPopupResult DrawCameraBookmarksPopup(
             layout->slotButtons[static_cast<std::size_t>(slot - 1)] = {
                 ImGui::GetItemRectMin(), ImGui::GetItemRectMax()};
         }
-        if (ImGui::IsItemHovered()) {
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip)) {
             if (occupied) {
-                ImGui::SetTooltip("Slot %d: %s\nClick to recall. Right-click for actions.",
+                ImGui::SetTooltip("スロット %d: %s\nクリックで呼び出し。右クリックで操作メニュー。",
                                   slot, FormatEditorViewSummary(*slotView).c_str());
             } else {
-                ImGui::SetTooltip("Slot %d is empty.\nRight-click to save the current view.",
+                ImGui::SetTooltip("スロット %d は空です。\n右クリックメニューから現在の視点を保存できます。",
                                   slot);
             }
         }
@@ -721,15 +729,18 @@ inline CameraBookmarkPopupResult DrawCameraBookmarksPopup(
                 layout->slotMenuSaveMin = ImGui::GetItemRectMin();
                 layout->slotMenuSaveMax = ImGui::GetItemRectMax();
             }
+            ItemTip(kTipBookmarkSlotSave);
             if (ImGui::MenuItem("Recall", nullptr, false, occupied)) {
                 result.recallRequested = true;
                 result.recallView = *slotView;
                 ImGui::CloseCurrentPopup();
             }
+            ItemTip(kTipBookmarkSlotRecall);
             if (ImGui::MenuItem("Clear", nullptr, false, occupied)) {
                 ClearBookmarkSlot(scene, slot);
                 result.changed = true;
             }
+            ItemTip(kTipBookmarkSlotClear);
             ImGui::EndPopup();
         }
         ImGui::PopID();

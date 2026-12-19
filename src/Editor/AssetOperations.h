@@ -11,6 +11,7 @@
 #include <utility>
 #include <vector>
 
+#include "EditorTooltips.h"
 #include "imgui.h"
 #include "nlohmann/json.hpp"
 
@@ -1682,6 +1683,7 @@ inline AssetOperationDialogLayout DrawAssetOperationDialogs(AssetOperationUiStat
         }
         layout.renameConfirmMin = ImGui::GetItemRectMin();
         layout.renameConfirmMax = ImGui::GetItemRectMax();
+        ItemTip(kTipAssetRenameConfirm);
         ImGui::EndDisabled();
         ImGui::SameLine();
         if (ImGui::Button("Cancel", {120.0f, 0.0f})) {
@@ -1689,6 +1691,7 @@ inline AssetOperationDialogLayout DrawAssetOperationDialogs(AssetOperationUiStat
         }
         layout.renameCancelMin = ImGui::GetItemRectMin();
         layout.renameCancelMax = ImGui::GetItemRectMax();
+        ItemTip(kTipDialogCancel);
         ImGui::EndPopup();
     }
 
@@ -1758,6 +1761,7 @@ inline AssetOperationDialogLayout DrawAssetOperationDialogs(AssetOperationUiStat
         }
         layout.deleteConfirmMin = ImGui::GetItemRectMin();
         layout.deleteConfirmMax = ImGui::GetItemRectMax();
+        ItemTip(kTipAssetDeleteConfirm);
         ImGui::EndDisabled();
         ImGui::SameLine();
         if (ImGui::Button("Cancel", {120.0f, 0.0f})) {
@@ -1765,6 +1769,7 @@ inline AssetOperationDialogLayout DrawAssetOperationDialogs(AssetOperationUiStat
         }
         layout.deleteCancelMin = ImGui::GetItemRectMin();
         layout.deleteCancelMax = ImGui::GetItemRectMax();
+        ItemTip(kTipDialogCancel);
         ImGui::EndPopup();
     }
 

@@ -3,6 +3,7 @@
 #include "BuildAssetCollect.h"
 #include "BuildAssetScan.h"
 #include "EditorSettings.h"
+#include "EditorTooltips.h"
 #include "FogInspector.h"
 #include "InspectorFields.h"
 #include "IblInspector.h"
@@ -62,16 +63,6 @@ Core::Vec3 UnprojectNdc(const Core::Mat4& inverseViewProjection, float ndcX, flo
     return {x * invW, y * invW, z * invW};
 }
 
-// Play中に構造変更ができない理由をツールチップで示す
-// （無効化されたアイテムでもホバー判定できるよう AllowWhenDisabled を使う）。
-void PlayStructureTooltip() {
-    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
-        ImGui::SetTooltip(
-            "Structural changes are disabled during Play.\n"
-            "Value edits apply immediately; press Stop to edit structure.");
-    }
-}
-
 const char* MeshTypeName(Engine::MeshType type) {
     switch (type) {
     case Engine::MeshType::Cube: return "Cube";
@@ -90,11 +81,24 @@ void LoadEditorFont(ImGuiIO& io) {
         "C:\\Windows\\Fonts\\meiryo.ttc",
         "C:\\Windows\\Fonts\\msgothic.ttc",
     };
+    // ツールチップ説明文で使う文字を確実に描画できるよう、日本語範囲へ
+    // 説明文の全文字を足した範囲を作る（範囲はフォントが使い続けるため
+    // 静的領域に保持する）。
+    static ImVector<ImWchar> glyphRanges;
+    if (glyphRanges.empty()) {
+        ImFontGlyphRangesBuilder builder;
+        builder.AddRanges(io.Fonts->GetGlyphRangesJapanese());
+        for (const char* text : kAllTooltipTexts) {
+            builder.AddText(text);
+        }
+        // 数値欄の末尾ヒントは一覧外のため、明示的に足す。
+        builder.AddText(kNumericTipSuffix);
+        builder.BuildRanges(&glyphRanges);
+    }
     ImFontConfig config;
     config.Flags |= ImFontFlags_NoLoadError; // 見つからない候補でアサートさせない
     for (const char* path : candidates) {
-        if (io.Fonts->AddFontFromFileTTF(path, 16.0f, &config,
-                                         io.Fonts->GetGlyphRangesJapanese())) {
+        if (io.Fonts->AddFontFromFileTTF(path, 16.0f, &config, glyphRanges.Data)) {
             return;
         }
     }
@@ -3899,9 +3903,11 @@ void EditorScene::DrawMenuBar() {
             if (ImGui::MenuItem("New Project...")) {
                 RequestAction(PendingAction::NewProject);
             }
+            ItemTipWithReason(m_playing, kTipMenuNewProject, kTipPlayFileReason);
             if (ImGui::MenuItem("Open Project...")) {
                 RequestAction(PendingAction::OpenProject);
             }
+            ItemTipWithReason(m_playing, kTipMenuOpenProject, kTipPlayFileReason);
             DrawRecentProjectsMenu();
             if (!m_projectPath.empty() && ImGui::MenuItem("Project Settings...")) {
                 m_settingsName = m_projectSettings.name;
@@ -3914,22 +3920,29 @@ void EditorScene::DrawMenuBar() {
                     m_projectSettings.autosaveIntervalMinutes;
                 m_projectSettingsRequested = true;
             }
+            if (!m_projectPath.empty()) {
+                ItemTipWithReason(m_playing, kTipMenuProjectSettings, kTipPlayFileReason);
+            }
             ImGui::Separator();
             if (ImGui::MenuItem("New Scene")) {
                 RequestAction(PendingAction::NewScene);
             }
+            ItemTipWithReason(m_playing, kTipMenuNewScene, kTipPlayFileReason);
             if (ImGui::MenuItem("Open Scene...")) {
                 RequestAction(PendingAction::OpenSceneDialog);
             }
+            ItemTipWithReason(m_playing, kTipMenuOpenScene, kTipPlayFileReason);
             DrawRecentScenesMenu();
             const std::string saveShortcut = m_shortcuts.ShortcutLabel("save_scene");
             if (ImGui::MenuItem("Save Scene",
                                 saveShortcut.empty() ? nullptr : saveShortcut.c_str())) {
                 SaveScene(false);
             }
+            ItemTipWithReason(m_playing, kTipMenuSaveScene, kTipPlayFileReason);
             if (ImGui::MenuItem("Save Scene As...")) {
                 SaveScene(true);
             }
+            ItemTipWithReason(m_playing, kTipMenuSaveSceneAs, kTipPlayFileReason);
             if (!m_projectPath.empty()) {
                 if (ImGui::MenuItem("Set Current Scene as Start Scene")) {
                     namespace fs = std::filesystem;
@@ -3951,16 +3964,19 @@ void EditorScene::DrawMenuBar() {
                                    "Save the scene inside the project folder first.");
                     }
                 }
+                ItemTipWithReason(m_playing, kTipMenuSetStartScene, kTipPlayFileReason);
             }
             ImGui::Separator();
             if (ImGui::MenuItem("Build Game...")) {
                 BuildGame();
             }
+            ItemTipWithReason(m_playing, kTipMenuBuildGame, kTipPlayFileReason);
             ImGui::EndDisabled();
             ImGui::Separator();
             if (ImGui::MenuItem("Exit")) {
                 m_engine->RequestExit();
             }
+            ItemTip(kTipMenuExit);
             ImGui::EndMenu();
         }
         if (ImGui::BeginMenu("Edit")) {
@@ -3985,23 +4001,28 @@ void EditorScene::DrawMenuBar() {
                                 m_undoHistory.CanUndo())) {
                 Undo();
             }
+            ItemTipWithReason(m_playing, kTipMenuUndo, kTipPlayEditReason);
             if (ImGui::MenuItem("Redo", labelOrNull(redoShortcut), false,
                                 m_undoHistory.CanRedo())) {
                 Redo();
             }
+            ItemTipWithReason(m_playing, kTipMenuRedo, kTipPlayEditReason);
             ImGui::Separator();
             if (ImGui::MenuItem("Duplicate", labelOrNull(duplicateShortcut), false,
                                 !m_selectedIds.empty())) {
                 DuplicateSelected();
             }
+            ItemTipWithReason(m_playing, kTipMenuDuplicate, kTipPlayEditReason);
             if (ImGui::MenuItem("Delete", labelOrNull(deleteShortcut), false,
                                 !m_selectedIds.empty())) {
                 DeleteSelection();
             }
+            ItemTipWithReason(m_playing, kTipMenuDelete, kTipPlayEditReason);
             if (ImGui::MenuItem("Frame Selected", labelOrNull(frameShortcut), false,
                                 !m_selectedIds.empty())) {
                 FocusSelected();
             }
+            ItemTipWithReason(m_playing, kTipMenuFrameSelected, kTipPlayEditReason);
             ImGui::EndDisabled();
             ImGui::Separator();
             // Play制御はPlay中のみ有効（一時停止とコマ送り）。
@@ -4012,18 +4033,22 @@ void EditorScene::DrawMenuBar() {
                     StartPlay();
                 }
             }
+            ItemTip(kTipMenuPlayStop);
             if (ImGui::MenuItem(m_paused ? "Resume" : "Pause", labelOrNull(pauseShortcut),
                                 false, m_playing)) {
                 SetPlayPaused(!m_paused);
             }
+            ItemTip(kTipMenuPauseResume);
             if (ImGui::MenuItem("Step One Frame", labelOrNull(stepShortcut), false,
                                 m_playing)) {
                 RequestStepFrame();
             }
+            ItemTip(kTipMenuStepFrame);
             ImGui::Separator();
             if (ImGui::MenuItem("Shortcuts...")) {
                 m_showShortcuts = true;
             }
+            ItemTip(kTipMenuShortcuts);
             ImGui::EndMenu();
         }
         if (ImGui::BeginMenu("View")) {
@@ -4046,26 +4071,38 @@ void EditorScene::DrawMenuBar() {
                                 m_currentAxisView == AxisView::Front)) {
                 GoToAxisView(AxisView::Front);
             }
+            ItemTipWithReason(m_playing || m_viewport2D, kTipMenuAxisView,
+                              m_playing ? kTipPlayViewReason : kTipView2dReason);
             if (ImGui::MenuItem("Back", viewLabelOrNull(backShortcut),
                                 m_currentAxisView == AxisView::Back)) {
                 GoToAxisView(AxisView::Back);
             }
+            ItemTipWithReason(m_playing || m_viewport2D, kTipMenuAxisView,
+                              m_playing ? kTipPlayViewReason : kTipView2dReason);
             if (ImGui::MenuItem("Right", viewLabelOrNull(rightShortcut),
                                 m_currentAxisView == AxisView::Right)) {
                 GoToAxisView(AxisView::Right);
             }
+            ItemTipWithReason(m_playing || m_viewport2D, kTipMenuAxisView,
+                              m_playing ? kTipPlayViewReason : kTipView2dReason);
             if (ImGui::MenuItem("Left", viewLabelOrNull(leftShortcut),
                                 m_currentAxisView == AxisView::Left)) {
                 GoToAxisView(AxisView::Left);
             }
+            ItemTipWithReason(m_playing || m_viewport2D, kTipMenuAxisView,
+                              m_playing ? kTipPlayViewReason : kTipView2dReason);
             if (ImGui::MenuItem("Top", viewLabelOrNull(topShortcut),
                                 m_currentAxisView == AxisView::Top)) {
                 GoToAxisView(AxisView::Top);
             }
+            ItemTipWithReason(m_playing || m_viewport2D, kTipMenuAxisView,
+                              m_playing ? kTipPlayViewReason : kTipView2dReason);
             if (ImGui::MenuItem("Bottom", viewLabelOrNull(bottomShortcut),
                                 m_currentAxisView == AxisView::Bottom)) {
                 GoToAxisView(AxisView::Bottom);
             }
+            ItemTipWithReason(m_playing || m_viewport2D, kTipMenuAxisView,
+                              m_playing ? kTipPlayViewReason : kTipView2dReason);
             ImGui::Separator();
             if (ImGui::MenuItem("Perspective", viewLabelOrNull(projectionShortcut),
                                 !m_editorOrtho)) {
@@ -4073,29 +4110,37 @@ void EditorScene::DrawMenuBar() {
                     ToggleEditorProjection();
                 }
             }
+            ItemTipWithReason(m_playing || m_viewport2D, kTipMenuPerspective,
+                              m_playing ? kTipPlayViewReason : kTipView2dReason);
             if (ImGui::MenuItem("Orthographic", viewLabelOrNull(projectionShortcut),
                                 m_editorOrtho)) {
                 if (!m_editorOrtho) {
                     ToggleEditorProjection();
                 }
             }
+            ItemTipWithReason(m_playing || m_viewport2D, kTipMenuOrthographic,
+                              m_playing ? kTipPlayViewReason : kTipView2dReason);
             ImGui::EndDisabled();
             ImGui::Separator();
             if (ImGui::MenuItem("Scene", nullptr, m_showSceneView)) {
                 m_showSceneView = !m_showSceneView;
             }
+            ItemTip(kTipMenuShowScene);
             if (ImGui::MenuItem("Game", nullptr, m_showGameView)) {
                 m_showGameView = !m_showGameView;
                 if (m_showGameView) {
                     m_gameFocusRequested = true;
                 }
             }
+            ItemTip(kTipMenuShowGame);
             if (ImGui::MenuItem("Scene Stats", nullptr, m_showSceneStats)) {
                 m_showSceneStats = !m_showSceneStats;
             }
+            ItemTip(kTipMenuShowSceneStats);
             if (ImGui::MenuItem("Asset References", nullptr, m_showAssetReferences)) {
                 m_showAssetReferences = !m_showAssetReferences;
             }
+            ItemTip(kTipMenuShowAssetReferences);
             // マルチビューポート（パネルをメインウィンドウ外へ出せる）。
             // ImGui初期化時に決まるため、切替は次回起動から反映される。
             if (ImGui::MenuItem("Multi-Viewport", nullptr, m_multiViewportSetting)) {
@@ -4105,12 +4150,11 @@ void EditorScene::DrawMenuBar() {
                                   ? "Editor: multi-viewport enabled (restart to apply)"
                                   : "Editor: multi-viewport disabled (restart to apply)");
             }
-            if (ImGui::IsItemHovered()) {
-                ImGui::SetTooltip("Allow panels to be dragged outside the main window.\n"
-                                  "Takes effect after restarting the editor.%s",
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip)) {
+                ImGui::SetTooltip("%s%s", kTipMenuMultiViewport,
                                   m_multiViewportSetting == m_multiViewportEnabled
                                       ? ""
-                                      : "\nRestart the editor to apply this change.");
+                                      : "\n変更を反映するにはエディタを再起動してください。");
             }
             ImGui::EndMenu();
         }
@@ -4119,6 +4163,7 @@ void EditorScene::DrawMenuBar() {
             if (ImGui::Button("Stop")) {
                 StopPlay();
             }
+            ItemTip(kTipToolbarStop);
             // 一時停止の切り替え（ショートカットでも可）。一時停止中は強調表示する。
             // クリックで m_paused が反転するため、Push/Pop の判定は描画前の値で揃える。
             const bool pauseHighlighted = m_paused;
@@ -4131,12 +4176,12 @@ void EditorScene::DrawMenuBar() {
             if (pauseHighlighted) {
                 ImGui::PopStyleColor();
             }
-            if (ImGui::IsItemHovered()) {
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip)) {
                 const std::string pauseShortcut = m_shortcuts.ShortcutLabel("toggle_pause");
                 if (pauseShortcut.empty()) {
-                    ImGui::SetTooltip("Pause / resume simulation");
+                    ImGui::SetTooltip("%s", kTipToolbarPause);
                 } else {
-                    ImGui::SetTooltip("Pause / resume simulation (%s)",
+                    ImGui::SetTooltip("%s (%s)", kTipToolbarPause,
                                       pauseShortcut.c_str());
                 }
             }
@@ -4145,14 +4190,13 @@ void EditorScene::DrawMenuBar() {
             if (ImGui::IsItemActive()) {
                 RequestStepFrame();
             }
-            if (ImGui::IsItemHovered()) {
-                ImGui::SetTooltip("Advance one fixed step (1/60s). Hold to keep stepping.");
-            }
+            ItemTip(kTipToolbarStep);
             // 時間倍率。固定ステップの蓄積とアニメーション進行に掛かる。
             ImGui::SetNextItemWidth(90.0f);
             if (SliderFloatField("Speed", &m_timeScale, 0.1f, 2.0f, "%.2fx")) {
                 m_engine->SetTimeScale(m_timeScale);
             }
+            NumericItemTip(kTipToolbarSpeed);
             if (m_paused) {
                 ImGui::TextColored({1.0f, 0.75f, 0.3f, 1.0f}, "Paused");
             } else {
@@ -4161,7 +4205,8 @@ void EditorScene::DrawMenuBar() {
             ImGui::Separator();
             // Play中もSceneビューでギズモの値を試せるよう、ツール切替と
             // スナップを出す（W/E/RキーはSceneビュー上でのみ効く）。
-            const auto playToolButton = [this](const char* label, int operation) {
+            const auto playToolButton = [this](const char* label, int operation,
+                                               const char* tooltip) {
                 const bool active = m_gizmoOperation == operation;
                 if (active) {
                     ImGui::PushStyleColor(ImGuiCol_Button, {0.25f, 0.45f, 0.85f, 1.0f});
@@ -4169,15 +4214,18 @@ void EditorScene::DrawMenuBar() {
                 if (ImGui::Button(label)) {
                     m_gizmoOperation = operation;
                 }
+                ItemTip(tooltip);
                 if (active) {
                     ImGui::PopStyleColor();
                 }
             };
-            playToolButton("Move", 0);
-            playToolButton("Rotate", 1);
-            playToolButton("Scale", 2);
+            playToolButton("Move", 0, kTipGizmoMove);
+            playToolButton("Rotate", 1, kTipGizmoRotate);
+            playToolButton("Scale", 2, kTipGizmoScale);
             ImGui::Checkbox("Local", &m_gizmoLocal);
+            ItemTip(kTipGizmoLocal);
             ImGui::Checkbox("Snap", &m_snapEnabled);
+            ItemTip(kTipSnapEnabled);
             if (!m_selectedIds.empty()) {
                 ImGui::Separator();
                 ImGui::TextDisabled("%zu selected", m_selectedIds.size());
@@ -4186,8 +4234,10 @@ void EditorScene::DrawMenuBar() {
             if (ImGui::Button("Play")) {
                 StartPlay();
             }
+            ItemTip(kTipToolbarPlay);
             ImGui::Separator();
-            const auto toolButton = [this](const char* label, int operation) {
+            const auto toolButton = [this](const char* label, int operation,
+                                           const char* tooltip) {
                 const bool active = m_gizmoOperation == operation;
                 if (active) {
                     ImGui::PushStyleColor(ImGuiCol_Button, {0.25f, 0.45f, 0.85f, 1.0f});
@@ -4195,6 +4245,7 @@ void EditorScene::DrawMenuBar() {
                 if (ImGui::Button(label)) {
                     m_gizmoOperation = operation;
                 }
+                ItemTip(tooltip);
                 if (active) {
                     ImGui::PopStyleColor();
                 }
@@ -4208,19 +4259,24 @@ void EditorScene::DrawMenuBar() {
             const std::string moveLabel = toolLabel("Move", "gizmo_move");
             const std::string rotateLabel = toolLabel("Rotate", "gizmo_rotate");
             const std::string scaleLabel = toolLabel("Scale", "gizmo_scale");
-            toolButton(moveLabel.c_str(), 0);
-            toolButton(rotateLabel.c_str(), 1);
-            toolButton(scaleLabel.c_str(), 2);
+            toolButton(moveLabel.c_str(), 0, kTipGizmoMove);
+            toolButton(rotateLabel.c_str(), 1, kTipGizmoRotate);
+            toolButton(scaleLabel.c_str(), 2, kTipGizmoScale);
             ImGui::Checkbox("Local", &m_gizmoLocal);
+            ItemTip(kTipGizmoLocal);
             ImGui::Separator();
             // スナップ設定（Ctrl押下中も一時的に有効になる）。
             ImGui::Checkbox("Snap", &m_snapEnabled);
+            ItemTip(kTipSnapEnabled);
             ImGui::SetNextItemWidth(56.0f);
             DragFloatFieldFormatted("Move##SnapMove", &m_snapMove, 0.01f, 0.01f, 10.0f, "%.2f");
+            NumericItemTip(kTipSnapMove);
             ImGui::SetNextItemWidth(56.0f);
             DragFloatFieldFormatted("Rot##SnapRotate", &m_snapRotateDegrees, 0.5f, 1.0f, 180.0f, "%.0f");
+            NumericItemTip(kTipSnapRotate);
             ImGui::SetNextItemWidth(56.0f);
             DragFloatFieldFormatted("Scale##SnapScale", &m_snapScale, 0.01f, 0.01f, 10.0f, "%.2f");
+            NumericItemTip(kTipSnapScale);
             if (!m_selectedIds.empty()) {
                 ImGui::Separator();
                 ImGui::TextDisabled("%zu selected", m_selectedIds.size());
@@ -4301,7 +4357,7 @@ void EditorScene::DrawHierarchyNode(
             const bool open = ImGui::TreeNodeEx(entity.name.c_str(), flags);
             if (isPrefabRoot) {
                 ImGui::PopStyleColor();
-                if (ImGui::IsItemHovered()) {
+                if (ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip)) {
                     ImGui::SetTooltip("Prefab: %s", entity.prefabPath.c_str());
                 }
             }
@@ -4380,12 +4436,15 @@ void EditorScene::DrawHierarchyNode(
                 if (ImGui::MenuItem("Duplicate")) {
                     m_pendingDuplicateIds = SelectionRoots();
                 }
+                StructuralItemTip(m_playing, kTipHierarchyDuplicate);
                 if (ImGui::MenuItem("Create Prefab")) {
                     m_pendingCreatePrefab = true;
                 }
+                StructuralItemTip(m_playing, kTipHierarchyCreatePrefab);
                 if (ImGui::MenuItem("Delete")) {
                     m_pendingDeleteIds = SelectionRoots();
                 }
+                StructuralItemTip(m_playing, kTipHierarchyDeleteEntity);
                 ImGui::EndDisabled();
                 ImGui::EndPopup();
             }
@@ -4486,9 +4545,9 @@ void EditorScene::HandleHierarchyEntityDropTarget(std::uint32_t targetId) {
     DrawHierarchyDropIndicator(plan, zone);
     if (plan.verdict != HierarchyDropVerdict::Allowed) {
         if (m_playing) {
-            ImGui::SetTooltip("Structural changes are disabled during Play.");
+            ImGui::SetTooltip("Play中は構造の変更ができません。");
         } else if (m_hierarchyFilterActive) {
-            ImGui::SetTooltip("Reordering is disabled while searching.");
+            ImGui::SetTooltip("検索中は並び替えができません。");
         } else {
             ImGui::SetTooltip("%s", HierarchyDropDeniedReason(plan.verdict));
         }
@@ -4534,10 +4593,8 @@ void EditorScene::DrawHierarchyPanel() {
     if (ImGui::InputText("Scene Name", sceneNameBuffer, sizeof(sceneNameBuffer))) {
         m_scene.name = sceneNameBuffer;
     }
+    StructuralItemTip(m_playing, kTipHierarchySceneName);
     ImGui::EndDisabled();
-    if (m_playing) {
-        PlayStructureTooltip();
-    }
 
     ImGui::BeginDisabled(m_playing);
     if (ImGui::Button("+ Add Cube")) {
@@ -4546,19 +4603,15 @@ void EditorScene::DrawHierarchyPanel() {
         SetSingleSelection(entity.id);
         m_selectionAnchorId = entity.id;
     }
+    StructuralItemTip(m_playing, kTipHierarchyAddCube);
     ImGui::EndDisabled();
-    if (m_playing) {
-        PlayStructureTooltip();
-    }
     ImGui::SameLine();
     ImGui::BeginDisabled(m_playing || m_selectedIds.empty());
     if (ImGui::Button("Delete")) {
         DeleteSelection();
     }
+    StructuralItemTip(m_playing, kTipHierarchyDelete);
     ImGui::EndDisabled();
-    if (m_playing) {
-        PlayStructureTooltip();
-    }
 
     // 検索ボックス（部分一致、大文字小文字を区別しない）とコンポーネント条件。
     // 名前と条件の両方を満たすエンティティとその祖先だけを表示する。選択自体は
@@ -4669,9 +4722,9 @@ void EditorScene::DrawHierarchyPanel() {
                 DrawHierarchyDropIndicator(plan, HierarchyDropZone::Before);
                 if (plan.verdict != HierarchyDropVerdict::Allowed) {
                     if (m_playing) {
-                        ImGui::SetTooltip("Structural changes are disabled during Play.");
+                        ImGui::SetTooltip("Play中は構造の変更ができません。");
                     } else if (filter.filtering) {
-                        ImGui::SetTooltip("Reordering is disabled while searching.");
+                        ImGui::SetTooltip("検索中は並び替えができません。");
                     } else {
                         ImGui::SetTooltip("%s", HierarchyDropDeniedReason(plan.verdict));
                     }
@@ -4707,19 +4760,33 @@ void EditorScene::DrawCreateEntityMenuItems(std::uint32_t parentId) {
         m_pendingCreateParent = parentId;
     };
     if (ImGui::MenuItem("Create Empty")) request(0);
+    ItemTip(kTipCreateEmpty);
     if (ImGui::MenuItem("Create Cube")) request(1);
+    ItemTip(kTipCreateCube);
     if (ImGui::MenuItem("Create Sphere")) request(2);
+    ItemTip(kTipCreateSphere);
     if (ImGui::MenuItem("Create Cylinder")) request(3);
+    ItemTip(kTipCreateCylinder);
     if (ImGui::MenuItem("Create Plane")) request(4);
+    ItemTip(kTipCreatePlane);
     if (ImGui::MenuItem("Create Sprite")) request(5);
+    ItemTip(kTipCreateSprite);
     if (ImGui::MenuItem("Create Particle System")) request(6);
+    ItemTip(kTipCreateParticleSystem);
     if (ImGui::MenuItem("Create Audio Source")) request(7);
+    ItemTip(kTipCreateAudioSource);
     if (ImGui::MenuItem("Create Text")) request(8);
+    ItemTip(kTipCreateText);
     if (ImGui::MenuItem("Create Camera")) request(9);
+    ItemTip(kTipCreateCamera);
     if (ImGui::MenuItem("Create Light")) request(10);
+    ItemTip(kTipCreateLight);
     if (ImGui::MenuItem("Create UI Image")) request(11);
+    ItemTip(kTipCreateUiImage);
     if (ImGui::MenuItem("Create UI Text")) request(12);
+    ItemTip(kTipCreateUiText);
     if (ImGui::MenuItem("Create UI Button")) request(13);
+    ItemTip(kTipCreateUiButton);
 }
 
 void EditorScene::ExecutePendingHierarchyAction() {
@@ -4868,10 +4935,8 @@ void EditorScene::DrawProjectPanel() {
             ImportAssetFile(path);
         }
     }
+    ItemTipWithReason(m_playing, kTipProjectImportAsset, kTipPlayFileReason);
     ImGui::EndDisabled();
-    if (m_playing) {
-        PlayStructureTooltip();
-    }
     ImGui::SameLine();
     ImGui::TextDisabled(m_projectPath.empty() ? "assets/ under the scene folder"
                                               : "project assets/");
@@ -4886,11 +4951,13 @@ void EditorScene::DrawProjectPanel() {
                                                      : 0.0f)));
     ImGui::InputTextWithHint("##AssetSearch", "Search assets...", m_assetSearchBuffer,
                              sizeof(m_assetSearchBuffer));
+    ItemTip(kTipProjectSearch);
     if (hasSearchText) {
         ImGui::SameLine();
         if (ImGui::Button("Clear", ImVec2(clearButtonWidth, 0.0f))) {
             m_assetSearchBuffer[0] = '\0';
         }
+        ItemTip(kTipProjectSearchClear);
     }
     const std::string searchText = m_assetSearchBuffer;
 
@@ -4901,13 +4968,16 @@ void EditorScene::DrawProjectPanel() {
     if (ImGui::RadioButton("List", &viewMode, 0)) {
         m_assetViewMode = AssetViewMode::List;
     }
+    ItemTip(kTipProjectViewList);
     ImGui::SameLine();
     if (ImGui::RadioButton("Grid", &viewMode, 1)) {
         m_assetViewMode = AssetViewMode::Grid;
     }
+    ItemTip(kTipProjectViewGrid);
     ImGui::SameLine();
     ImGui::SetNextItemWidth(120.0f);
     SliderFloatField("Thumbnail Size", &m_thumbnailSize, 48.0f, 128.0f, "%.0f");
+    NumericItemTip(kTipProjectThumbnailSize);
     ImGui::Separator();
 
     // プロジェクトのシーン一覧（ダブルクリックで開く。開始シーンには印を付ける）。
@@ -4959,7 +5029,9 @@ void EditorScene::DrawProjectPanel() {
                 m_selectedAssetPath = sceneEntry.relative;
             }
             if (ImGui::IsItemHovered()) {
-                ImGui::SetTooltip("%s", sceneEntry.relative.c_str());
+                if (ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip)) {
+                    ImGui::SetTooltip("%s", sceneEntry.relative.c_str());
+                }
                 if (!m_playing && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
                     RequestAction(PendingAction::OpenSceneFile, sceneEntry.fullPath);
                 }
@@ -4969,18 +5041,22 @@ void EditorScene::DrawProjectPanel() {
                 if (ImGui::MenuItem("Open", nullptr, false, !m_playing)) {
                     RequestAction(PendingAction::OpenSceneFile, sceneEntry.fullPath);
                 }
+                ItemTipWithReason(m_playing, kTipSceneEntryOpen, kTipPlayFileReason);
                 if (ImGui::MenuItem("Show References")) {
                     m_showAssetReferences = true;
                     m_assetRefFocusRequested = true;
                 }
+                ItemTip(kTipAssetShowReferences);
                 ImGui::Separator();
                 if (ImGui::MenuItem("Rename", nullptr, false, !m_playing)) {
                     RequestAssetRename(m_assetOpUi, sceneEntry.relative, false);
                 }
+                ItemTipWithReason(m_playing, kTipAssetRename, kTipPlayFileReason);
                 if (ImGui::MenuItem("Delete", nullptr, false, !m_playing)) {
                     RequestAssetDelete(m_assetOpUi, MakeAssetOperationContext(),
                                        sceneEntry.relative, false);
                 }
+                ItemTipWithReason(m_playing, kTipAssetDelete, kTipPlayFileReason);
                 ImGui::EndPopup();
             }
             ImGui::PopID();
@@ -4994,6 +5070,7 @@ void EditorScene::DrawProjectPanel() {
         if (ImGui::Button("New Folder")) {
             RequestCreateFolder(m_assetOpUi, "assets");
         }
+        ItemTipWithReason(m_playing, kTipProjectNewFolder, kTipPlayFileReason);
         ImGui::EndDisabled();
         ImGui::End();
         return;
@@ -5104,7 +5181,7 @@ void EditorScene::DrawAssetTreeNode(const AssetTreeNode& node, bool forceOpen) {
         const bool open =
             ImGui::TreeNodeEx(node.path.c_str(), flags, "%s (%d)", node.name.c_str(),
                               static_cast<int>(CountAssetFiles(node)));
-        if (ImGui::IsItemHovered()) {
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip)) {
             ImGui::SetTooltip("%s", node.path.c_str());
         }
         HandleAssetFolderInteraction(node);
@@ -5135,26 +5212,32 @@ void EditorScene::DrawAssetTreeNode(const AssetTreeNode& node, bool forceOpen) {
 
 void EditorScene::HandleAssetItemInteraction(const AssetTreeNode& node) {
     if (ImGui::IsItemHovered()) {
-        const auto stampIt = m_assetStamps.find(node.path);
-        const bool pending = stampIt != m_assetStamps.end() &&
-                             m_thumbnailQueue.IsPending(node.path, stampIt->second);
-        // 走査済みであれば参照件数も添える（現在のシーン分を含む）。
-        std::string usageText;
-        if (m_assetRefCacheValid) {
-            const std::size_t usageCount =
-                CountAssetReferences(m_assetRefIndex, node.path) +
-                CurrentSceneReferenceHits(m_scene, ReferenceCurrentScenePath(), node.path)
-                    .size();
-            usageText = usageCount == 0
-                            ? "\nNot used anywhere"
-                            : "\nUsed in " + std::to_string(usageCount) + " place(s)";
-        }
-        if (pending) {
-            ImGui::SetTooltip("%s\n%s%s\nGenerating thumbnail...", node.path.c_str(),
-                              AssetKindName(node.kind), usageText.c_str());
-        } else {
-            ImGui::SetTooltip("%s\n%s%s", node.path.c_str(), AssetKindName(node.kind),
-                              usageText.c_str());
+        // 説明表示と参照件数の走査は、表示遅延を過ぎてから行う
+        // （タイルをなぞるだけの移動で毎フレーム走査しないため）。
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip)) {
+            const auto stampIt = m_assetStamps.find(node.path);
+            const bool pending = stampIt != m_assetStamps.end() &&
+                                 m_thumbnailQueue.IsPending(node.path, stampIt->second);
+            // 走査済みであれば参照件数も添える（現在のシーン分を含む）。
+            std::string usageText;
+            if (m_assetRefCacheValid) {
+                const std::size_t usageCount =
+                    CountAssetReferences(m_assetRefIndex, node.path) +
+                    CurrentSceneReferenceHits(m_scene, ReferenceCurrentScenePath(), node.path)
+                        .size();
+                usageText = usageCount == 0
+                                ? "\nどこでも使われていません"
+                                : "\n" + std::to_string(usageCount) + " か所で使われています";
+            }
+            if (pending) {
+                ImGui::SetTooltip("%s\n%s%s\nサムネイル生成中...\n%s", node.path.c_str(),
+                                  AssetKindName(node.kind), usageText.c_str(),
+                                  kTipAssetTileHint);
+            } else {
+                ImGui::SetTooltip("%s\n%s%s\n%s", node.path.c_str(),
+                                  AssetKindName(node.kind), usageText.c_str(),
+                                  kTipAssetTileHint);
+            }
         }
         if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
             m_pendingAssetPath = node.path;
@@ -5185,21 +5268,25 @@ void EditorScene::HandleAssetItemInteraction(const AssetTreeNode& node) {
                 m_pendingAssetPath = node.path;
                 m_pendingAssetCreate = true;
             }
+            StructuralItemTip(m_playing, kTipAssetInstantiate);
         } else {
             if (ImGui::MenuItem("Apply")) {
                 m_pendingAssetPath = node.path;
                 m_pendingAssetCreate = false;
             }
+            ItemTip(kTipAssetApply);
             if (ImGui::MenuItem("Create Entity", nullptr, false, !m_playing)) {
                 m_pendingAssetPath = node.path;
                 m_pendingAssetCreate = true;
             }
+            StructuralItemTip(m_playing, kTipAssetCreateEntity);
         }
         ImGui::Separator();
         if (ImGui::MenuItem("Show References")) {
             m_showAssetReferences = true;
             m_assetRefFocusRequested = true;
         }
+        ItemTip(kTipAssetShowReferences);
         ImGui::Separator();
         DrawAssetOperationMenuItems(node.path, false);
         ImGui::EndPopup();
@@ -5210,12 +5297,15 @@ void EditorScene::DrawAssetOperationMenuItems(const std::string& path, bool isFo
     if (ImGui::MenuItem("Rename", nullptr, false, !m_playing)) {
         RequestAssetRename(m_assetOpUi, path, isFolder);
     }
+    ItemTipWithReason(m_playing, kTipAssetRename, kTipPlayFileReason);
     if (ImGui::MenuItem("Delete", nullptr, false, !m_playing)) {
         RequestAssetDelete(m_assetOpUi, MakeAssetOperationContext(), path, isFolder);
     }
+    ItemTipWithReason(m_playing, kTipAssetDelete, kTipPlayFileReason);
     if (ImGui::MenuItem("New Folder", nullptr, false, !m_playing)) {
         RequestCreateFolder(m_assetOpUi, isFolder ? path : AssetParentPath(path));
     }
+    ItemTipWithReason(m_playing, kTipAssetNewFolder, kTipPlayFileReason);
 }
 
 void EditorScene::HandleAssetFolderInteraction(const AssetTreeNode& node) {
@@ -5247,6 +5337,7 @@ void EditorScene::HandleAssetFolderInteraction(const AssetTreeNode& node) {
             if (ImGui::MenuItem("New Folder", nullptr, false, !m_playing)) {
                 RequestCreateFolder(m_assetOpUi, "assets");
             }
+            ItemTipWithReason(m_playing, kTipAssetNewFolder, kTipPlayFileReason);
         } else {
             DrawAssetOperationMenuItems(node.path, true);
         }
@@ -5272,6 +5363,7 @@ void EditorScene::HandleAssetsRootInteraction(const char* idScope) {
         if (ImGui::MenuItem("New Folder", nullptr, false, !m_playing)) {
             RequestCreateFolder(m_assetOpUi, "assets");
         }
+        ItemTipWithReason(m_playing, kTipAssetNewFolder, kTipPlayFileReason);
         ImGui::EndPopup();
     }
     ImGui::PopID();
@@ -5609,8 +5701,14 @@ void EditorScene::DrawAssetBreadcrumb() {
         if (isCurrent) {
             ImGui::PopStyleColor();
         }
-        if (ImGui::IsItemHovered()) {
-            ImGui::SetTooltip("%s", segments[i].path.c_str());
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip)) {
+            if (isCurrent) {
+                ImGui::SetTooltip("%s\n現在のフォルダです。\n"
+                                  "アセットをドロップすると移動できます（Play中は不可）。",
+                                  segments[i].path.c_str());
+            } else {
+                ImGui::SetTooltip("%s\n%s", segments[i].path.c_str(), kTipBreadcrumbFolder);
+            }
         }
         // 区間へのドロップで、そのフォルダへ移動できる（上位への移動手段）。
         if (!m_playing && ImGui::BeginDragDropTarget()) {
@@ -5630,6 +5728,7 @@ void EditorScene::DrawAssetBreadcrumb() {
                 if (ImGui::MenuItem("New Folder", nullptr, false, !m_playing)) {
                     RequestCreateFolder(m_assetOpUi, "assets");
                 }
+                ItemTipWithReason(m_playing, kTipAssetNewFolder, kTipPlayFileReason);
             } else {
                 DrawAssetOperationMenuItems(segments[i].path, true);
             }
@@ -5651,7 +5750,10 @@ void EditorScene::DrawAssetFolderTile(const AssetTreeNode& node, float tileWidth
     const ImVec2 tileMax = ImGui::GetItemRectMax();
     const bool hovered = ImGui::IsItemHovered();
     if (hovered) {
-        ImGui::SetTooltip("%s\nFolder", node.path.c_str());
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip)) {
+            ImGui::SetTooltip("%s\nフォルダ（ダブルクリックで中へ入ります）",
+                              node.path.c_str());
+        }
         if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
             // フォルダへ入る。検索中に入った場合はフォルダ表示へ戻す。
             m_assetGridFolder = node.path;
@@ -5703,6 +5805,7 @@ void EditorScene::HandleAssetGridBackgroundInteraction(const std::string& folder
         if (ImGui::MenuItem("New Folder", nullptr, false, !m_playing)) {
             RequestCreateFolder(m_assetOpUi, folderPath);
         }
+        ItemTipWithReason(m_playing, kTipAssetNewFolder, kTipPlayFileReason);
         ImGui::EndPopup();
     }
     ImGui::PopID();
@@ -5948,7 +6051,28 @@ bool EditorScene::DrawInspectorSection(InspectorSection section, const char* lab
     ImGui::SetNextItemAllowOverlap();
     ImGui::SetNextItemOpen(open, ImGuiCond_Always);
     const bool nowOpen = ImGui::CollapsingHeader(label);
-    if (ImGui::IsItemToggledOpen()) {
+    // ツールチップ表示で直前項目が変わる前に、開閉トグルの判定を済ませる。
+    const bool toggledOpen = ImGui::IsItemToggledOpen();
+    // 見出しにカーソルを乗せると、その欄の役割を説明する。
+    switch (section) {
+    case InspectorSection::Transform: ItemTip(kTipSectionTransform); break;
+    case InspectorSection::Prefab: ItemTip(kTipSectionPrefab); break;
+    case InspectorSection::MeshRenderer: ItemTip(kTipSectionMeshRenderer); break;
+    case InspectorSection::SpriteRenderer: ItemTip(kTipSectionSpriteRenderer); break;
+    case InspectorSection::TextRenderer: ItemTip(kTipSectionTextRenderer); break;
+    case InspectorSection::AudioSource: ItemTip(kTipSectionAudioSource); break;
+    case InspectorSection::ParticleEmitter: ItemTip(kTipSectionParticleEmitter); break;
+    case InspectorSection::Animator: ItemTip(kTipSectionAnimator); break;
+    case InspectorSection::Light: ItemTip(kTipSectionLight); break;
+    case InspectorSection::Camera: ItemTip(kTipSectionCamera); break;
+    case InspectorSection::Rotator: ItemTip(kTipSectionRotator); break;
+    case InspectorSection::Collider: ItemTip(kTipSectionCollider); break;
+    case InspectorSection::Rigidbody: ItemTip(kTipSectionRigidbody); break;
+    case InspectorSection::Script: ItemTip(kTipSectionScript); break;
+    case InspectorSection::UiElement: ItemTip(kTipSectionUiElement); break;
+    case InspectorSection::Count: break;
+    }
+    if (toggledOpen) {
         if (nowOpen) {
             m_closedInspectorSections.erase(key);
         } else {
@@ -5966,10 +6090,8 @@ bool EditorScene::DrawInspectorSection(InspectorSection section, const char* lab
         if (ImGui::SmallButton("Remove")) {
             removeClicked = true;
         }
+        StructuralItemTip(m_playing, kTipRemoveComponent);
         ImGui::EndDisabled();
-        if (m_playing) {
-            PlayStructureTooltip();
-        }
         ImGui::PopID();
     }
     return nowOpen && !removeClicked;
@@ -6070,6 +6192,7 @@ void EditorScene::DrawAnimationPreviewControls(Engine::Entity& entity) {
         }
         ImGui::EndCombo();
     }
+    ItemTip(kTipPreviewMotion);
     const PreviewEntry& selected = entries[selectedIndex];
 
     bool previewPlaying = previewActive && preview.playing;
@@ -6088,10 +6211,12 @@ void EditorScene::DrawAnimationPreviewControls(Engine::Entity& entity) {
             m_animationSystem.SetPreviewPlaying(!preview.playing);
         }
     }
+    ItemTip(kTipPreviewPlayPause);
     ImGui::SameLine();
     if (ImGui::Button("Stop Preview")) {
         m_animationSystem.StopPreview();
     }
+    ItemTip(kTipPreviewStop);
     // ボタン操作で変わったプレビュー状態を同一フレームの表示へ反映する。
     previewActive = m_animationSystem.IsPreviewActiveFor(entity.id);
     previewPlaying = previewActive && m_animationSystem.GetPreview().playing;
@@ -6121,10 +6246,12 @@ void EditorScene::DrawAnimationPreviewControls(Engine::Entity& entity) {
         }
         m_animationSystem.SetPreviewTime(seekTime);
     }
+    NumericItemTip(kTipPreviewTime);
     ImGui::Text("%.2f / %.2f s", seekTime, duration);
     if (ImGui::Checkbox("Preview Loop", &m_previewLoop) && previewActive) {
         m_animationSystem.SetPreviewLoop(m_previewLoop);
     }
+    ItemTip(kTipPreviewLoop);
     ImGui::SameLine();
     if (SliderFloatField("Preview Speed", &m_previewSpeed, 0.1f, 2.0f, "%.2fx") &&
         previewActive) {
@@ -6132,6 +6259,7 @@ void EditorScene::DrawAnimationPreviewControls(Engine::Entity& entity) {
         // 直接入力の範囲外値（100など）は実効速度へ寄せて表示と揃える。
         m_previewSpeed = m_animationSystem.GetPreview().speed;
     }
+    NumericItemTip(kTipPreviewSpeed);
 }
 
 void EditorScene::DrawInspectorPanel() {
@@ -6156,12 +6284,13 @@ void EditorScene::DrawInspectorPanel() {
             CopySelectionToEditScene();
         }
         ImGui::EndDisabled();
-        if (!canCopy && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+        if (canCopy) {
+            ItemTip(kTipCopyToEditScene);
+        } else if (ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip)) {
             ImGui::SetTooltip(
                 m_selectedIds.empty()
-                    ? "Select an entity to copy its values to the edit scene."
-                    : "Unavailable after a scene transition: the edit scene is the "
-                      "scene from when Play started.");
+                    ? "値をコピーするエンティティを選択してください。"
+                    : "シーン遷移後は使えません（編集用シーンはPlay開始時のシーンです）。");
         }
         ImGui::Separator();
     }
@@ -6174,6 +6303,7 @@ void EditorScene::DrawInspectorPanel() {
         ImGui::Separator();
         ImGui::Text("Scene");
         ImGui::TextDisabled("Sky (background)");
+        ItemTip(kTipSceneSkyHeader);
         SkyInspectorCallbacks skyCallbacks;
         skyCallbacks.pickTexture = [this]() {
             const std::wstring path = ShowFileDialog(m_engine->GetWindow().GetHandle(),
@@ -6186,12 +6316,15 @@ void EditorScene::DrawInspectorPanel() {
         DrawSkyInspectorFields(m_scene.sky, skyCallbacks);
         ImGui::Separator();
         ImGui::TextDisabled("Environment Lighting");
+        ItemTip(kTipSceneIblHeader);
         DrawIblInspectorFields(m_scene.ibl);
         ImGui::Separator();
         ImGui::TextDisabled("Post Process (HDR)");
+        ItemTip(kTipScenePostHeader);
         DrawPostProcessInspectorFields(m_scene.postProcess);
         ImGui::Separator();
         ImGui::TextDisabled("Fog");
+        ItemTip(kTipSceneFogHeader);
         DrawFogInspectorFields(m_scene.fog);
         ImGui::End();
         return;
@@ -6276,10 +6409,13 @@ void EditorScene::DrawInspectorPanel() {
                 }
                 const bool positionChanged =
                     DragFloat3MixedField("Position", position, positionMixed, 0.05f, 0.0f, 0.0f);
+                NumericItemTip(kTipTransformPosition);
                 const bool rotationChanged =
                     DragFloat3MixedField("Rotation", rotationDeg, rotationMixed, 0.5f, 0.0f, 0.0f);
+                NumericItemTip(kTipTransformRotation);
                 const bool scaleChanged =
                     DragFloat3MixedField("Scale", scale, scaleMixed, 0.02f, 0.01f, 100.0f);
+                NumericItemTip(kTipTransformScale);
                 if (positionChanged || rotationChanged || scaleChanged) {
                     if (!m_multiDragSession.active) {
                         // 変化した最初のフレームで開始値を控える（適用前の現在値）。
@@ -6325,14 +6461,13 @@ void EditorScene::DrawInspectorPanel() {
         if (ImGui::Button("Duplicate Selected")) {
             DuplicateSelected();
         }
+        StructuralItemTip(m_playing, kTipMenuDuplicate);
         ImGui::SameLine();
         if (ImGui::Button("Delete Selected")) {
             DeleteSelection();
         }
+        StructuralItemTip(m_playing, kTipMenuDelete);
         ImGui::EndDisabled();
-        if (m_playing) {
-            PlayStructureTooltip();
-        }
         ImGui::End();
         return;
     }
@@ -6374,10 +6509,8 @@ void EditorScene::DrawInspectorPanel() {
         m_nameEditActive = false;
         CopyUtf8Truncated(m_nameEditBuffer, sizeof(m_nameEditBuffer), entity->name);
     }
+    StructuralItemTip(m_playing, kTipInspectorName);
     ImGui::EndDisabled();
-    if (m_playing) {
-        PlayStructureTooltip();
-    }
 
     // 親。
     const Engine::Entity* parent = m_scene.FindEntity(entity->parentId);
@@ -6398,10 +6531,8 @@ void EditorScene::DrawInspectorPanel() {
         }
         ImGui::EndCombo();
     }
+    StructuralItemTip(m_playing, kTipInspectorParent);
     ImGui::EndDisabled();
-    if (m_playing) {
-        PlayStructureTooltip();
-    }
 
     // プレハブ欄（インスタンス選択時のみ）。
     if (const std::uint32_t prefabRootId = m_scene.FindPrefabInstanceRoot(entity->id)) {
@@ -6415,6 +6546,7 @@ void EditorScene::DrawInspectorPanel() {
                     SetSingleSelection(prefabRootId);
                     m_selectionAnchorId = prefabRootId;
                 }
+                ItemTip(kTipPrefabSelectRoot);
             } else {
                 // 個別の上書きは保持しない方式のため、Applyで全インスタンスが揃う。
                 ImGui::TextDisabled("Apply overwrites the prefab and updates all instances.");
@@ -6423,20 +6555,20 @@ void EditorScene::DrawInspectorPanel() {
                     m_pendingPrefabAction = PrefabAction::Apply;
                     m_pendingPrefabRootId = prefabRootId;
                 }
+                StructuralItemTip(m_playing, kTipPrefabApply);
                 ImGui::SameLine();
                 if (ImGui::Button("Revert")) {
                     m_pendingPrefabAction = PrefabAction::Revert;
                     m_pendingPrefabRootId = prefabRootId;
                 }
+                StructuralItemTip(m_playing, kTipPrefabRevert);
                 ImGui::SameLine();
                 if (ImGui::Button("Unpack")) {
                     m_pendingPrefabAction = PrefabAction::Unpack;
                     m_pendingPrefabRootId = prefabRootId;
                 }
+                StructuralItemTip(m_playing, kTipPrefabUnpack);
                 ImGui::EndDisabled();
-                if (m_playing) {
-                    PlayStructureTooltip();
-                }
             }
         }
     }
@@ -6445,17 +6577,20 @@ void EditorScene::DrawInspectorPanel() {
     if (ImGui::Button("Expand All")) {
         m_closedInspectorSections.clear();
     }
+    ItemTip(kTipInspectorExpandAll);
     ImGui::SameLine();
     if (ImGui::Button("Collapse All")) {
         for (int i = 0; i < static_cast<int>(InspectorSection::Count); ++i) {
             m_closedInspectorSections.insert(i);
         }
     }
+    ItemTip(kTipInspectorCollapseAll);
 
     // Transform。
     bool removeTransform = false; // Transformは外せないため使わない
     if (DrawInspectorSection(InspectorSection::Transform, "Transform", false, removeTransform)) {
         DragFloat3Field("Position", &entity->transform.position.x, 0.05f);
+        NumericItemTip(kTipTransformPosition);
         float rotationDeg[3] = {entity->transform.rotation.x * kRadToDeg,
                                 entity->transform.rotation.y * kRadToDeg,
                                 entity->transform.rotation.z * kRadToDeg};
@@ -6464,7 +6599,9 @@ void EditorScene::DrawInspectorPanel() {
                                           rotationDeg[1] * kDegToRad,
                                           rotationDeg[2] * kDegToRad};
         }
+        NumericItemTip(kTipTransformRotation);
         DragFloat3Field("Scale", &entity->transform.scale.x, 0.02f, 0.01f, 100.0f);
+        NumericItemTip(kTipTransformScale);
     }
 
     // MeshRenderer。
@@ -6482,6 +6619,7 @@ void EditorScene::DrawInspectorPanel() {
                 }
                 ImGui::EndCombo();
             }
+            ItemTip(kTipMeshKind);
             if (entity->meshRenderer->mesh == Engine::MeshType::Custom) {
                 const std::string modelLabel = entity->meshRenderer->modelPath.empty()
                                                    ? "(Drop .obj / .fbx / Click to select)"
@@ -6506,11 +6644,16 @@ void EditorScene::DrawInspectorPanel() {
                     }
                     ImGui::EndDragDropTarget();
                 }
+                ItemTip(kTipMeshModel);
                 ImGui::SameLine();
                 ImGui::TextUnformatted("Model");
+                ItemTip(kTipMeshModel); // ラベル側ホバーでも説明を出す
             }
             ColorEdit3Field("Color", &entity->meshRenderer->color.r);
+            ItemTip(kTipMeshColor);
             ImGui::Checkbox("Checker Texture", &entity->meshRenderer->checkerTexture);
+            ItemTip(kTipMeshCheckerTexture);
+            ImGui::PushID("MeshTexture");
             {
                 const std::string textureLabel = entity->meshRenderer->texturePath.empty()
                                                      ? "(Drop texture / Click to select)"
@@ -6537,16 +6680,21 @@ void EditorScene::DrawInspectorPanel() {
                     }
                     ImGui::EndDragDropTarget();
                 }
+                ItemTip(kTipMeshTexture);
                 ImGui::SameLine();
                 ImGui::TextUnformatted("Texture");
+                ItemTip(kTipMeshTexture); // ラベル側ホバーでも説明を出す
                 if (!entity->meshRenderer->texturePath.empty()) {
                     ImGui::SameLine();
                     if (ImGui::Button("Clear Texture")) {
                         entity->meshRenderer->texturePath.clear();
                     }
+                    ItemTip(kTipMeshClearTexture);
                 }
             }
+            ImGui::PopID();
             DragFloatField("UV Repeat", &entity->meshRenderer->uvRepeat, 0.1f, 0.1f, 50.0f);
+            NumericItemTip(kTipMeshUvRepeat);
             // マテリアルの上書き（-1: モデル側の値を使う）。
             {
                 bool useModelMaterial = entity->meshRenderer->materialRoughness < 0.0f &&
@@ -6555,18 +6703,24 @@ void EditorScene::DrawInspectorPanel() {
                     entity->meshRenderer->materialRoughness = useModelMaterial ? -1.0f : 0.5f;
                     entity->meshRenderer->materialMetallic = useModelMaterial ? -1.0f : 0.0f;
                 }
+                ItemTip(kTipMeshUseModelMaterial);
                 if (!useModelMaterial) {
                     SliderFloatField("Roughness", &entity->meshRenderer->materialRoughness,
                                        0.0f, 1.0f);
+                    NumericItemTip(kTipMaterialRoughness);
                     SliderFloatField("Metallic", &entity->meshRenderer->materialMetallic, 0.0f,
                                        1.0f);
+                    NumericItemTip(kTipMaterialMetallic);
                 }
             }
             // 発光（emissive）。モデル側の発光とは別に加算され、影の中でも光る。
             // 強さを1より大きくするとブルームで光って見える。
             ColorEdit3Field("Emissive Color", &entity->meshRenderer->emissiveColor.r);
+            ItemTip(kTipEmissiveColor);
             SliderFloatField("Emissive Intensity", &entity->meshRenderer->emissiveIntensity,
                                0.0f, 8.0f);
+            NumericItemTip(kTipEmissiveIntensity);
+            ImGui::PushID("EmissiveTexture");
             {
                 const std::string emissiveLabel =
                     entity->meshRenderer->emissiveTexturePath.empty()
@@ -6592,15 +6746,19 @@ void EditorScene::DrawInspectorPanel() {
                     }
                     ImGui::EndDragDropTarget();
                 }
+                ItemTip(kTipEmissiveTexture);
                 ImGui::SameLine();
                 ImGui::TextUnformatted("Emissive Texture");
+                ItemTip(kTipEmissiveTexture); // ラベル側ホバーでも説明を出す
                 if (!entity->meshRenderer->emissiveTexturePath.empty()) {
                     ImGui::SameLine();
                     if (ImGui::Button("Clear Emissive Texture")) {
                         entity->meshRenderer->emissiveTexturePath.clear();
                     }
+                    ItemTip(kTipEmissiveClearTexture);
                 }
             }
+            ImGui::PopID();
         }
         if (removeMeshRenderer) {
             entity->meshRenderer.reset();
@@ -6635,20 +6793,28 @@ void EditorScene::DrawInspectorPanel() {
                 }
                 ImGui::EndDragDropTarget();
             }
+            ItemTip(kTipSpriteTexture);
             ImGui::SameLine();
             ImGui::TextUnformatted("Texture");
+            ItemTip(kTipSpriteTexture); // ラベル側ホバーでも説明を出す
             if (!entity->spriteRenderer->texturePath.empty()) {
                 ImGui::SameLine();
                 if (ImGui::Button("Clear Texture")) {
                     entity->spriteRenderer->texturePath.clear();
                 }
+                ItemTip(kTipMeshClearTexture);
             }
             ColorEdit4Field("Color", &entity->spriteRenderer->color.r);
+            ItemTip(kTipSpriteColor);
             DragFloat2Field("Size", &entity->spriteRenderer->size.x, 0.05f, 0.01f, 100.0f);
+            NumericItemTip(kTipSpriteSize);
             ImGui::Checkbox("Flip X", &entity->spriteRenderer->flipX);
+            ItemTip(kTipSpriteFlipX);
             ImGui::SameLine();
             ImGui::Checkbox("Flip Y", &entity->spriteRenderer->flipY);
+            ItemTip(kTipSpriteFlipY);
             DragIntField("Sorting Order", &entity->spriteRenderer->sortingOrder, 1.0f, -100, 100);
+            NumericItemTip(kTipSortingOrder);
         }
         if (removeSpriteRenderer) {
             entity->spriteRenderer.reset();
@@ -6667,6 +6833,7 @@ void EditorScene::DrawInspectorPanel() {
                                           ImVec2(-1.0f, 60.0f))) {
                 entity->textRenderer->text = textBuffer;
             }
+            ItemTip(kTipTextContent);
             const std::string fontLabel = entity->textRenderer->fontPath.empty()
                                               ? "(Default font / Click to select)"
                                               : entity->textRenderer->fontPath;
@@ -6690,23 +6857,30 @@ void EditorScene::DrawInspectorPanel() {
                 }
                 ImGui::EndDragDropTarget();
             }
+            ItemTip(kTipTextFont);
             ImGui::SameLine();
             ImGui::TextUnformatted("Font");
+            ItemTip(kTipTextFont); // ラベル側ホバーでも説明を出す
             if (!entity->textRenderer->fontPath.empty()) {
                 ImGui::SameLine();
                 if (ImGui::Button("Clear Font")) {
                     entity->textRenderer->fontPath.clear();
                 }
+                ItemTip(kTipTextClearFont);
             }
             DragFloatField("Size", &entity->textRenderer->size, 0.02f, 0.01f, 100.0f);
+            NumericItemTip(kTipTextSize);
             ColorEdit4Field("Color", &entity->textRenderer->color.r);
+            ItemTip(kTipTextColor);
             const char* alignments[] = {"Left", "Center", "Right"};
             int alignmentIndex = static_cast<int>(entity->textRenderer->alignment);
             if (ImGui::Combo("Alignment", &alignmentIndex, alignments, 3)) {
                 entity->textRenderer->alignment =
                     static_cast<Engine::TextAlignment>(alignmentIndex);
             }
+            ItemTip(kTipTextAlignment);
             DragIntField("Sorting Order", &entity->textRenderer->sortingOrder, 1.0f, -100, 100);
+            NumericItemTip(kTipSortingOrder);
         }
         if (removeTextRenderer) {
             entity->textRenderer.reset();
@@ -6748,21 +6922,27 @@ void EditorScene::DrawInspectorPanel() {
                 }
                 ImGui::EndDragDropTarget();
             }
+            ItemTip(kTipAudioClip);
             ImGui::SameLine();
             ImGui::TextUnformatted("Clip");
+            ItemTip(kTipAudioClip); // ラベル側ホバーでも説明を出す
             const bool volumeChanged =
                 SliderFloatField("Volume", &entity->audioSource->volume, 0.0f, 1.0f);
+            NumericItemTip(kTipAudioVolume);
             const bool pitchChanged =
                 SliderFloatField("Pitch", &entity->audioSource->pitch, 0.0f, 2.0f);
+            NumericItemTip(kTipAudioPitch);
             if (m_playing && (volumeChanged || pitchChanged)) {
                 // 再生中のシーン音源へ即時反映する。
                 m_engine->GetAudio().SetSceneSourceParameters(
                     entity->id, entity->audioSource->volume, entity->audioSource->pitch);
             }
             const bool loopChanged = ImGui::Checkbox("Loop", &entity->audioSource->loop);
+            ItemTip(kTipAudioLoop);
             ImGui::SameLine();
             const bool playOnStartChanged =
                 ImGui::Checkbox("Play On Start", &entity->audioSource->playOnStart);
+            ItemTip(kTipAudioPlayOnStart);
             if (m_playing && (loopChanged || playOnStartChanged)) {
                 m_engine->GetAudio().RestartSceneSource(m_scene, entity->id);
             }
@@ -6774,10 +6954,12 @@ void EditorScene::DrawInspectorPanel() {
                                           entity->audioSource->volume, entity->audioSource->loop,
                                           entity->audioSource->pitch);
             }
+            ItemTipWithReason(m_playing, kTipAudioPreviewPlay, kTipAudioPreviewPlayReason);
             ImGui::SameLine();
             if (ImGui::Button("Stop All")) {
                 m_engine->GetAudio().StopAll();
             }
+            ItemTipWithReason(m_playing, kTipAudioStopAll, kTipAudioPreviewPlayReason);
             ImGui::EndDisabled();
         }
         if (removeAudioSource) {
@@ -6815,44 +6997,68 @@ void EditorScene::DrawInspectorPanel() {
                 }
                 ImGui::EndDragDropTarget();
             }
+            ItemTip(kTipParticleTexture);
             ImGui::SameLine();
             ImGui::TextUnformatted("Texture");
+            ItemTip(kTipParticleTexture); // ラベル側ホバーでも説明を出す
             if (!emitter.texturePath.empty()) {
                 ImGui::SameLine();
                 if (ImGui::Button("Clear Texture")) {
                     emitter.texturePath.clear();
                 }
+                ItemTip(kTipMeshClearTexture);
             }
             DragIntField("Max Particles", &emitter.maxParticles, 1.0f, 1, 10000);
+            NumericItemTip(kTipParticleMaxParticles);
             DragFloatField("Emission Rate", &emitter.emissionRate, 0.5f, 0.0f, 10000.0f);
+            NumericItemTip(kTipParticleEmissionRate);
             DragIntField("Burst Count", &emitter.burstCount, 1.0f, 0, 10000);
+            NumericItemTip(kTipParticleBurstCount);
             DragFloatField("Lifetime Min", &emitter.lifetimeMin, 0.02f, 0.01f, 100.0f);
+            NumericItemTip(kTipParticleLifetimeMin);
             DragFloatField("Lifetime Max", &emitter.lifetimeMax, 0.02f, 0.01f, 100.0f);
+            NumericItemTip(kTipParticleLifetimeMax);
             DragFloatField("Speed Min", &emitter.speedMin, 0.05f, 0.0f, 1000.0f);
+            NumericItemTip(kTipParticleSpeedMin);
             DragFloatField("Speed Max", &emitter.speedMax, 0.05f, 0.0f, 1000.0f);
+            NumericItemTip(kTipParticleSpeedMax);
             DragFloat3Field("Direction", &emitter.direction.x, 0.05f);
+            NumericItemTip(kTipParticleDirection);
             SliderFloatField("Spread Angle", &emitter.spreadAngle, 0.0f, 180.0f);
+            NumericItemTip(kTipParticleSpreadAngle);
             DragFloat3Field("Gravity", &emitter.gravity.x, 0.05f);
+            NumericItemTip(kTipParticleGravity);
             DragFloatField("Start Size", &emitter.startSize, 0.01f, 0.0f, 100.0f);
+            NumericItemTip(kTipParticleStartSize);
             DragFloatField("End Size", &emitter.endSize, 0.01f, 0.0f, 100.0f);
+            NumericItemTip(kTipParticleEndSize);
             ColorEdit4Field("Start Color", &emitter.startColor.r);
+            ItemTip(kTipParticleStartColor);
             ColorEdit4Field("End Color", &emitter.endColor.r);
+            ItemTip(kTipParticleEndColor);
             DragFloatField("Rotation Speed", &emitter.rotationSpeed, 1.0f, -3600.0f, 3600.0f);
+            NumericItemTip(kTipParticleRotationSpeed);
             ImGui::Checkbox("Loop", &emitter.loop);
+            ItemTip(kTipParticleLoop);
             ImGui::SameLine();
             ImGui::Checkbox("Play On Start", &emitter.playOnStart);
+            ItemTip(kTipParticlePlayOnStart);
             ImGui::SameLine();
             ImGui::Checkbox("World Space", &emitter.worldSpace);
+            ItemTip(kTipParticleWorldSpace);
             const char* blendModes[] = {"Alpha", "Additive"};
             int blendIndex = static_cast<int>(emitter.blendMode);
             if (ImGui::Combo("Blend Mode", &blendIndex, blendModes, 2)) {
                 emitter.blendMode = static_cast<Engine::ParticleBlendMode>(blendIndex);
             }
+            ItemTip(kTipParticleBlendMode);
             DragIntField("Sorting Order", &emitter.sortingOrder, 1.0f, -100, 100);
+            NumericItemTip(kTipSortingOrder);
             if (ImGui::Button("Emit Burst")) {
                 m_particleSystem.Emit(m_scene, entity->id,
                                       emitter.burstCount > 0 ? emitter.burstCount : 20);
             }
+            ItemTip(kTipParticleEmitBurst);
         }
         if (removeParticleEmitter) {
             entity->particleEmitter.reset();
@@ -6867,8 +7073,11 @@ void EditorScene::DrawInspectorPanel() {
         if (DrawInspectorSection(InspectorSection::Animator, "Animator", true, removeAnimator)) {
             Engine::AnimatorComponent& animator = *entity->animator;
             ImGui::Checkbox("Idle (Breathing / Head Sway)", &animator.idleEnabled);
+            ItemTip(kTipAnimatorIdle);
             ImGui::Checkbox("Blink (eye_close)", &animator.blinkEnabled);
+            ItemTip(kTipAnimatorBlink);
             SliderFloatField("Speed", &animator.speed, 0.0f, 2.0f);
+            NumericItemTip(kTipAnimatorSpeed);
             {
                 const std::string motionLabel = animator.motionPath.empty()
                                                     ? "(Drop .fbx / Click to select)"
@@ -6897,8 +7106,10 @@ void EditorScene::DrawInspectorPanel() {
                     }
                     ImGui::EndDragDropTarget();
                 }
+                ItemTip(kTipAnimatorMotion);
                 ImGui::SameLine();
                 ImGui::TextUnformatted("Motion");
+                ItemTip(kTipAnimatorMotion); // ラベル側ホバーでも説明を出す
             }
             if (!animator.motionPath.empty()) {
                 const std::vector<std::string> clipNames =
@@ -6915,9 +7126,13 @@ void EditorScene::DrawInspectorPanel() {
                     }
                     ImGui::EndCombo();
                 }
+                ItemTip(kTipAnimatorClip);
                 ImGui::Checkbox("Loop", &animator.loop);
+                ItemTip(kTipAnimatorLoop);
                 ImGui::Checkbox("Play On Start", &animator.playing);
+                ItemTip(kTipAnimatorPlayOnStart);
                 ImGui::Checkbox("Idle With Clip", &animator.idleWithClip);
+                ItemTip(kTipAnimatorIdleWithClip);
                 if (ImGui::Button("Play")) {
                     if (animator.HasStateMachine()) {
                         const std::string current =
@@ -6931,10 +7146,12 @@ void EditorScene::DrawInspectorPanel() {
                         m_animationSystem.PlayAnimation(entity->id, animator.clipName);
                     }
                 }
+                ItemTip(kTipAnimatorPlay);
                 ImGui::SameLine();
                 if (ImGui::Button("Stop")) {
                     m_animationSystem.StopAnimation(entity->id);
                 }
+                ItemTip(kTipAnimatorStop);
                 ImGui::SameLine();
                 ImGui::TextUnformatted(m_animationSystem.IsAnimationPlaying(entity->id)
                                            ? "Playing"
@@ -6957,8 +7174,10 @@ void EditorScene::DrawInspectorPanel() {
                     }
                     ImGui::EndCombo();
                 }
+                ItemTip(kTipAnimatorRootMotion);
                 if (animator.rootMotionMode == Engine::RootMotionMode::InPlace) {
                     ImGui::Checkbox("Keep Vertical Motion", &animator.rootMotionKeepY);
+                    ItemTip(kTipAnimatorKeepVerticalMotion);
                 }
             }
             ImGui::Separator();
@@ -6991,6 +7210,7 @@ void EditorScene::DrawInspectorPanel() {
                 if (ImGui::Button("Restart State Machine")) {
                     m_animationSystem.RestartStateMachine(entity->id);
                 }
+                ItemTip(kTipAnimatorRestartStateMachine);
             }
             // パラメータ一覧。
             ImGui::TextUnformatted("Parameters");
@@ -7018,6 +7238,7 @@ void EditorScene::DrawInspectorPanel() {
                     m_animationSystem.NotifyParameterRenamed(entity->id, oldName,
                                                              parameter.name);
                 }
+                StructuralItemTip(m_playing, kTipAnimatorParamName);
                 ImGui::SameLine();
                 const char* typeNames[] = {"Float", "Bool", "Trigger"};
                 int typeIndex = static_cast<int>(parameter.type);
@@ -7025,17 +7246,21 @@ void EditorScene::DrawInspectorPanel() {
                 if (ImGui::Combo("##ParamType", &typeIndex, typeNames, 3)) {
                     parameter.type = static_cast<Engine::AnimatorParameterType>(typeIndex);
                 }
+                StructuralItemTip(m_playing, kTipAnimatorParamType);
                 ImGui::SameLine();
                 if (parameter.type == Engine::AnimatorParameterType::Float) {
                     ImGui::SetNextItemWidth(80.0f);
                     DragFloatField("##ParamDefault", &parameter.defaultFloat, 0.05f);
+                    StructuralNumericItemTip(m_playing, kTipAnimatorParamDefault);
                 } else if (parameter.type == Engine::AnimatorParameterType::Bool) {
                     ImGui::Checkbox("##ParamDefault", &parameter.defaultBool);
+                    StructuralItemTip(m_playing, kTipAnimatorParamDefault);
                 }
                 ImGui::SameLine();
                 if (ImGui::Button("X")) {
                     removeParameter = static_cast<int>(i);
                 }
+                StructuralItemTip(m_playing, kTipDeleteEntry);
                 ImGui::PopID();
             }
             if (removeParameter >= 0) {
@@ -7072,6 +7297,7 @@ void EditorScene::DrawInspectorPanel() {
                 parameter.name = "param" + std::to_string(suffix);
                 animator.parameters.push_back(std::move(parameter));
             }
+            StructuralItemTip(m_playing, kTipAnimatorAddParameter);
             ImGui::EndDisabled();
             if (m_playing && !animator.parameters.empty()) {
                 // 実行時パラメータの操作欄（Play中のみ。保存されない）。
@@ -7086,6 +7312,7 @@ void EditorScene::DrawInspectorPanel() {
                             m_animationSystem.SetAnimatorFloat(entity->id, parameter.name,
                                                                value);
                         }
+                        NumericItemTip(kTipRuntimeParamFloat);
                     } else if (parameter.type == Engine::AnimatorParameterType::Bool) {
                         bool value = m_animationSystem.GetAnimatorBool(entity->id,
                                                                        parameter.name);
@@ -7093,10 +7320,12 @@ void EditorScene::DrawInspectorPanel() {
                             m_animationSystem.SetAnimatorBool(entity->id, parameter.name,
                                                               value);
                         }
+                        ItemTip(kTipRuntimeParamBool);
                     } else {
                         if (ImGui::Button(("Set Trigger: " + parameter.name).c_str())) {
                             m_animationSystem.SetAnimatorTrigger(entity->id, parameter.name);
                         }
+                        ItemTip(kTipRuntimeParamTrigger);
                         ImGui::SameLine();
                         ImGui::TextDisabled(m_animationSystem.IsAnimatorTriggerSet(
                                                 entity->id, parameter.name)
@@ -7135,10 +7364,12 @@ void EditorScene::DrawInspectorPanel() {
                     }
                     m_animationSystem.NotifyStateRenamed(entity->id, oldName, state.name);
                 }
+                StructuralItemTip(m_playing, kTipAnimatorStateName);
                 ImGui::SameLine();
                 if (ImGui::Button("X")) {
                     removeState = static_cast<int>(i);
                 }
+                StructuralItemTip(m_playing, kTipDeleteEntry);
                 ImGui::EndDisabled();
                 const std::string stateMotionLabel =
                     state.motionPath.empty() ? "(Animator Motion)" : state.motionPath;
@@ -7164,8 +7395,10 @@ void EditorScene::DrawInspectorPanel() {
                     }
                     ImGui::EndDragDropTarget();
                 }
+                ItemTip(kTipAnimatorStateMotion);
                 ImGui::SameLine();
                 ImGui::TextUnformatted("Motion");
+                ItemTip(kTipAnimatorStateMotion); // ラベル側ホバーでも説明を出す
                 const std::string effectiveMotion =
                     state.motionPath.empty() ? animator.motionPath : state.motionPath;
                 if (!effectiveMotion.empty()) {
@@ -7182,9 +7415,12 @@ void EditorScene::DrawInspectorPanel() {
                         }
                         ImGui::EndCombo();
                     }
+                    ItemTip(kTipAnimatorStateClip);
                 }
                 SliderFloatField("State Speed", &state.speed, 0.0f, 2.0f);
+                NumericItemTip(kTipAnimatorStateSpeed);
                 ImGui::Checkbox("State Loop", &state.loop);
+                ItemTip(kTipAnimatorStateLoop);
                 {
                     // ステートごとのルートモーション上書き（既定はAnimator設定）。
                     static const char* kStateRootMotionLabels[] = {
@@ -7200,6 +7436,7 @@ void EditorScene::DrawInspectorPanel() {
                         }
                         ImGui::EndCombo();
                     }
+                    ItemTip(kTipAnimatorStateRootMotion);
                 }
                 ImGui::Separator();
                 ImGui::PopID();
@@ -7239,6 +7476,7 @@ void EditorScene::DrawInspectorPanel() {
                 state.name = "State" + std::to_string(suffix);
                 animator.states.push_back(std::move(state));
             }
+            StructuralItemTip(m_playing, kTipAnimatorAddState);
             ImGui::EndDisabled();
             if (animator.HasStateMachine()) {
                 const std::string defaultLabel =
@@ -7253,6 +7491,7 @@ void EditorScene::DrawInspectorPanel() {
                     }
                     ImGui::EndCombo();
                 }
+                ItemTip(kTipAnimatorDefaultState);
             }
             // 遷移一覧。
             ImGui::TextUnformatted("Transitions");
@@ -7278,6 +7517,7 @@ void EditorScene::DrawInspectorPanel() {
                     }
                     ImGui::EndCombo();
                 }
+                StructuralItemTip(m_playing, kTipAnimatorTransitionFrom);
                 ImGui::SameLine();
                 ImGui::TextUnformatted("->");
                 ImGui::SameLine();
@@ -7291,18 +7531,24 @@ void EditorScene::DrawInspectorPanel() {
                     }
                     ImGui::EndCombo();
                 }
+                StructuralItemTip(m_playing, kTipAnimatorTransitionTo);
                 ImGui::SameLine();
                 if (ImGui::Button("X")) {
                     removeTransition = static_cast<int>(i);
                 }
+                StructuralItemTip(m_playing, kTipDeleteEntry);
                 ImGui::EndDisabled();
                 ImGui::Checkbox("Has Exit Time", &transition.hasExitTime);
+                ItemTip(kTipAnimatorHasExitTime);
                 if (transition.hasExitTime) {
                     SliderFloatField("Exit Time", &transition.exitTime, 0.0f, 1.0f);
+                    NumericItemTip(kTipAnimatorExitTime);
                 }
                 SliderFloatField("Transition Duration", &transition.transitionDuration,
                                  0.0f, 5.0f);
+                NumericItemTip(kTipAnimatorTransitionDuration);
                 ImGui::Checkbox("Can Interrupt", &transition.canInterrupt);
+                ItemTip(kTipAnimatorCanInterrupt);
                 int removeCondition = -1;
                 for (std::size_t c = 0; c < transition.conditions.size(); ++c) {
                     Engine::TransitionCondition& condition = transition.conditions[c];
@@ -7318,6 +7564,7 @@ void EditorScene::DrawInspectorPanel() {
                         }
                         ImGui::EndCombo();
                     }
+                    StructuralItemTip(m_playing, kTipAnimatorCondParam);
                     ImGui::SameLine();
                     const char* kindNames[] = {"Greater", "Less", "True", "False", "Trigger"};
                     int kindIndex = static_cast<int>(condition.kind);
@@ -7326,18 +7573,21 @@ void EditorScene::DrawInspectorPanel() {
                         condition.kind =
                             static_cast<Engine::TransitionConditionKind>(kindIndex);
                     }
+                    StructuralItemTip(m_playing, kTipAnimatorCondKind);
                     ImGui::EndDisabled();
                     if (condition.kind == Engine::TransitionConditionKind::FloatGreater ||
                         condition.kind == Engine::TransitionConditionKind::FloatLess) {
                         ImGui::SameLine();
                         ImGui::SetNextItemWidth(80.0f);
                         DragFloatField("##CondThreshold", &condition.threshold, 0.05f);
+                        NumericItemTip(kTipAnimatorCondThreshold);
                     }
                     ImGui::SameLine();
                     ImGui::BeginDisabled(m_playing);
                     if (ImGui::Button("X")) {
                         removeCondition = static_cast<int>(c);
                     }
+                    StructuralItemTip(m_playing, kTipDeleteEntry);
                     ImGui::EndDisabled();
                     ImGui::PopID();
                 }
@@ -7352,6 +7602,7 @@ void EditorScene::DrawInspectorPanel() {
                     }
                     transition.conditions.push_back(std::move(condition));
                 }
+                StructuralItemTip(m_playing, kTipAnimatorAddCondition);
                 ImGui::EndDisabled();
                 ImGui::Separator();
                 ImGui::PopID();
@@ -7370,13 +7621,16 @@ void EditorScene::DrawInspectorPanel() {
                                               : animator.states[0].name;
                 animator.transitions.push_back(std::move(transition));
             }
+            StructuralItemTip(m_playing, kTipAnimatorAddTransition);
             ImGui::EndDisabled();
             // スプリングボーン（髪・スカート等の揺れ物理）。
             ImGui::Separator();
             ImGui::TextUnformatted("Spring Bones");
             ImGui::Checkbox("Spring Enabled", &animator.springEnabled);
+            ItemTip(kTipAnimatorSpringEnabled);
             const Engine::ModelSkeleton* skeleton = m_sceneRenderer.GetModelSkeleton(*entity);
-            const auto boneCombo = [&](const char* label, std::string& boneName) {
+            const auto boneCombo = [&](const char* label, std::string& boneName,
+                                       const char* tooltip) {
                 if (skeleton && !skeleton->bones.empty()) {
                     if (ImGui::BeginCombo(label, boneName.c_str())) {
                         for (const Engine::ModelBone& bone : skeleton->bones) {
@@ -7393,6 +7647,7 @@ void EditorScene::DrawInspectorPanel() {
                         boneName = boneBuffer;
                     }
                 }
+                StructuralItemTip(m_playing, tooltip);
             };
             // チェーン構成（対象ボーン・追加削除・自動検出）は構造のためPlay中は変更できない。
             ImGui::BeginDisabled(m_playing);
@@ -7424,6 +7679,7 @@ void EditorScene::DrawInspectorPanel() {
                     }
                 }
             }
+            StructuralItemTip(m_playing, kTipAnimatorAutoDetectSpringBones);
             ImGui::EndDisabled();
             if (!skeleton) {
                 ImGui::TextUnformatted("(skinned FBX model required)");
@@ -7433,19 +7689,25 @@ void EditorScene::DrawInspectorPanel() {
                 Engine::SpringBoneChain& chain = animator.springChains[i];
                 ImGui::PushID(static_cast<int>(4000 + i));
                 ImGui::Checkbox("##ChainEnabled", &chain.enabled);
+                ItemTip(kTipAnimatorChainEnabled);
                 ImGui::SameLine();
                 ImGui::BeginDisabled(m_playing);
                 ImGui::SetNextItemWidth(160.0f);
-                boneCombo("##ChainRoot", chain.rootBoneName);
+                boneCombo("##ChainRoot", chain.rootBoneName, kTipAnimatorChainRoot);
                 ImGui::SameLine();
                 if (ImGui::Button("X")) {
                     removeChain = static_cast<int>(i);
                 }
+                StructuralItemTip(m_playing, kTipDeleteEntry);
                 ImGui::EndDisabled();
                 SliderFloatField("Stiffness", &chain.stiffness, 0.0f, 1.0f);
+                NumericItemTip(kTipAnimatorStiffness);
                 SliderFloatField("Damping", &chain.damping, 0.0f, 1.0f);
+                NumericItemTip(kTipAnimatorDamping);
                 SliderFloatField("Gravity Scale", &chain.gravityScale, -2.0f, 2.0f);
+                NumericItemTip(kTipAnimatorGravityScale);
                 DragFloatField("Radius", &chain.radius, 0.005f, 0.0f, 1.0f);
+                NumericItemTip(kTipAnimatorSpringRadius);
                 ImGui::Separator();
                 ImGui::PopID();
             }
@@ -7460,6 +7722,7 @@ void EditorScene::DrawInspectorPanel() {
                 }
                 animator.springChains.push_back(std::move(chain));
             }
+            StructuralItemTip(m_playing, kTipAnimatorAddSpringChain);
             ImGui::EndDisabled();
             ImGui::TextUnformatted("Spring Colliders");
             int removeCollider = -1;
@@ -7468,14 +7731,18 @@ void EditorScene::DrawInspectorPanel() {
                 ImGui::PushID(static_cast<int>(5000 + i));
                 ImGui::BeginDisabled(m_playing);
                 ImGui::SetNextItemWidth(160.0f);
-                boneCombo("##ColliderBone", collider.boneName);
+                boneCombo("##ColliderBone", collider.boneName,
+                          kTipAnimatorColliderBone);
                 ImGui::SameLine();
                 if (ImGui::Button("X")) {
                     removeCollider = static_cast<int>(i);
                 }
+                StructuralItemTip(m_playing, kTipDeleteEntry);
                 ImGui::EndDisabled();
                 DragFloatField("Collider Radius", &collider.radius, 0.01f, 0.0f, 5.0f);
+                NumericItemTip(kTipAnimatorColliderRadius);
                 DragFloat3Field("Collider Offset", &collider.offset.x, 0.01f);
+                NumericItemTip(kTipAnimatorColliderOffset);
                 ImGui::Separator();
                 ImGui::PopID();
             }
@@ -7490,11 +7757,13 @@ void EditorScene::DrawInspectorPanel() {
                 }
                 animator.springColliders.push_back(std::move(collider));
             }
+            StructuralItemTip(m_playing, kTipAnimatorAddSpringCollider);
             ImGui::EndDisabled();
             // IK（視線追従・足の接地・汎用2ボーンIK）。
             ImGui::Separator();
             ImGui::TextUnformatted("IK");
-            const auto entityCombo = [&](const char* label, std::string& targetName) {
+            const auto entityCombo = [&](const char* label, std::string& targetName,
+                                         const char* tooltip) {
                 const std::string current = targetName.empty() ? "(None)" : targetName;
                 if (ImGui::BeginCombo(label, current.c_str())) {
                     if (ImGui::Selectable("(None)", targetName.empty())) {
@@ -7514,31 +7783,46 @@ void EditorScene::DrawInspectorPanel() {
                     }
                     ImGui::EndCombo();
                 }
+                ItemTip(tooltip);
             };
             ImGui::Checkbox("Look At Enabled", &animator.lookAtEnabled);
+            ItemTip(kTipAnimatorLookAtEnabled);
             if (animator.lookAtEnabled) {
-                entityCombo("Look At Target", animator.lookAtTargetName);
+                entityCombo("Look At Target", animator.lookAtTargetName,
+                            kTipAnimatorLookAtTarget);
                 SliderFloatField("Look At Weight", &animator.lookAtWeight, 0.0f, 1.0f);
+                NumericItemTip(kTipAnimatorLookAtWeight);
                 SliderFloatField("Chest Weight", &animator.lookAtChestWeight, 0.0f,
                                  1.0f);
+                NumericItemTip(kTipAnimatorChestWeight);
                 SliderFloatField("Neck Weight", &animator.lookAtNeckWeight, 0.0f, 1.0f);
+                NumericItemTip(kTipAnimatorNeckWeight);
                 SliderFloatField("Head Weight", &animator.lookAtHeadWeight, 0.0f, 1.0f);
+                NumericItemTip(kTipAnimatorHeadWeight);
                 SliderFloatField("Max Angle (deg)", &animator.lookAtMaxAngle, 0.0f,
                                  180.0f);
+                NumericItemTip(kTipAnimatorMaxAngle);
                 SliderFloatField("Look At Smooth Time (0=instant)",
                                  &animator.lookAtSmoothTime, 0.0f, 2.0f);
+                NumericItemTip(kTipAnimatorSmoothTime);
             }
             ImGui::Checkbox("Foot IK Enabled", &animator.footIkEnabled);
+            ItemTip(kTipAnimatorFootIkEnabled);
             if (animator.footIkEnabled) {
                 DragFloatField("Foot Ray Length", &animator.footRayLength, 0.05f, 0.0f,
                                  100.0f);
+                NumericItemTip(kTipAnimatorFootRayLength);
                 DragFloatField("Foot Height Offset (0=auto)", &animator.footHeightOffset,
                                  0.005f, 0.0f, 2.0f);
+                NumericItemTip(kTipAnimatorFootHeightOffset);
                 ImGui::Checkbox("Pelvis Adjust", &animator.footPelvisAdjust);
+                ItemTip(kTipAnimatorPelvisAdjust);
                 DragFloatField("Plant Height", &animator.footPlantHeight, 0.005f, 0.0f,
                                  2.0f);
+                NumericItemTip(kTipAnimatorPlantHeight);
                 DragFloatField("Plant Speed", &animator.footPlantSpeed, 0.05f, 0.0f,
                                  20.0f);
+                NumericItemTip(kTipAnimatorPlantSpeed);
             }
             ImGui::TextUnformatted("IK Chains");
             int removeIkChain = -1;
@@ -7546,20 +7830,23 @@ void EditorScene::DrawInspectorPanel() {
                 Engine::IkChain& chain = animator.ikChains[i];
                 ImGui::PushID(static_cast<int>(6000 + i));
                 ImGui::Checkbox("##IkChainEnabled", &chain.enabled);
+                ItemTip(kTipAnimatorIkChainEnabled);
                 ImGui::SameLine();
                 ImGui::BeginDisabled(m_playing);
                 if (ImGui::Button("X")) {
                     removeIkChain = static_cast<int>(i);
                 }
+                StructuralItemTip(m_playing, kTipDeleteEntry);
                 ImGui::SetNextItemWidth(160.0f);
-                boneCombo("Root Bone", chain.rootBoneName);
+                boneCombo("Root Bone", chain.rootBoneName, kTipAnimatorIkRootBone);
                 ImGui::SetNextItemWidth(160.0f);
-                boneCombo("Mid Bone", chain.midBoneName);
+                boneCombo("Mid Bone", chain.midBoneName, kTipAnimatorIkMidBone);
                 ImGui::SetNextItemWidth(160.0f);
-                boneCombo("End Bone", chain.endBoneName);
+                boneCombo("End Bone", chain.endBoneName, kTipAnimatorIkEndBone);
                 ImGui::EndDisabled();
-                entityCombo("Target", chain.targetName);
+                entityCombo("Target", chain.targetName, kTipAnimatorIkTarget);
                 SliderFloatField("Weight", &chain.weight, 0.0f, 1.0f);
+                NumericItemTip(kTipAnimatorIkWeight);
                 ImGui::Separator();
                 ImGui::PopID();
             }
@@ -7586,6 +7873,7 @@ void EditorScene::DrawInspectorPanel() {
                 }
                 animator.ikChains.push_back(std::move(chain));
             }
+            StructuralItemTip(m_playing, kTipAnimatorAddIkChain);
             ImGui::EndDisabled();
             ImGui::TextUnformatted("Blend shapes: Entity.SetBlendShape from C#");
         }
@@ -7600,14 +7888,20 @@ void EditorScene::DrawInspectorPanel() {
         bool removeLight = false;
         if (DrawInspectorSection(InspectorSection::Light, "Light", true, removeLight)) {
             ColorEdit3Field("Light Color", &entity->light->color.r);
+            ItemTip(kTipLightColor);
             SliderFloatField("Intensity", &entity->light->intensity, 0.0f, 10.0f);
+            NumericItemTip(kTipLightIntensity);
             SliderFloatField("Ambient Strength", &entity->light->ambientStrength, 0.0f,
                              2.0f);
+            NumericItemTip(kTipLightAmbientStrength);
             ImGui::Checkbox("Cast Shadow", &entity->light->castShadow);
+            ItemTip(kTipLightCastShadow);
             if (entity->light->castShadow) {
                 SliderFloatField("Shadow Strength", &entity->light->shadowStrength, 0.0f, 1.0f);
+                NumericItemTip(kTipLightShadowStrength);
                 DragFloatField("Shadow Distance", &entity->light->shadowDistance, 0.5f, 1.0f,
                                  500.0f);
+                NumericItemTip(kTipLightShadowDistance);
                 static const int kShadowMapSizes[] = {1024, 2048, 4096};
                 static const char* kShadowMapSizeLabels[] = {"1024", "2048", "4096"};
                 int shadowMapSizeIndex = entity->light->shadowMapSize <= 1024 ? 0
@@ -7623,6 +7917,7 @@ void EditorScene::DrawInspectorPanel() {
                     }
                     ImGui::EndCombo();
                 }
+                ItemTip(kTipLightShadowMapSize);
             }
         }
         if (removeLight) {
@@ -7635,13 +7930,16 @@ void EditorScene::DrawInspectorPanel() {
         bool removeCamera = false;
         if (DrawInspectorSection(InspectorSection::Camera, "Camera", true, removeCamera)) {
             ImGui::Checkbox("Orthographic (2D)", &entity->camera->orthographic);
+            ItemTip(kTipCameraOrthographic);
             if (entity->camera->orthographic) {
                 SliderFloatField("Ortho Size", &entity->camera->orthoHalfHeight, 0.5f, 50.0f);
+                NumericItemTip(kTipCameraOrthoSize);
             } else {
                 float fovDeg = entity->camera->fovY * kRadToDeg;
                 if (SliderFloatField("FOV", &fovDeg, 20.0f, 120.0f)) {
                     entity->camera->fovY = fovDeg * kDegToRad;
                 }
+                NumericItemTip(kTipCameraFov);
             }
             bool isMain = entity->camera->isMain;
             // 最後のメインカメラのチェックは外せないようにする
@@ -7665,9 +7963,11 @@ void EditorScene::DrawInspectorPanel() {
                 entity->camera->isMain = isMain;
             }
             ImGui::EndDisabled();
-            if (isLastMain && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+            if (isLastMain && ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip)) {
                 ImGui::SetTooltip(
-                    "The last main camera cannot be unset. Set another camera as main first.");
+                    "最後のメインカメラは解除できません。先に別のカメラを\nメインに設定してください。");
+            } else if (!isLastMain) {
+                ItemTip(kTipCameraMain);
             }
         }
         if (removeCamera) {
@@ -7680,6 +7980,7 @@ void EditorScene::DrawInspectorPanel() {
         bool removeRotator = false;
         if (DrawInspectorSection(InspectorSection::Rotator, "Rotator", true, removeRotator)) {
             DragFloat3Field("Degrees Per Second", &entity->rotator->degreesPerSecond.x, 1.0f);
+            NumericItemTip(kTipRotatorDegreesPerSecond);
         }
         if (removeRotator) {
             entity->rotator.reset();
@@ -7704,13 +8005,18 @@ void EditorScene::DrawInspectorPanel() {
                 }
                 ImGui::EndCombo();
             }
+            ItemTip(kTipColliderShape);
             if (entity->collider->shape == Engine::ColliderShape::Sphere) {
                 DragFloatField("Radius", &entity->collider->radius, 0.02f, 0.01f, 100.0f);
+                NumericItemTip(kTipColliderRadius);
             } else {
                 DragFloat3Field("Size", &entity->collider->size.x, 0.05f, 0.01f, 100.0f);
+                NumericItemTip(kTipColliderSize);
             }
             DragFloat3Field("Offset", &entity->collider->offset.x, 0.05f);
+            NumericItemTip(kTipColliderOffset);
             ImGui::Checkbox("Is Trigger", &entity->collider->isTrigger);
+            ItemTip(kTipColliderIsTrigger);
         }
         if (removeCollider) {
             entity->collider.reset();
@@ -7724,8 +8030,11 @@ void EditorScene::DrawInspectorPanel() {
         bool removeRigidbody = false;
         if (DrawInspectorSection(InspectorSection::Rigidbody, "Rigidbody", true, removeRigidbody)) {
             DragFloat3Field("Velocity", &entity->rigidbody->velocity.x, 0.1f);
+            NumericItemTip(kTipRigidbodyVelocity);
             ImGui::Checkbox("Use Gravity", &entity->rigidbody->useGravity);
+            ItemTip(kTipRigidbodyUseGravity);
             SliderFloatField("Bounciness", &entity->rigidbody->bounciness, 0.0f, 1.0f);
+            NumericItemTip(kTipRigidbodyBounciness);
         }
         if (removeRigidbody) {
             entity->rigidbody.reset();
@@ -7755,6 +8064,7 @@ void EditorScene::DrawInspectorPanel() {
                     }
                 }
             }
+            StructuralItemTip(m_playing, kTipScriptFile);
             ImGui::EndDisabled();
             if (!m_playing && ImGui::BeginDragDropTarget()) {
                 if (const ImGuiPayload* payload = ImGui::AcceptDragDropPayload("MUDX_ASSET")) {
@@ -7768,28 +8078,26 @@ void EditorScene::DrawInspectorPanel() {
             }
             ImGui::SameLine();
             ImGui::TextUnformatted("Script");
+            StructuralItemTip(m_playing, kTipScriptFile); // ラベル側ホバーでも説明を出す
             if (!entity->script->scriptPath.empty()) {
                 if (ImGui::Button("Open Script")) {
                     OpenScriptFile(entity->script->scriptPath);
                 }
+                ItemTip(kTipScriptOpen);
                 ImGui::SameLine();
                 ImGui::BeginDisabled(m_playing);
                 if (ImGui::Button("Clear Script")) {
                     entity->script->scriptPath.clear();
                 }
                 ImGui::EndDisabled();
-                if (m_playing) {
-                    PlayStructureTooltip();
-                }
+                StructuralItemTip(m_playing, kTipScriptClear);
             } else {
                 ImGui::BeginDisabled(m_playing);
                 if (ImGui::Button("Create Script")) {
                     CreateScriptForEntity(*entity);
                 }
                 ImGui::EndDisabled();
-                if (m_playing) {
-                    PlayStructureTooltip();
-                }
+                StructuralItemTip(m_playing, kTipScriptCreate);
             }
         }
         if (removeScript) {
@@ -7835,54 +8143,112 @@ void EditorScene::DrawInspectorPanel() {
         ImGui::OpenPopup("AddComponentPopup");
     }
     ImGui::EndDisabled();
-    if (m_playing) {
-        PlayStructureTooltip();
-    }
+    StructuralItemTip(m_playing, kTipAddComponent);
     if (ImGui::BeginPopup("AddComponentPopup")) {
-        if (!entity->meshRenderer && ImGui::MenuItem("Mesh Renderer")) {
-            entity->meshRenderer = Engine::MeshRendererComponent{};
+        if (!entity->meshRenderer) {
+            const bool clicked = ImGui::MenuItem("Mesh Renderer");
+            ItemTip(kTipSectionMeshRenderer);
+            if (clicked) {
+                entity->meshRenderer = Engine::MeshRendererComponent{};
+            }
         }
-        if (!entity->spriteRenderer && ImGui::MenuItem("Sprite Renderer")) {
-            entity->spriteRenderer = Engine::SpriteRendererComponent{};
+        if (!entity->spriteRenderer) {
+            const bool clicked = ImGui::MenuItem("Sprite Renderer");
+            ItemTip(kTipSectionSpriteRenderer);
+            if (clicked) {
+                entity->spriteRenderer = Engine::SpriteRendererComponent{};
+            }
         }
-        if (!entity->textRenderer && ImGui::MenuItem("Text Renderer")) {
-            entity->textRenderer = Engine::TextRendererComponent{};
+        if (!entity->textRenderer) {
+            const bool clicked = ImGui::MenuItem("Text Renderer");
+            ItemTip(kTipSectionTextRenderer);
+            if (clicked) {
+                entity->textRenderer = Engine::TextRendererComponent{};
+            }
         }
-        if (!entity->audioSource && ImGui::MenuItem("Audio Source")) {
-            entity->audioSource = Engine::AudioSourceComponent{};
+        if (!entity->audioSource) {
+            const bool clicked = ImGui::MenuItem("Audio Source");
+            ItemTip(kTipSectionAudioSource);
+            if (clicked) {
+                entity->audioSource = Engine::AudioSourceComponent{};
+            }
         }
-        if (!entity->particleEmitter && ImGui::MenuItem("Particle Emitter")) {
-            entity->particleEmitter = Engine::ParticleEmitterComponent{};
+        if (!entity->particleEmitter) {
+            const bool clicked = ImGui::MenuItem("Particle Emitter");
+            ItemTip(kTipSectionParticleEmitter);
+            if (clicked) {
+                entity->particleEmitter = Engine::ParticleEmitterComponent{};
+            }
         }
-        if (!entity->light && ImGui::MenuItem("Light")) {
-            entity->light = Engine::LightComponent{};
+        if (!entity->light) {
+            const bool clicked = ImGui::MenuItem("Light");
+            ItemTip(kTipSectionLight);
+            if (clicked) {
+                entity->light = Engine::LightComponent{};
+            }
         }
-        if (!entity->camera && ImGui::MenuItem("Camera")) {
-            entity->camera = Engine::CameraComponent{};
+        if (!entity->camera) {
+            const bool clicked = ImGui::MenuItem("Camera");
+            ItemTip(kTipSectionCamera);
+            if (clicked) {
+                entity->camera = Engine::CameraComponent{};
+            }
         }
-        if (!entity->rotator && ImGui::MenuItem("Rotator")) {
-            entity->rotator = Engine::RotatorComponent{};
+        if (!entity->rotator) {
+            const bool clicked = ImGui::MenuItem("Rotator");
+            ItemTip(kTipSectionRotator);
+            if (clicked) {
+                entity->rotator = Engine::RotatorComponent{};
+            }
         }
-        if (!entity->collider && ImGui::MenuItem("Collider")) {
-            entity->collider = Engine::ColliderComponent{};
+        if (!entity->collider) {
+            const bool clicked = ImGui::MenuItem("Collider");
+            ItemTip(kTipSectionCollider);
+            if (clicked) {
+                entity->collider = Engine::ColliderComponent{};
+            }
         }
-        if (!entity->rigidbody && ImGui::MenuItem("Rigidbody")) {
-            entity->rigidbody = Engine::RigidbodyComponent{};
+        if (!entity->rigidbody) {
+            const bool clicked = ImGui::MenuItem("Rigidbody");
+            ItemTip(kTipSectionRigidbody);
+            if (clicked) {
+                entity->rigidbody = Engine::RigidbodyComponent{};
+            }
         }
-        if (!entity->script && ImGui::MenuItem("Script")) {
-            entity->script = Engine::ScriptComponent{};
+        if (!entity->script) {
+            const bool clicked = ImGui::MenuItem("Script");
+            ItemTip(kTipSectionScript);
+            if (clicked) {
+                entity->script = Engine::ScriptComponent{};
+            }
         }
-        if (!entity->animator && ImGui::MenuItem("Animator")) {
-            entity->animator = Engine::AnimatorComponent{};
+        if (!entity->animator) {
+            const bool clicked = ImGui::MenuItem("Animator");
+            ItemTip(kTipSectionAnimator);
+            if (clicked) {
+                entity->animator = Engine::AnimatorComponent{};
+            }
         }
-        if (!entity->uiElement && ImGui::MenuItem("UI Image")) {
-            entity->uiElement = Engine::MakeDefaultUiImage();
+        if (!entity->uiElement) {
+            const bool clicked = ImGui::MenuItem("UI Image");
+            ItemTip(kTipSectionUiElement);
+            if (clicked) {
+                entity->uiElement = Engine::MakeDefaultUiImage();
+            }
         }
-        if (!entity->uiElement && ImGui::MenuItem("UI Text")) {
-            entity->uiElement = Engine::MakeDefaultUiText();
+        if (!entity->uiElement) {
+            const bool clicked = ImGui::MenuItem("UI Text");
+            ItemTip(kTipSectionUiElement);
+            if (clicked) {
+                entity->uiElement = Engine::MakeDefaultUiText();
+            }
         }
-        if (!entity->uiElement && ImGui::MenuItem("UI Button")) {
-            entity->uiElement = Engine::MakeDefaultUiButton();
+        if (!entity->uiElement) {
+            const bool clicked = ImGui::MenuItem("UI Button");
+            ItemTip(kTipSectionUiElement);
+            if (clicked) {
+                entity->uiElement = Engine::MakeDefaultUiButton();
+            }
         }
         const bool allAdded = entity->meshRenderer && entity->spriteRenderer &&
                               entity->textRenderer && entity->audioSource &&
@@ -8220,32 +8586,39 @@ void EditorScene::DrawConsolePanel() {
 
     // フィルタ行: レベル切替（件数付き）・検索・折りたたみ・自動スクロール・クリア。
     ImGui::Checkbox("Info", &m_consoleFilter.showInfo);
+    ItemTip(kTipConsoleFilterInfo);
     ImGui::SameLine();
     ImGui::TextDisabled("(%d)", counts.info);
     ImGui::SameLine();
     ImGui::Checkbox("Warning", &m_consoleFilter.showWarning);
+    ItemTip(kTipConsoleFilterWarning);
     ImGui::SameLine();
     ImGui::TextDisabled("(%d)", counts.warning);
     ImGui::SameLine();
     ImGui::Checkbox("Error", &m_consoleFilter.showError);
+    ItemTip(kTipConsoleFilterError);
     ImGui::SameLine();
     ImGui::TextDisabled("(%d)", counts.error);
     ImGui::SameLine();
     ImGui::Checkbox("Collapse", &m_consoleFilter.collapseDuplicates);
+    ItemTip(kTipConsoleCollapse);
     ImGui::SameLine();
     if (ImGui::Checkbox("Auto Scroll", &m_consoleAutoScroll) && m_consoleAutoScroll) {
         m_consoleScrollFollowing = true; // 明示的に有効化したら追従を再開する
     }
+    ItemTip(kTipConsoleAutoScroll);
     ImGui::SameLine();
     if (ImGui::Button("Clear")) {
         Core::ClearLogEntries();
         m_consoleSelectedSequence = 0;
     }
+    ItemTip(kTipConsoleClear);
     ImGui::SetNextItemWidth(-1.0f);
     if (ImGui::InputTextWithHint("##ConsoleSearch", "Search log...", m_consoleSearchBuffer,
                                  sizeof(m_consoleSearchBuffer))) {
         m_consoleFilter.search = m_consoleSearchBuffer;
     }
+    ItemTip(kTipConsoleSearch);
     ImGui::Separator();
 
     const std::vector<ConsoleRow> rows = BuildConsoleRows(entries, m_consoleFilter);
@@ -8324,11 +8697,13 @@ void EditorScene::DrawConsolePanel() {
         if (ImGui::Button("Copy")) {
             ImGui::SetClipboardText(selectedEntry->message.c_str());
         }
+        ItemTip(kTipConsoleCopy);
         if (selectedEntry->HasSource()) {
             ImGui::SameLine();
             if (ImGui::Button("Open")) {
                 m_consolePendingOpenSequence = selectedEntry->sequence;
             }
+            ItemTip(kTipConsoleOpenSource);
         }
         ImGui::EndChild();
     }
@@ -8418,6 +8793,7 @@ void EditorScene::DrawUnsavedChangesPopup() {
                 ImGui::CloseCurrentPopup();
             }
         }
+        ItemTip(kTipUnsavedSave);
         ImGui::SameLine();
         if (ImGui::Button("Discard", {100.0f, 0.0f})) {
             // 破棄したシーンの復旧ファイルは残さない。
@@ -8425,6 +8801,7 @@ void EditorScene::DrawUnsavedChangesPopup() {
             ExecutePendingAction();
             ImGui::CloseCurrentPopup();
         }
+        ItemTip(kTipUnsavedDiscard);
         ImGui::SameLine();
         if (ImGui::Button("Cancel", {100.0f, 0.0f})) {
             m_pendingAction = PendingAction::None;
@@ -8434,6 +8811,7 @@ void EditorScene::DrawUnsavedChangesPopup() {
             m_pendingRefSelect = false;
             ImGui::CloseCurrentPopup();
         }
+        ItemTip(kTipUnsavedCancel);
         ImGui::EndPopup();
     }
 }
@@ -8450,8 +8828,11 @@ void EditorScene::DrawProjectSettingsPopup() {
         if (ImGui::InputText("Project Name", nameBuffer, sizeof(nameBuffer))) {
             m_settingsName = nameBuffer;
         }
+        ItemTip(kTipSettingsProjectName);
         DragIntField("Window Width", &m_settingsWidth, 1.0f, 320, 7680);
+        NumericItemTip(kTipSettingsWindowWidth);
         DragIntField("Window Height", &m_settingsHeight, 1.0f, 320, 7680);
+        NumericItemTip(kTipSettingsWindowHeight);
         m_settingsWidth = std::clamp(m_settingsWidth, 320, 7680);
         m_settingsHeight = std::clamp(m_settingsHeight, 320, 7680);
 
@@ -8467,6 +8848,7 @@ void EditorScene::DrawProjectSettingsPopup() {
         if (ImGui::Combo("Anti-Aliasing (MSAA)", &msaaIndex, msaaLabels, 4)) {
             m_settingsMsaaSamples = msaaValues[msaaIndex];
         }
+        ItemTip(kTipSettingsMsaa);
         ImGui::Text("Effective: %dx", m_engine->GetGraphics().GetMsaaSamples());
 
         // 開始シーンは scenes/ 配下の一覧から選ぶ。
@@ -8489,13 +8871,20 @@ void EditorScene::DrawProjectSettingsPopup() {
             }
             ImGui::EndCombo();
         }
+        ItemTip(kTipSettingsStartScene);
 
         // シーンの自動保存（復旧ファイルは .mudx/autosave/ 配下）。
         ImGui::Separator();
         ImGui::Checkbox("Autosave", &m_settingsAutosaveEnabled);
+        ItemTip(kTipSettingsAutosave);
         ImGui::BeginDisabled(!m_settingsAutosaveEnabled);
         DragIntField("Autosave Interval (minutes)", &m_settingsAutosaveIntervalMinutes,
                      1.0f, 1, 60);
+        if (m_settingsAutosaveEnabled) {
+            NumericItemTip(kTipSettingsAutosaveInterval);
+        } else if (ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip)) {
+            ImGui::SetTooltip("%s", kTipSettingsAutosaveIntervalReason);
+        }
         ImGui::EndDisabled();
         m_settingsAutosaveIntervalMinutes =
             std::clamp(m_settingsAutosaveIntervalMinutes, 1, 60);
@@ -8533,10 +8922,12 @@ void EditorScene::DrawProjectSettingsPopup() {
             }
             ImGui::CloseCurrentPopup();
         }
+        ItemTip(kTipSettingsSave);
         ImGui::SameLine();
         if (ImGui::Button("Cancel", {100.0f, 0.0f})) {
             ImGui::CloseCurrentPopup();
         }
+        ItemTip(kTipSettingsCancel);
         ImGui::EndPopup();
     }
 }
@@ -8602,16 +8993,30 @@ void EditorScene::DrawScenePanel() {
     if (ImGui::Checkbox("2D", &m_viewport2D)) {
         CancelViewTransition(); // 表示モードの手動切り替えと補間を競合させない
     }
+    ItemTipWithReason(m_playing, kTipSceneView2D, kTipSceneView2DPlayReason);
     ImGui::SameLine();
     // カメラブックマーク（保存・呼び出し・名前変更・削除）。Play中は無効。
     if (ImGui::Button("Views")) {
         ImGui::OpenPopup("CameraBookmarksPopup");
     }
-    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
-        ImGui::SetTooltip(m_playing
-                              ? "Camera bookmarks are available in edit mode"
-                              : "Camera bookmarks for this scene\n"
-                                "Ctrl+1..9: save slot, 1..9: recall slot");
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip)) {
+        if (m_playing) {
+            ImGui::SetTooltip("カメラブックマークは編集モードで使えます。");
+        } else {
+            const std::string saveFirst = m_shortcuts.ShortcutLabel("bookmark_save_1");
+            const std::string saveLast = m_shortcuts.ShortcutLabel("bookmark_save_9");
+            const std::string recallFirst = m_shortcuts.ShortcutLabel("bookmark_recall_1");
+            const std::string recallLast = m_shortcuts.ShortcutLabel("bookmark_recall_9");
+            if (!saveFirst.empty() && !saveLast.empty() && !recallFirst.empty() &&
+                !recallLast.empty()) {
+                ImGui::SetTooltip("このシーンのカメラブックマークを開きます。\n"
+                                  "%s〜%s: スロットへ保存、%s〜%s: スロットを呼び出し",
+                                  saveFirst.c_str(), saveLast.c_str(), recallFirst.c_str(),
+                                  recallLast.c_str());
+            } else {
+                ImGui::SetTooltip("このシーンのカメラブックマークを開きます。");
+            }
+        }
     }
     ImGui::SameLine();
     // 透視/平行投影の切り替え（3D表示のみ。2D表示中は無効）。
@@ -8619,13 +9024,19 @@ void EditorScene::DrawScenePanel() {
     if (ImGui::Button(m_editorOrtho ? "Ortho" : "Persp")) {
         ToggleEditorProjection();
     }
-    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
-        const std::string projectionShortcut =
-            m_shortcuts.ShortcutLabel("view_toggle_projection");
-        ImGui::SetTooltip("Toggle perspective / orthographic projection%s%s\n"
-                          "Axis views (gizmo at top-right, View menu, numpad) use orthographic.",
-                          projectionShortcut.empty() ? "" : " (",
-                          projectionShortcut.empty() ? "" : (projectionShortcut + ")").c_str());
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip)) {
+        if (m_viewport2D) {
+            ImGui::SetTooltip("%s", kTipView2dReason);
+        } else {
+            const std::string projectionShortcut =
+                m_shortcuts.ShortcutLabel("view_toggle_projection");
+            ImGui::SetTooltip("透視投影と平行投影を切り替えます%s%s。\n"
+                              "軸方向ビュー（右上の軸ギズモ・Viewメニュー・テンキー）は平行投影です。",
+                              projectionShortcut.empty() ? "" : " (",
+                              projectionShortcut.empty()
+                                  ? ""
+                                  : (projectionShortcut + ")").c_str());
+        }
     }
     ImGui::EndDisabled();
     ImGui::EndDisabled();
@@ -8763,12 +9174,12 @@ void EditorScene::DrawScenePanel() {
         }
         if (gizmoHovered) {
             if (gizmoResult.hoveredCenter) {
-                ImGui::SetTooltip("Toggle perspective / orthographic");
+                ImGui::SetTooltip("透視投影と平行投影を切り替えます。");
             } else if (gizmoResult.hoveredView != AxisView::None) {
-                ImGui::SetTooltip("%s view (orthographic)", AxisViewName(gizmoResult.hoveredView));
+                ImGui::SetTooltip("%sビュー（平行投影）", AxisViewName(gizmoResult.hoveredView));
             } else {
-                ImGui::SetTooltip("Axis views: click an axis end to look along it.\n"
-                                  "Center toggles perspective / orthographic.");
+                ImGui::SetTooltip("軸方向ビュー: 軸の端をクリックするとその方向から見ます。\n"
+                                  "中心のクリックで透視投影と平行投影を切り替えます。");
             }
         }
     }
@@ -8849,6 +9260,7 @@ void EditorScene::DrawGamePanel() {
         }
         ImGui::EndCombo();
     }
+    ItemTip(kTipGameAspect);
     ImGui::SameLine();
     const Engine::Entity* mainCamera = m_scene.FindMainCamera();
     if (m_playing) {
